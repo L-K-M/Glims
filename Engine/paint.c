@@ -662,6 +662,51 @@ check_paint_options (const GlimsBrushSettings *brush,
   return GLIMS_STATUS_OK;
 }
 
+/* The exact private fade dynamics used by apply_fade. Returned as a
+ * transfer-full object for fingerprinting; the caller owns it and must
+ * unref it. The shared factory object is never mutated or returned. */
+static GimpDynamics *
+make_fade_dynamics (GimpContext             *context,
+                    const GlimsBrushSettings *brush)
+{
+  GimpDynamics       *dynamics;
+  GimpDynamicsOutput *output;
+  GimpCurve          *curve = NULL;
+  gboolean            to_background = brush->fade_target == GLIMS_FADE_TO_BACKGROUND;
+
+  if (gimp_paint_options_are_dynamics_enabled (GIMP_PAINT_OPTIONS (context)))
+    dynamics = GIMP_DYNAMICS (gimp_data_duplicate (GIMP_DATA (gimp_context_get_dynamics (context))));
+  else
+    dynamics = GIMP_DYNAMICS (gimp_dynamics_new (context, "Glims fade"));
+  output = dynamics ? gimp_dynamics_get_output (dynamics, to_background ? GIMP_DYNAMICS_OUTPUT_COLOR
+                                                                        : GIMP_DYNAMICS_OUTPUT_OPACITY) : NULL;
+  if (output)
+    g_object_get (output, "fade-curve", &curve, NULL);
+  if (! curve)
+    {
+      g_clear_object (&dynamics);
+      return NULL;
+    }
+  gimp_curve_reset (curve, TRUE);
+  g_object_unref (curve);
+  {
+    guint        count = 0;
+    GParamSpec **inputs = g_object_class_list_properties (G_OBJECT_GET_CLASS (output), &count);
+
+    for (guint i = 0; i < count; i++)
+      if (G_IS_PARAM_SPEC_BOOLEAN (inputs[i]) && g_str_has_prefix (inputs[i]->name, "use-") &&
+          (inputs[i]->flags & G_PARAM_WRITABLE))
+        g_object_set (output, inputs[i]->name, ! strcmp (inputs[i]->name, "use-fade"), NULL);
+    g_free (inputs);
+  }
+  if (! gimp_dynamics_output_is_enabled (output))
+    {
+      g_clear_object (&dynamics);
+      return NULL;
+    }
+  return dynamics;
+}
+
 /* A private dynamics for the stroke's own context, never the shared
  * factory object: the stock Pressure Size copy when pen pressure scales
  * the size, otherwise an empty one, with one output listening to the
@@ -677,8 +722,6 @@ apply_fade (Gimp                     *gimp,
 {
   GimpContext        *context = GIMP_CONTEXT (options);
   GimpDynamics       *dynamics;
-  GimpDynamicsOutput *output;
-  GimpCurve          *curve = NULL;
   gboolean            to_background = brush->fade_target == GLIMS_FADE_TO_BACKGROUND;
   /* A dab every spacing x brush size pixels, and at least one pixel
    * apart (gimp_brush_core_interpolate in app/paint/gimpbrushcore.c). */
@@ -688,37 +731,9 @@ apply_fade (Gimp                     *gimp,
     return refuse (error, GLIMS_STATUS_INVALID_ARGUMENT,
                    "The fade is longer than 32767 pixels. Use fewer steps, a smaller brush or closer spacing.");
 
-  if (gimp_paint_options_are_dynamics_enabled (options))
-    dynamics = GIMP_DYNAMICS (gimp_data_duplicate (GIMP_DATA (gimp_context_get_dynamics (context))));
-  else
-    dynamics = GIMP_DYNAMICS (gimp_dynamics_new (context, "Glims fade"));
-  output = dynamics ? gimp_dynamics_get_output (dynamics, to_background ? GIMP_DYNAMICS_OUTPUT_COLOR
-                                                                        : GIMP_DYNAMICS_OUTPUT_OPACITY) : NULL;
-  if (output)
-    g_object_get (output, "fade-curve", &curve, NULL);
-  if (! curve)
+  dynamics = make_fade_dynamics (context, brush);
+  if (! dynamics)
     {
-      g_clear_object (&dynamics);
-      return glims_fail (error, NULL, "The fade could not be set up.");
-    }
-  gimp_curve_reset (curve, TRUE);
-  g_object_unref (curve);
-  /* Each engine has its own inputs (3.2.6 added "use-rotation"), and
-   * g_object_set stops at the first name a class lacks: switch off
-   * every input the class has, then the fade on. */
-  {
-    guint        count = 0;
-    GParamSpec **inputs = g_object_class_list_properties (G_OBJECT_GET_CLASS (output), &count);
-
-    for (guint i = 0; i < count; i++)
-      if (G_IS_PARAM_SPEC_BOOLEAN (inputs[i]) && g_str_has_prefix (inputs[i]->name, "use-") &&
-          (inputs[i]->flags & G_PARAM_WRITABLE))
-        g_object_set (output, inputs[i]->name, ! strcmp (inputs[i]->name, "use-fade"), NULL);
-    g_free (inputs);
-  }
-  if (! gimp_dynamics_output_is_enabled (output))
-    {
-      g_object_unref (dynamics);
       return glims_fail (error, NULL, "The fade could not be set up.");
     }
   gimp_context_define_property (context, GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
@@ -842,17 +857,26 @@ capture_stroke_facts (GlimsEngine               *engine,
        options->application_mode != GIMP_PAINT_INCREMENTAL))
     return FALSE;
 
-  /* A fade stroke's private dynamics fails the pressure-only contract,
-   * so it gets its own; a stroke without a fade keeps the existing path. */
   gboolean fading = brush->fade_steps != 0;
   g_autofree gchar *dynamics = NULL;
-  if (gimp_paint_options_are_dynamics_enabled (options))
+  if (fading)
     {
-      dynamics = fading
-        ? glims_stroke_fade_dynamics_fingerprint (TRUE,
-                                                  gimp_context_get_dynamics (context))
-        : glims_stroke_dynamics_fingerprint (TRUE,
-                                             gimp_context_get_dynamics (context));
+      g_autoptr(GObject) fade = G_OBJECT (make_fade_dynamics (context, brush));
+      if (! fade)
+        return FALSE;
+      dynamics = glims_stroke_fade_dynamics_fingerprint (TRUE, fade);
+      if (! dynamics)
+        return FALSE;
+      /* apply_fade installs this exact private object below; capture it
+       * before the stroke starts so the fingerprint matches the paint. */
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
+      gimp_context_set_dynamics (context, fade);
+      gimp_paint_options_enable_dynamics (options, TRUE);
+    }
+  else if (gimp_paint_options_are_dynamics_enabled (options))
+    {
+      dynamics = glims_stroke_dynamics_fingerprint (TRUE,
+                                                    gimp_context_get_dynamics (context));
       if (!dynamics) return FALSE;
     }
 

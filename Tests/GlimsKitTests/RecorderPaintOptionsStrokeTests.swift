@@ -80,6 +80,19 @@ final class RecorderPaintOptionsStrokeTests: XCTestCase {
         XCTAssertEqual(brushSettings.fadeBackground, .init(red: 1, green: 0.5, blue: 0))
     }
 
+    func testAdmissionIgnoresInactiveFadeBackground() throws {
+        var pencil = brush(.pencil)
+        pencil.fadeBackground = .init(red: 1, green: 0.5, blue: 0)
+        XCTAssertNotNil(RecorderStrokeCommand.Settings(pencil))
+
+        pencil = brush(.pencil)
+        pencil.fade = .init(steps: 4, target: .transparent)
+        pencil.fadeBackground = .init(red: 1, green: 0.5, blue: 0)
+        let transparent = try XCTUnwrap(RecorderStrokeCommand.Settings(pencil))
+        XCTAssertEqual(transparent.fade?.target, .transparent)
+        XCTAssertNil(transparent.fadeBackground)
+    }
+
     func testAdmissionKeepsOnlySpacingForEraserAndNothingForSponge() {
         var eraser = brush(.eraser)
         eraser.spacing = 0.5
@@ -113,10 +126,14 @@ final class RecorderPaintOptionsStrokeTests: XCTestCase {
         XCTAssertNotNil(settings(tool: .pencil, spacing: 0.5))
         XCTAssertNotNil(settings(tool: .eraser, spacing: 0.5))
         XCTAssertNil(settings(tool: .pencil, spacing: 0.005))
+        XCTAssertNotNil(settings(tool: .pencil, spacing: 0.01))
+        XCTAssertNotNil(settings(tool: .pencil, spacing: 10))
         XCTAssertNil(settings(tool: .pencil, spacing: 10.01))
         XCTAssertNil(settings(tool: .pencil, spacing: .nan))
         XCTAssertNil(settings(tool: .spongeDesaturate, spacing: 0.5))
         XCTAssertNotNil(settings(tool: .pencil, fade: .init(steps: 4, target: .transparent)))
+        XCTAssertNotNil(settings(tool: .pencil, fade: .init(steps: 1, target: .transparent)))
+        XCTAssertNotNil(settings(tool: .pencil, fade: .init(steps: 9999, target: .transparent)))
         XCTAssertNotNil(settings(tool: .paintbrush, fade: .init(steps: 4, target: .background),
                                  fadeBackground: .init(red: 1, green: 0.5, blue: 0)))
         XCTAssertNil(settings(tool: .pencil, fade: .init(steps: 0, target: .transparent)))

@@ -86,7 +86,8 @@ struct RecorderStrokeCommand: Equatable {
                       antiErase: tool == .eraser && brush.antiErase,
                       eraserBackground: tool == .eraser ? brush.eraserBackground : nil,
                       paintMode: brush.paintMode, spacing: brush.spacing,
-                      fade: brush.fade, fadeBackground: brush.fadeBackground)
+                      fade: brush.fade,
+                      fadeBackground: brush.fade?.target == .background ? brush.fadeBackground : nil)
         }
 
         var brush: EngineSession.Brush {
