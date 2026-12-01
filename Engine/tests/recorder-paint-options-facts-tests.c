@@ -48,7 +48,8 @@ fade_brush (gboolean pressure)
 
 static gchar *
 capture_fingerprint (GlimsEngine *engine, GlimsImageID image, GlimsItemID layer,
-                     const GlimsBrushSettings *brush)
+                     const GlimsBrushSettings *brush,
+                     GlimsStrokeCaptureFacts *out_facts)
 {
   GlimsStrokeCaptureFacts facts = { .struct_size = sizeof facts };
   GlimsStrokeID stroke = 0;
@@ -62,6 +63,13 @@ capture_fingerprint (GlimsEngine *engine, GlimsImageID image, GlimsItemID layer,
     {
       fingerprint = g_strdup (facts.fingerprint);
       api->stroke_end (engine, stroke);
+      if (out_facts)
+        {
+          *out_facts = facts;
+          facts.brush_name = NULL;
+          facts.brush_collection = NULL;
+          facts.fingerprint = NULL;
+        }
     }
   g_free (facts.brush_name);
   g_free (facts.brush_collection);
@@ -74,14 +82,27 @@ install_pressure_dynamics (GlimsEngine *engine, GimpDynamics **saved)
 {
   GimpContainer *factory = gimp_data_factory_get_container (engine->gimp->dynamics_factory);
   GimpObject *stock = gimp_container_get_child_by_name (factory, "Pressure Size");
+  GimpDynamics *probe;
+  gboolean pressure = FALSE;
   if (! GIMP_IS_DYNAMICS (stock))
     return FALSE;
-  *saved = GIMP_DYNAMICS (gimp_data_duplicate (GIMP_DATA (stock)));
-  if (! *saved)
+  probe = GIMP_DYNAMICS (gimp_data_duplicate (GIMP_DATA (stock)));
+  if (! probe)
     return FALSE;
+  g_object_get (gimp_dynamics_get_output (probe, GIMP_DYNAMICS_OUTPUT_SIZE),
+                "use-pressure", &pressure, NULL);
+  if (! pressure)
+    {
+      g_clear_object (&probe);
+      return FALSE;
+    }
+  *saved = gimp_context_get_dynamics (gimp_get_user_context (engine->gimp));
+  if (*saved)
+    g_object_ref (*saved);
   gimp_context_define_property (gimp_get_user_context (engine->gimp),
                                 GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
-  gimp_context_set_dynamics (gimp_get_user_context (engine->gimp), *saved);
+  gimp_context_set_dynamics (gimp_get_user_context (engine->gimp), probe);
+  g_clear_object (&probe);
   return TRUE;
 }
 
@@ -93,6 +114,29 @@ restore_dynamics (GlimsEngine *engine, GimpDynamics *saved)
       gimp_context_set_dynamics (gimp_get_user_context (engine->gimp), saved);
       g_clear_object (&saved);
     }
+}
+
+static void
+save_gradient (GimpContext *context, GimpGradient **saved)
+{
+  g_clear_object (saved);
+  if (context)
+    {
+      GimpGradient *gradient = gimp_context_get_gradient (context);
+      if (gradient)
+        *saved = g_object_ref (gradient);
+    }
+}
+
+static void
+restore_gradient (GimpContext *context, GimpGradient *saved)
+{
+  if (! context)
+    return;
+  gimp_context_define_property (context, GIMP_CONTEXT_PROP_GRADIENT, TRUE);
+  if (saved)
+    gimp_context_set_gradient (context, saved);
+  g_clear_object (&saved);
 }
 
 static GimpGradient *
@@ -135,20 +179,22 @@ fade_capture_case (GlimsEngine *engine)
   GlimsItemID layer = 0;
   GlimsBrushSettings brush = fade_brush (TRUE);
   GimpDynamics *saved = NULL;
-  GimpDynamics *shared = NULL;
   GimpContext *context = gimp_get_user_context (engine->gimp);
-  gchar *fingerprint = NULL;
-  gboolean pressure;
+  GlimsImageID replay = 0;
+  GlimsItemID replay_layer = 0;
+  GimpGradient *saved_gradient = NULL;
+  save_gradient (context, &saved_gradient);
+  gchar *fingerprint = NULL, *stable = NULL;
+  GlimsStrokeCaptureFacts facts = { .struct_size = sizeof facts };
+  GlimsStrokeCaptureFacts captured = { .struct_size = sizeof captured };
+  GlimsStrokeID stroke = 0;
+  GlimsLayerInfo row;
+  int32_t count = 0;
 
   CHECK (install_pressure_dynamics (engine, &saved),
          "the stock pressure-size dynamics are available for the fade probe");
   if (! saved)
     return;
-  shared = gimp_context_get_dynamics (gimp_get_user_context (engine->gimp));
-  g_object_get (gimp_dynamics_get_output (shared, GIMP_DYNAMICS_OUTPUT_SIZE),
-                "use-pressure", &pressure, NULL);
-  CHECK (shared && pressure,
-         "the probe starts from an ordinary pressure-size dynamics configuration");
   CHECK (api->image_new (engine, 48, 16, &image, NULL) == GLIMS_STATUS_OK && image,
          "the fade capture image exists");
   if (! image)
@@ -156,21 +202,65 @@ fade_capture_case (GlimsEngine *engine)
       restore_dynamics (engine, saved);
       return;
     }
-  layer = 0;
+  CHECK (api->image_layers (engine, image, &row, 1, &count) == GLIMS_STATUS_OK && count == 1,
+         "the fade capture image has one layer");
+  layer = row.id;
   {
-    GlimsLayerInfo row;
-    int32_t count = 0;
-    CHECK (api->image_layers (engine, image, &row, 1, &count) == GLIMS_STATUS_OK && count == 1,
-           "the fade capture image has one layer");
-    layer = row.id;
+    GimpGradient *gradient = make_gradient (context, "Glims fade replay probe",
+                                            0.0, 0.0, 1.0);
+    CHECK (gradient != NULL, "a private fade-to-background gradient exists");
+    if (gradient)
+      {
+        gimp_context_define_property (context, GIMP_CONTEXT_PROP_GRADIENT, TRUE);
+        gimp_context_set_gradient (context, gradient);
+        g_clear_object (&gradient);
+      }
   }
-  gimp_context_define_property (context, GIMP_CONTEXT_PROP_GRADIENT, TRUE);
-  gimp_context_set_gradient (context, gimp_gradients_get_fg_bg_rgb (engine->gimp));
-  fingerprint = capture_fingerprint (engine, image, layer, &brush);
+  fingerprint = capture_fingerprint (engine, image, layer, &brush, &captured);
   CHECK (fingerprint != NULL,
          "a fade stroke with ordinary pressure-size dynamics captures facts");
+  stable = capture_fingerprint (engine, image, layer, &brush, NULL);
+  CHECK (stable && fingerprint && ! strcmp (fingerprint, stable),
+         "the same fade setup captures a stable fingerprint");
+  CHECK (api->image_new (engine, 48, 16, &replay, NULL) == GLIMS_STATUS_OK && replay &&
+         api->image_layers (engine, replay, &row, 1, &count) == GLIMS_STATUS_OK && count == 1,
+         "the fade replay image exists");
+  replay_layer = row.id;
+  if (replay)
+    {
+      GlimsResourceID resource = 0;
+      GlimsStatus status;
+      GlimsStatus resolve = api->resource_resolve (engine, GLIMS_RESOURCE_BRUSH,
+                                                   captured.brush_name,
+                                                   captured.brush_collection,
+                                                   captured.brush_internal,
+                                                   &resource, NULL);
+      CHECK (resolve == GLIMS_STATUS_OK && resource,
+             "the captured fade brush identity resolves for replay");
+      if (resolve != GLIMS_STATUS_OK || ! resource)
+        goto cleanup;
+      status = api->stroke_begin_with_capture_facts (engine, replay, replay_layer,
+                                                                 resource, &brush, &first_point,
+                                                                 fingerprint, &stroke,
+                                                                 &facts, NULL);
+      CHECK (status == GLIMS_STATUS_OK && stroke && facts.fingerprint &&
+             ! strcmp (facts.fingerprint, fingerprint),
+             "the captured fade fingerprint is accepted for replay");
+      if (stroke)
+        api->stroke_end (engine, stroke);
+      g_free (facts.brush_name);
+      g_free (facts.brush_collection);
+      g_free (facts.fingerprint);
+    }
+cleanup:
+  if (replay) api->image_close (engine, replay);
+  g_free (captured.brush_name);
+  g_free (captured.brush_collection);
+  g_free (captured.fingerprint);
   g_free (fingerprint);
+  g_free (stable);
   api->image_close (engine, image);
+  restore_gradient (context, saved_gradient);
   restore_dynamics (engine, saved);
 }
 
@@ -183,6 +273,8 @@ gradient_fingerprint_case (GlimsEngine *engine)
   GimpDynamics *saved = NULL;
   GimpGradient *gradient = NULL;
   GimpContext *context = gimp_get_user_context (engine->gimp);
+  GimpGradient *saved_gradient = NULL;
+  save_gradient (context, &saved_gradient);
   gchar *fingerprint = NULL;
   GlimsLayerInfo row;
   int32_t count = 0;
@@ -197,6 +289,7 @@ gradient_fingerprint_case (GlimsEngine *engine)
   layer = row.id;
   if (! image)
     {
+      restore_gradient (context, saved_gradient);
       restore_dynamics (engine, saved);
       return;
     }
@@ -206,13 +299,14 @@ gradient_fingerprint_case (GlimsEngine *engine)
     {
       gimp_context_define_property (context, GIMP_CONTEXT_PROP_GRADIENT, TRUE);
       gimp_context_set_gradient (context, gradient);
-      fingerprint = capture_fingerprint (engine, image, layer, &brush);
+      fingerprint = capture_fingerprint (engine, image, layer, &brush, NULL);
       CHECK (fingerprint != NULL,
-             "a fade-to-background stroke captures with the selected gradient");
+             "a fade-to-background stroke captures with the applied FG/BG gradient");
       g_free (fingerprint);
     }
   api->image_close (engine, image);
   g_clear_object (&gradient);
+  restore_gradient (context, saved_gradient);
   restore_dynamics (engine, saved);
 }
 

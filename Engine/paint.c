@@ -867,8 +867,8 @@ capture_stroke_facts (GlimsEngine               *engine,
       dynamics = glims_stroke_fade_dynamics_fingerprint (TRUE, fade);
       if (! dynamics)
         return FALSE;
-      /* apply_fade installs this exact private object below; capture it
-       * before the stroke starts so the fingerprint matches the paint. */
+      /* apply_fade already installed the painted dynamics; this installs
+       * a config-identical duplicate so the fingerprint matches it. */
       gimp_context_define_property (context, GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
       gimp_context_set_dynamics (context, fade);
       gimp_paint_options_enable_dynamics (options, TRUE);

@@ -9,6 +9,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -49,7 +50,9 @@ def run(producer, output, timeout, ref):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default=runner.pinned_ref())
-    parser.add_argument("--adapter-root", type=Path, default=runner.canonical_checkout() / "_engine/adapter")
+    parser.add_argument("--adapter-root", type=Path,
+                        default=Path(os.environ.get("GLIMS_ADAPTER_ROOT") or
+                                    runner.canonical_checkout() / "_engine/adapter"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--timeout", type=float, default=300)
     args = parser.parse_args()
