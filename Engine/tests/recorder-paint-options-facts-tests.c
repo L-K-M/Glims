@@ -109,6 +109,8 @@ install_pressure_dynamics (GlimsEngine *engine, GimpDynamics **saved)
 static void
 restore_dynamics (GlimsEngine *engine, GimpDynamics *saved)
 {
+  if (! engine)
+    return;
   gimp_context_define_property (gimp_get_user_context (engine->gimp),
                                 GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
   gimp_context_set_dynamics (gimp_get_user_context (engine->gimp), saved);
@@ -133,8 +135,7 @@ restore_gradient (GimpContext *context, GimpGradient *saved)
   if (! context)
     return;
   gimp_context_define_property (context, GIMP_CONTEXT_PROP_GRADIENT, TRUE);
-  if (saved)
-    gimp_context_set_gradient (context, saved);
+  gimp_context_set_gradient (context, saved);
   g_clear_object (&saved);
 }
 
@@ -190,10 +191,15 @@ fade_capture_case (GlimsEngine *engine)
   GlimsLayerInfo row;
   int32_t count = 0;
 
-  CHECK (install_pressure_dynamics (engine, &saved),
+  gboolean installed = install_pressure_dynamics (engine, &saved);
+  CHECK (installed,
          "the stock pressure-size dynamics are available for the fade probe");
-  if (! saved)
-    goto cleanup;
+  if (! installed)
+    {
+      restore_dynamics (engine, NULL);
+      restore_gradient (context, saved_gradient);
+      return;
+    }
   CHECK (api->image_new (engine, 48, 16, &image, NULL) == GLIMS_STATUS_OK && image,
          "the fade capture image exists");
   if (! image)
@@ -256,8 +262,8 @@ cleanup:
   g_free (fingerprint);
   g_free (stable);
   api->image_close (engine, image);
-  restore_gradient (context, saved_gradient);
   restore_dynamics (engine, saved);
+  restore_gradient (context, saved_gradient);
 }
 
 static void
@@ -270,21 +276,28 @@ gradient_fingerprint_case (GlimsEngine *engine)
   GimpGradient *gradient = NULL;
   GimpContext *context = gimp_get_user_context (engine->gimp);
   GimpGradient *saved_gradient = NULL;
+  gboolean installed;
   save_gradient (context, &saved_gradient);
   gchar *fingerprint = NULL;
   GlimsLayerInfo row;
   int32_t count = 0;
 
-  CHECK (install_pressure_dynamics (engine, &saved),
+  installed = install_pressure_dynamics (engine, &saved);
+  CHECK (installed,
          "the gradient probe has the stock pressure-size dynamics");
-  if (! saved)
-    goto cleanup;
+  if (! installed)
+    {
+      restore_dynamics (engine, NULL);
+      restore_gradient (context, saved_gradient);
+      return;
+    }
   CHECK (api->image_new (engine, 48, 16, &image, NULL) == GLIMS_STATUS_OK && image &&
          api->image_layers (engine, image, &row, 1, &count) == GLIMS_STATUS_OK && count == 1,
          "the fade-to-background capture image exists");
   layer = row.id;
   if (! image)
     {
+      restore_dynamics (engine, saved);
       goto cleanup;
     }
   gradient = make_gradient (context, "Glims fingerprint probe", 0.0, 0.0, 1.0);
@@ -301,8 +314,8 @@ gradient_fingerprint_case (GlimsEngine *engine)
   api->image_close (engine, image);
   g_clear_object (&gradient);
 cleanup:
-  restore_gradient (context, saved_gradient);
   restore_dynamics (engine, saved);
+  restore_gradient (context, saved_gradient);
 }
 
 int main (int argc, char **argv)
