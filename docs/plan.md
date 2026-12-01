@@ -7387,3 +7387,78 @@ compiles the kernel standalone, optimized and under the sanitizers,
 (`GLIMS_SMOKE_CASE=replace-color`) opens the panel, samples, sets hue, checks
 the live composite, applies, cancels and replays a saved recording onto a
 twin.
+
+### Blend With Image and Blend Channels, engine half (2026-11-23)
+
+Image > Blend With Image blends one channel (or the composite) of an open image
+into a raster layer or saved channel of another open image, limited by the
+current selection, as one undo step named "Blend With Image". Image >
+Blend Channels blends two single channels into a new saved channel, a new
+selection or a new grayscale image, as one undo step named "Blend Channels".
+The engine half lands in facade slots 261-264 with the append-only structs
+`GlimsChannelRef`, `GlimsApplyImageSettings` and
+`GlimsCalculationsSettings`, plus the shared `GlimsBlendMode` and
+`GlimsChannelKind` enums. `Engine/apply-image-math.{h,c}` owns the pure
+kernel on straight nonlinear sRGB floats; its separable formulas follow the
+W3C Compositing and Blending Level 1 specification, Add and Subtract add
+the scale and offset extensions, and the per-pixel weight is opacity times
+mask times selection times source alpha with the target alpha unchanged.
+`Engine/apply-image.c` resolves every reference to an owned snapshot
+(layers with effects through the filter-input path, merged images through
+the projection, saved channels and selections through the linear mask
+path), writes only inside the selection as one drawable undo over the
+changed bounds, and refuses indexed documents, component documents,
+group or editable targets, locks, busy sessions, malformed settings and
+size mismatches without touching anything. A result identical to the input
+adds no step. Both previews are read-only scaled renders that change no
+history. `scripts/test-apply-image-math.py` compiles the kernel standalone,
+optimized and under the sanitizers, with hand-written oracle values; `test_apply_image`
+and `test_calculations` pin exact bytes for every mode family, Invert, a
+mask, the selection limit, a saved-channel target, all three Blend Channels
+destinations, undo accounting, the refusals and both previews.
+
+### Blend With Image and Blend Channels (2026-11-23)
+
+Image > Blend With Image… blends one channel or the composite color of an
+open image into the active layer or a saved channel of another open image,
+limited by the selection, as one undo step named "Blend With Image". Image
+> Blend Channels… blends two single channels into a new saved channel, a
+new selection or a new grayscale document, as one undo step named "Blend
+Channels". Both names avoid the other product's command names. The panels
+sit in the Image menu beside Adjust: modeless utility panels in the Color
+Range style, listing same-size open documents with the front one first,
+layers including Merged, built-in channels and saved channels by name, the
+twelve modes, opacity, scale/offset for Add and Subtract, an optional mask,
+and off-main-thread previews behind generation counters. `EngineSession`
+mirrors the facade settings and validation and throws the engine's error
+strings; `ImageDocument` queues each edit on the counted input queue like
+Color Range and reserves an explicit unsupported Recorder row because the
+Recorder cannot bind a foreign image id. A New Document result is adopted
+through `AppController.open` as an untitled document. The `blend-image`
+smoke case (`GLIMS_SMOKE_CASE=blend-image`) drives both commands through
+the real menus and panels: Multiply over a second 8x8 document within one
+level, the named undo step, Undo restoring the exact bytes, a red/green
+Normal blend creating the Alpha 1 channel, and a new grayscale document.
+
+### CMYK converted copies (2026-11-23)
+
+Image > Create CMYK Copy… (Create RGB Copy… on a CMYK document) adds the
+same pixel-only converted-copy model slot 197 built for Lab. Facade slot
+265 `image_convert_cmyk_copy` takes a size-checked settings prefix with a
+destination mode, an output precision (U8/U16/FLOAT) and a required CMYK
+profile for CMYK output (must be NULL for RGB output). `Engine/cmyk-copy.c`
+reads the merged visible canvas full-frame regardless of the selection,
+converts linear sRGB through a private relative-colorimetric
+black-point-compensated LittleCMS transform with its own context
+(`glims_cmyk_dest_transform_new`/`_pixels` in `Engine/cmyk-transform.c`),
+and writes four native ink planes through `glims_component_image_prepare`;
+CMYK to RGB reuses `glims_cmyk_transform_new`/`_pixels` on the document's
+stored profile and writes one opaque RGB layer (FLOAT keeps linear sRGB,
+U8/U16 encode to standard sRGB through babl). Ink intensity keeps the
+native convention 0 = full ink, 1 = paper. The RGB-source admission helpers
+moved to `Engine/copy-admission.h` shared with `lab-copy.c`: standard or
+linear sRGB only, opaque canvas, no linked layers. The confirmation sheet
+offers installed CMYK profiles (`PsdCmykProfileCatalog`) and a precision
+popup defaulting to the source class; the window title flips by document
+mode. App adoption mirrors the Lab copy owner path. Verification is in
+`docs/cmyk-converted-copy.md`.
