@@ -180,6 +180,12 @@ if [[ "$MODE" == test ]]; then
     python3 "$ROOT/scripts/test-trap-math.py" || status=$?
   cat "$OUT/trap-math-test.log"
   (( status == 0 )) || die "the Trap math tests failed (status $status)"
+  status=0
+  run_with_timeout 600 "$OUT/recorder-paint-options-test.log" \
+    python3 "$ROOT/scripts/test-recorder-paint-options.py" --ref "$REF" \
+      --adapter-root "$ADAPTER_ROOT" --timeout 400 || status=$?
+  cat "$OUT/recorder-paint-options-test.log"
+  (( status == 0 )) || die "the paint-option Recorder capture tests failed (status $status)"
   # Each native runner below starts the engine cold with a fresh home, so
   # GIMP queries every plug-in before the first check. On a loaded Mac that
   # start alone has taken about three minutes; the checks take seconds.
