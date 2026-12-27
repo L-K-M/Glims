@@ -51,6 +51,13 @@ final class HistoryPaletteTests: XCTestCase {
                        .move(position: 2, revision: 9))
     }
 
+    func testClearingSelectionDoesNotRequestAMoveOrReportStaleHistory() {
+        let owner = NSObject()
+        let shown = HistoryListSnapshot(document: owner, history: history())
+        XCTAssertEqual(shown.pick(row: -1, for: owner, currentRevision: 9), .deselected)
+        XCTAssertEqual(shown.pick(row: -1, for: owner, currentRevision: 10), .deselected)
+    }
+
     func testStaleRowsRefuseInsteadOfRetryingUnderANewRevision() {
         let owner = NSObject()
         let shown = HistoryListSnapshot(document: owner, history: history(revision: 9))
