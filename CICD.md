@@ -7,6 +7,10 @@ with `--smoke-test`. The release workflow uses the self-hosted engine Mac to bui
 a complete editor on a tag and publishes
 an unsigned, ad-hoc-signed `.zip` and `.dmg` as a GitHub Release.
 
+**Mac jobs.** GitHub has few Mac machines, so the Mac jobs run only for releases and
+when started by hand (`gh workflow run ci.yml --ref <branch>`). On pull requests and
+pushes to `main` they are skipped.
+
 The GIMP engine and the adapter are not built on GitHub's hosted runners: the
 dependency prefix takes hours to build from source. They are checked locally
 (`scripts/engine-matrix.sh`, or its steps `scripts/build-engine.sh`,
