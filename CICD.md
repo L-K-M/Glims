@@ -7,6 +7,10 @@ with `--smoke-test`. The release workflow uses the self-hosted engine Mac to bui
 a complete editor on a tag and publishes
 an unsigned, ad-hoc-signed `.zip` and `.dmg` as a GitHub Release.
 
+**Mac jobs.** GitHub has few Mac machines, so the Mac jobs run only for releases and
+when started by hand (`gh workflow run ci.yml --ref <branch>`). On pull requests and
+pushes to `main` they are skipped.
+
 The GIMP engine and the adapter are not built on GitHub's hosted runners: the
 dependency prefix takes hours to build from source. They are checked locally
 (`scripts/engine-matrix.sh`, or its steps `scripts/build-engine.sh`,
@@ -18,7 +22,7 @@ CI shell build is explicitly for interface verification only.
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | Pull requests, pushes to `main`, manual dispatch | License and bundle-id assertions, script syntax, `swift build`, `swift test`, `.app` assembly with the notices check, a smoke launch, on a pinned Xcode toolchain. |
+| `.github/workflows/ci.yml` | Pull requests and pushes to `main` (without the Mac job), manual dispatch | License and bundle-id assertions, script syntax, `swift build`, `swift test`, `.app` assembly with the notices check, a smoke launch, on a pinned Xcode toolchain. |
 | `.github/workflows/zai-code-review.yml` | Pull requests (opened / reopened / synchronize / ready for review) | Automated review pass with GLM 5.3 (deep) and StepFun step-5 (fast tier). |
 | `.github/workflows/engine-nightly.yml` | Nightly (02:17 UTC), manual dispatch | On a self-hosted Mac: `scripts/engine-matrix.sh` builds the pinned engine and upstream master, runs the adapter conformance tests, the interface diff, builds the app with each engine bundled and checks the bundle with the build trees unreadable. Never runs on pull requests. |
 | `.github/workflows/release.yml` | Pushing a `v*` tag (e.g. `v0.2.0`) | Check the tag against the committed versions, re-run tests, build the `.app`, package `.zip` + `.dmg`, check the notices inside both archives, publish a GitHub Release, then byte-compare the published assets. |
