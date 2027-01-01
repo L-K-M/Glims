@@ -49,9 +49,55 @@ static void constant_checks(GlimsEngine *e,Fixture *f,guint pattern){Snapshot be
 if(pattern==0){CHECK(render(e,f,route,dest,1,(GlimsRect){3,3,1,1},out,4)==GLIMS_STATUS_OK,"unit-scale opaque source/profile baseline succeeds");pixel_expected(out,rgb,1);CHECK(render(e,f,route,dest,1.25,(GlimsRect){3,3,1,1},out,4)==GLIMS_STATUS_OK,"fractional corner render succeeds");pixel_expected(out,rgb,.09);}else{CHECK(render(e,f,route,dest,.5,(GlimsRect){0,0,1,1},out,4)==GLIMS_STATUS_OK,"dyadic transparent checker render succeeds");pixel_expected(out,rgb,.5);}
   if(pattern==1){guint8 reduced[3*3*4];memset(reduced,0,sizeof reduced);CHECK(render(e,f,route,dest,.75,(GlimsRect){0,0,3,3},reduced,12)==GLIMS_STATUS_OK,"non-dyadic reduction succeeds");guint partial=0;for(guint i=0;i<9;i++){double a=reduced[i*4+3]/255.;if(a>0&&a<1)partial++;for(guint c=0;c<3;c++)CHECK(abs((int)reduced[4*i+c]-byte(rgb[c]*a))<=2,"non-dyadic covered-color invariant has no nonlinear transparent fringe");}CHECK(partial>0,"non-dyadic test positively has fractional alpha");}}
  CHECK(snapshot(e,f,&after)&&equal_snap(&before,&after),"ordinary renders preserve source pixels/profile/mask/history/dirty");snap_free(&after);snap_free(&before);}
+
+/* Compare a pan after a nearby read with the same view rendered after
+ * releasing the sampler. Use distinct pixel canaries so two incomplete
+ * writes cannot agree, and check the stride padding independently. */
+static void pan_check(GlimsEngine *e, Fixture *f, double scale, GlimsRect area, guint padding)
+{
+ GlimsOpenImage *open=glims_lookup_image(e,f->id);
+ CHECK(open!=NULL,"pan source is open");
+ if(!open)return;
+ gsize width=4*area.width, stride=width+padding, size=stride*area.height;
+ g_autofree guint8 *seed=g_malloc0(width*area.height);
+ g_autofree guint8 *actual=g_malloc(size);
+ g_autofree guint8 *fresh=g_malloc(size);
+ for(guint route=0;route<=1;route++){
+  memset(actual,0xa5,size);
+  memset(fresh,0x5a,size);
+  printf("PAN route=%u scale=%g move=%d,%d\n",route,scale,area.x,area.y);
+  CHECK(render(e,f,route,&srgb,scale,(GlimsRect){0,0,area.width,area.height},seed,width)==GLIMS_STATUS_OK,
+        "initial view renders");
+  CHECK(render(e,f,route,&srgb,scale,area,actual,stride)==GLIMS_STATUS_OK,"panned view renders");
+  glims_display_sample_free(open->display_sample);
+  open->display_sample=NULL;
+  CHECK(render(e,f,route,&srgb,scale,area,fresh,stride)==GLIMS_STATUS_OK,"fresh view renders");
+  gboolean equal=TRUE, intact=TRUE;
+  for(gint y=0;y<area.height;y++){
+   equal &= memcmp(actual+y*stride,fresh+y*stride,width)==0;
+   for(gsize x=width;x<stride;x++)
+    intact &= actual[y*stride+x]==0xa5 && fresh[y*stride+x]==0x5a;
+  }
+  CHECK(equal,"panned pixels match fresh sampling");
+  CHECK(intact,"panning and fresh sampling preserve row padding");
+ }
+}
+
+static void pan_checks(GlimsEngine *e, Fixture *f)
+{
+ const double scales[]={.5,.75,1.25};
+ const GlimsRect moves[]={{1,0,4,4},{-1,0,4,4},{0,1,4,4},{0,-1,4,4},{1,1,4,4}};
+ for(guint s=0;s<G_N_ELEMENTS(scales);s++)
+  for(guint m=0;m<G_N_ELEMENTS(moves);m++)
+   pan_check(e,f,scales[s],moves[m],3);
+}
+
 static void wide_checks(GlimsEngine *e){const float color[3]={.8f,.2f,.1f};Fixture f;CHECK(fixture_new(e,&f,FALSE,&srgb,267,3,FALSE,1,color),"odd-width RGB fixture creates");if(!f.id)return;double src[3]={color[0],color[1],color[2]},rgb[3];oracle_color(&f,&srgb,FALSE,src,rgb);Snapshot before,after;CHECK(snapshot(e,&f,&before),"wide source snapshot");guint width=348,height=4;guint8 *full=g_malloc0(width*height*4),*split=g_malloc0(width*height*4);CHECK(render(e,&f,1,&srgb,1.3,(GlimsRect){0,0,width,height},full,width*4)==GLIMS_STATUS_OK,"odd full-frame magnification succeeds");
  for(guint y=0;y<height;y++)for(guint x=0;x<width;x++)pixel_expected(full+4*(y*width+x),rgb,checker_alpha(f.w,f.h,x,y,1.3));
- CHECK(render(e,&f,1,&srgb,1.3,(GlimsRect){0,0,256,height},split,width*4)==GLIMS_STATUS_OK,"left partition succeeds");CHECK(render(e,&f,1,&srgb,1.3,(GlimsRect){256,0,width-256,height},split+256*4,width*4)==GLIMS_STATUS_OK,"offset right partition succeeds");CHECK(!memcmp(full,split,width*height*4),"global magnification is byte-identical across 256-pixel partition");CHECK(snapshot(e,&f,&after)&&equal_snap(&before,&after),"odd reads preserve exact source state");snap_free(&after);snap_free(&before);g_free(split);g_free(full);CHECK(api->image_close(e,f.id)==GLIMS_STATUS_OK,"odd fixture closes");}
+ CHECK(render(e,&f,1,&srgb,1.3,(GlimsRect){0,0,256,height},split,width*4)==GLIMS_STATUS_OK,"left partition succeeds");CHECK(render(e,&f,1,&srgb,1.3,(GlimsRect){256,0,width-256,height},split+256*4,width*4)==GLIMS_STATUS_OK,"offset right partition succeeds");CHECK(!memcmp(full,split,width*height*4),"global magnification is byte-identical across 256-pixel partition");
+ /* The shifted view spans the native 256-pixel sampling boundary. */
+ pan_check(e,&f,1.3,(GlimsRect){8,0,260,3},7);
+ CHECK(snapshot(e,&f,&after)&&equal_snap(&before,&after),"odd reads preserve exact source state");snap_free(&after);snap_free(&before);g_free(split);g_free(full);CHECK(api->image_close(e,f.id)==GLIMS_STATUS_OK,"odd fixture closes");}
 static void hdr_checks(GlimsEngine *e){const float color[3]={1,0,.5};Fixture f;CHECK(fixture_new(e,&f,FALSE,&linear,2,2,TRUE,2,color),"linear float HDR fixture creates");if(!f.id)return;const Babl *fmt=gimp_drawable_get_format(GIMP_DRAWABLE(f.layer));float raw[16]={-1,2,.5,1,1,0,.5,1,1,0,.5,1,1,0,.5,1};gegl_buffer_set(gimp_drawable_get_buffer(GIMP_DRAWABLE(f.layer)),GEGL_RECTANGLE(0,0,2,2),0,fmt,raw,GEGL_AUTO_ROWSTRIDE);gimp_drawable_update(GIMP_DRAWABLE(f.layer),0,0,2,2);float actual[16];gegl_buffer_get(gimp_drawable_get_buffer(GIMP_DRAWABLE(f.layer)),GEGL_RECTANGLE(0,0,2,2),1,fmt,actual,GEGL_AUTO_ROWSTRIDE,GEGL_ABYSS_NONE);CHECK(!memcmp(raw,actual,sizeof raw),"signed and extended source values positively survive seeding");double mean[3]={.5,.5,.5};for(guint route=1;route<3;route++){ICC *dest=route==1?&linear:&srgb;double rgb[3];oracle_color(&f,dest,route==2,mean,rgb);guint8 pixel[4];CHECK(render(e,&f,route,dest,.5,(GlimsRect){0,0,1,1},pixel,4)==GLIMS_STATUS_OK,"HDR dyadic reduction succeeds");pixel_expected(pixel,rgb,1);}CHECK(api->image_close(e,f.id)==GLIMS_STATUS_OK,"HDR fixture closes");}
 static void freshness_and_guards(GlimsEngine *e){const float color[3]={1,0,0};Fixture f;CHECK(fixture_new(e,&f,FALSE,&srgb,4,4,FALSE,0,color),"freshness fixture creates");if(!f.id)return;Snapshot baseline,after;CHECK(snapshot(e,&f,&baseline),"freshness baseline snapshot");guint8 pixel[4];CHECK(render(e,&f,1,&srgb,1.25,(GlimsRect){3,3,1,1},pixel,4)==GLIMS_STATUS_OK,"initial fractional cache warms");gimp_drawable_push_undo(GIMP_DRAWABLE(f.layer),"sampling fixture",NULL,0,0,4,4);const float edited[3]={0,1,0};fill_source(&f,2,edited);double green[3]={0,1,0};CHECK(render(e,&f,1,&srgb,1.25,(GlimsRect){3,3,1,1},pixel,4)==GLIMS_STATUS_OK,"post-edit render refreshes");pixel_expected(pixel,green,1);CHECK(api->image_undo(e,f.id)==GLIMS_STATUS_OK,"native pixel edit Undo succeeds");double red[3]={1,0,0};CHECK(render(e,&f,1,&srgb,1.25,(GlimsRect){3,3,1,1},pixel,4)==GLIMS_STATUS_OK,"post-Undo render refreshes");pixel_expected(pixel,red,.09);
  Snapshot guard_before;CHECK(snapshot(e,&f,&guard_before),"bounds/BUSY read-only baseline after legitimate Undo");
@@ -291,5 +337,5 @@ static void profile_damage_scales(GlimsEngine *e)
  CHECK(api->image_close(e,f.id)==GLIMS_STATUS_OK,"multi-scale damage fixture closes");
 }
 
-static GlimsStatus worker(GlimsEngine *e,gpointer unused){(void)unused;const float rgb[3]={.8f,.2f,.1f},g[3]={.25f,0,0};for(guint kind=0;kind<3;kind++)for(guint pattern=0;pattern<2;pattern++){Fixture f;CHECK(fixture_new(e,&f,kind==2,kind==0?&srgb:kind==1?&linear:&gray,4,4,FALSE,pattern,kind==2?g:rgb),"RGB/Gray profile sampling fixture creates");if(f.id){constant_checks(e,&f,pattern);CHECK(api->image_close(e,f.id)==GLIMS_STATUS_OK,"profile fixture closes");}}wide_checks(e);hdr_checks(e);freshness_and_guards(e);profile_damage_scales(e);private_tiny();persistent_checks();large_coordinate_checks();deepest_scale_checks();return GLIMS_STATUS_OK;}
+static GlimsStatus worker(GlimsEngine *e,gpointer unused){(void)unused;const float rgb[3]={.8f,.2f,.1f},g[3]={.25f,0,0};for(guint kind=0;kind<3;kind++)for(guint pattern=0;pattern<2;pattern++){Fixture f;CHECK(fixture_new(e,&f,kind==2,kind==0?&srgb:kind==1?&linear:&gray,4,4,FALSE,pattern,kind==2?g:rgb),"RGB/Gray profile sampling fixture creates");if(f.id){constant_checks(e,&f,pattern);pan_checks(e,&f);CHECK(api->image_close(e,f.id)==GLIMS_STATUS_OK,"profile fixture closes");}}wide_checks(e);hdr_checks(e);freshness_and_guards(e);profile_damage_scales(e);private_tiny();persistent_checks();large_coordinate_checks();deepest_scale_checks();return GLIMS_STATUS_OK;}
 int main(int argc,char **argv){if(argc!=2)return 2;const char *fixtures=g_getenv("GLIMS_DISPLAY_FIXTURES");if(!fixtures||!g_path_is_absolute(fixtures))return 2;if(!srgb_new()||!load_icc(fixtures,"linear-rgb.icc",&linear)||!load_icc(fixtures,"gray.icc",&gray)){icc_free(&gray);icc_free(&linear);icc_free(&srgb);return 2;}api=glims_engine_get_api(GLIMS_ENGINE_API_VERSION);if(!api||api->struct_size<offsetof(GlimsEngineAPI,image_render_proofed)+sizeof api->image_render_proofed||!api->image_render_proofed)return 2;gchar *user=g_build_filename(argv[1],"user",NULL),*cache=g_build_filename(argv[1],"cache",NULL);GlimsEngineConfig config={.struct_size=sizeof config,.user_directory=user,.cache_directory=cache};GlimsEngine *engine=NULL;char *error=NULL;GlimsStatus status=api->start(&config,&engine,&error);g_free(user);g_free(cache);if(status!=GLIMS_STATUS_OK||!engine){fprintf(stderr,"start %s\n",error?error:"");api->free_string(error);icc_free(&gray);icc_free(&linear);icc_free(&srgb);return 2;}api->free_string(error);status=glims_engine_call(engine,worker,NULL);api->stop(engine);icc_free(&gray);icc_free(&linear);icc_free(&srgb);printf("checks=%u failures=%u\n",checks,failures);return status==GLIMS_STATUS_OK&&!failures?0:1;}
