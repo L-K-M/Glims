@@ -126,6 +126,16 @@ extension EngineSmokeTest {
         check(oracle(imageA) == [bg] && documentA.selectedLayerIDs == [bg] && documentA.activeLayer == bg,
               "a single row click selects exactly that layer; the native read-back agrees")
 
+        let top = row(of: l2), bottom = row(of: bg)
+        if top >= 0 && top < bottom {
+            outline.selectRowIndexes(IndexSet(integersIn: top...bottom), byExtendingSelection: false)
+            settle(documentA)
+            check(oracle(imageA) == [l2, l1, bg] && documentA.activeLayer == l2,
+                  "extending upward across two rows makes the far end primary")
+            outline.selectRowIndexes(IndexSet(integer: row(of: bg)), byExtendingSelection: false)
+            settle(documentA)
+        }
+
         outline.selectRowIndexes(IndexSet(integer: row(of: l2)), byExtendingSelection: true)
         settle(documentA)
         check(oracle(imageA) == [l2, bg] && documentA.selectedLayerIDs == [l2, bg] && documentA.activeLayer == l2,
