@@ -40,8 +40,10 @@
 #include "core/gimpimage-resize.h"
 #include "core/gimpimage-rotate.h"
 #include "core/gimpimage-scale.h"
+#include "core/gimpimage-transform.h"
 #include "core/gimpimage-merge.h"
 #include "core/gimpimage-undo.h"
+#include "core/gimpundostack.h"
 #include "core/gimpitem.h"
 #include "core/gimplayer.h"
 #include "core/gimplayermask.h"
@@ -1093,6 +1095,53 @@ glims_layer_command (GlimsEngine  *engine,
   return GLIMS_STATUS_OK;
 }
 
+/* Layer > Merge Visible: GIMP's Image > Merge Visible Layers with the
+ * whole image as the container (not only the selected layer's group),
+ * Expand as Necessary, and hidden layers kept
+ * (app/actions/image-commands.c image_merge_layers_callback defaults).
+ * Fewer than two visible top-level layers is refused before any change,
+ * where GIMP would push an empty or single-layer merge step. */
+GlimsStatus
+glims_image_merge_visible (GlimsEngine  *engine,
+                           GlimsImageID  id,
+                           GlimsItemID  *result,
+                           char        **error)
+{
+  GlimsStatus     status;
+  GlimsOpenImage *open = glims_lookup_image (engine, id);
+  GimpImage      *image;
+  GList          *iter;
+  GList          *merged;  /* owned by the image */
+  gint            visible = 0;
+
+  if (result) *result = 0;
+  if (! open) return GLIMS_STATUS_NOT_FOUND;
+  status = glims_edit_ready (engine, open, error);
+  if (status != GLIMS_STATUS_OK) return status;
+  if (open->component_layout != GLIMS_COMPONENT_LAYOUT_ORDINARY)
+    {
+      glims_fail (error, NULL, "Merge Visible is available for ordinary layered images only.");
+      return GLIMS_STATUS_UNSUPPORTED;
+    }
+
+  image = open->image;
+  for (iter = gimp_image_get_layer_iter (image); iter; iter = iter->next)
+    if (! gimp_layer_is_floating_sel (iter->data) && gimp_item_get_visible (GIMP_ITEM (iter->data)))
+      visible++;
+  if (visible < 2)
+    return glims_fail (error, NULL, "Merge Visible needs at least two visible layers.");
+
+  merged = gimp_image_merge_visible_layers (image, gimp_get_user_context (engine->gimp),
+                                            GIMP_EXPAND_AS_NECESSARY, FALSE, FALSE, NULL);
+  if (! merged)
+    return glims_fail (error, NULL, "The visible layers could not be merged.");
+  /* The list is the image's own selection: read it, never free it. */
+  if (result) *result = gimp_item_get_id (GIMP_ITEM (merged->data));
+  gimp_image_flush (image);
+
+  return GLIMS_STATUS_OK;
+}
+
 GlimsStatus
 glims_layer_change (GlimsEngine            *engine,
                     GlimsImageID            id,
@@ -1179,7 +1228,18 @@ glims_layer_change (GlimsEngine            *engine,
                                    : "That blend mode is for painting, not for layers.");
           return GLIMS_STATUS_INVALID_ARGUMENT;
         }
-      gimp_layer_set_mode (layer, mode->value, TRUE);
+      {
+        /* GIMP resets the composite mode with every blend mode change,
+         * which would drop a clipped layer out of its clipping group.
+         * The mode undo records the composite mode too, so setting it
+         * back without its own undo step keeps undo and redo exact. */
+        gboolean clipped = gimp_layer_get_composite_mode (layer) ==
+                           GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP;
+
+        gimp_layer_set_mode (layer, mode->value, TRUE);
+        if (clipped && gimp_layer_mode_is_composite_mode_mutable (mode->value))
+          gimp_layer_set_composite_mode (layer, GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP, FALSE);
+      }
     }
   if ((change->properties & GLIMS_LAYER_NAME) &&
       ! gimp_item_rename (GIMP_ITEM (layer), change->name, &gerror))
@@ -1346,6 +1406,50 @@ glims_layer_transform (GlimsEngine  *engine,
   return GLIMS_STATUS_OK;
 }
 
+/* Maps an owned GlimsInterpolation to the engine's type; DEFAULT is the
+ * engine's preference. FALSE for a value the facade does not define. */
+static gboolean
+native_interpolation (GlimsEngine           *engine,
+                      uint32_t               interpolation,
+                      GimpInterpolationType *type)
+{
+  switch (interpolation)
+    {
+    case GLIMS_INTERPOLATION_DEFAULT: *type = engine->gimp->config->interpolation_type; return TRUE;
+    case GLIMS_INTERPOLATION_NONE:    *type = GIMP_INTERPOLATION_NONE;   return TRUE;
+    case GLIMS_INTERPOLATION_LINEAR:  *type = GIMP_INTERPOLATION_LINEAR; return TRUE;
+    case GLIMS_INTERPOLATION_CUBIC:   *type = GIMP_INTERPOLATION_CUBIC;  return TRUE;
+    case GLIMS_INTERPOLATION_NOHALO:  *type = GIMP_INTERPOLATION_NOHALO; return TRUE;
+    case GLIMS_INTERPOLATION_LOHALO:  *type = GIMP_INTERPOLATION_LOHALO; return TRUE;
+    default:                          return FALSE;
+    }
+}
+
+GlimsStatus
+glims_image_scale_with_interpolation (GlimsEngine  *engine,
+                                      GlimsImageID  id,
+                                      int32_t       width,
+                                      int32_t       height,
+                                      uint32_t      interpolation,
+                                      char        **error)
+{
+  GlimsStatus           status;
+  GimpImage            *image = writable_image (engine, id, &status);
+  GimpInterpolationType type;
+
+  if (! image)
+    return status;
+  if (! native_interpolation (engine, interpolation, &type))
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (width < 1 || height < 1 || width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
+    return glims_fail (error, NULL, "The new size must be between 1 and 524288 pixels.");
+
+  gimp_image_scale (image, width, height, type, NULL);
+  gimp_image_flush (image);
+
+  return GLIMS_STATUS_OK;
+}
+
 GlimsStatus
 glims_image_scale (GlimsEngine  *engine,
                    GlimsImageID  id,
@@ -1353,18 +1457,219 @@ glims_image_scale (GlimsEngine  *engine,
                    int32_t       height,
                    char        **error)
 {
-  GlimsStatus status;
-  GimpImage  *image = writable_image (engine, id, &status);
+  /* With the interpolation the engine's preferences name. */
+  return glims_image_scale_with_interpolation (engine, id, width, height,
+                                               GLIMS_INTERPOLATION_DEFAULT, error);
+}
+
+/* The image resolution, in pixels per inch. GIMP's own bounds live in
+ * libgimpbase/gimplimits.h; the facade owns the published copies. */
+GlimsStatus
+glims_image_resolution (GlimsEngine  *engine,
+                        GlimsImageID  id,
+                        double       *x_resolution,
+                        double       *y_resolution,
+                        char        **error)
+{
+  GlimsOpenImage *open = glims_lookup_image (engine, id);
+
+  /* A read that every state refresh makes, so like image_info it doesn't
+   * need an idle engine. */
+  if (! open)
+    return GLIMS_STATUS_NOT_FOUND;
+  if (! x_resolution || ! y_resolution)
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+
+  gimp_image_get_resolution (open->image, x_resolution, y_resolution);
+  return GLIMS_STATUS_OK;
+}
+
+/* True when `a` and `b` are the same resolution for GIMP's own change
+ * test (core/gimpimage.c gimp_image_set_resolution). */
+static gboolean
+same_resolution (double a, double b)
+{
+  return ABS (a - b) < 1e-5;
+}
+
+static GlimsStatus
+invalid_resolution (char **error)
+{
+  if (error)
+    *error = strdup ("The resolution must be between 0.005 and 1048576 pixels per inch.");
+  return GLIMS_STATUS_INVALID_ARGUMENT;
+}
+
+GlimsStatus
+glims_image_set_resolution (GlimsEngine  *engine,
+                               GlimsImageID  id,
+                               double        x_resolution,
+                               double        y_resolution,
+                               uint32_t      edit,
+                               char        **error)
+{
+  GlimsStatus    status;
+  GimpImage     *image = writable_image (engine, id, &status);
+  GimpUndoStack *undos;
+  double         current_x, current_y;
 
   if (! image)
     return status;
-  if (width < 1 || height < 1 || width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
-    return glims_fail (error, NULL, "The new size must be between 1 and 524288 pixels.");
+  if (edit != GLIMS_RESOLUTION_UNDOABLE && edit != GLIMS_RESOLUTION_CLEAN)
+    {
+      if (error) *error = strdup ("Unknown resolution edit mode.");
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+  if (! isfinite (x_resolution) || ! isfinite (y_resolution) ||
+      x_resolution < GLIMS_MIN_RESOLUTION || x_resolution > GLIMS_MAX_RESOLUTION ||
+      y_resolution < GLIMS_MIN_RESOLUTION || y_resolution > GLIMS_MAX_RESOLUTION)
+    return invalid_resolution (error);
 
-  /* With the interpolation the engine's preferences name. */
-  gimp_image_scale (image, width, height, engine->gimp->config->interpolation_type, NULL);
+  /* Component documents take a resolution when they are created. Their
+   * editing operations are admitted one by one, and this isn't one. */
+  if (edit != GLIMS_RESOLUTION_CLEAN && glims_lookup_image (engine, id)->component_document)
+    {
+      if (error) *error = strdup ("This command is not available for component documents.");
+      return GLIMS_STATUS_UNSUPPORTED;
+    }
+
+  if (edit == GLIMS_RESOLUTION_CLEAN)
+    {
+      /* File > New: the resolution is part of the image's initial state,
+       * so it must not leave an undo step. Only a freshly created image
+       * qualifies; one that already has history keeps that history. */
+      undos = gimp_image_get_undo_stack (image);
+      if (! undos || gimp_undo_stack_get_depth (undos) != 0 ||
+          gimp_undo_stack_get_depth (gimp_image_get_redo_stack (image)) != 0)
+        return glims_fail (error, NULL, "The resolution can only be set without an undo step on a new image.");
+      gimp_image_undo_disable (image);
+      gimp_image_set_resolution (image, x_resolution, y_resolution);
+      gimp_image_undo_enable (image);
+      gimp_image_clean_all (image);
+      return GLIMS_STATUS_OK;
+    }
+
+  gimp_image_get_resolution (image, &current_x, &current_y);
+  if (same_resolution (x_resolution, current_x) && same_resolution (y_resolution, current_y))
+    return GLIMS_STATUS_OK;
+
+  gimp_image_set_resolution (image, x_resolution, y_resolution);
   gimp_image_flush (image);
+  return GLIMS_STATUS_OK;
+}
 
+GlimsStatus
+glims_image_resize (GlimsEngine  *engine,
+                      GlimsImageID  id,
+                      int32_t       width,
+                      int32_t       height,
+                      double        x_resolution,
+                      double        y_resolution,
+                      uint32_t      interpolation,
+                      char        **error)
+{
+  GlimsStatus           status;
+  GimpImage            *image = writable_image (engine, id, &status);
+  GimpInterpolationType type;
+  double                current_x, current_y;
+
+  if (! image)
+    return status;
+  if (! native_interpolation (engine, interpolation, &type))
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (width < 1 || height < 1 || width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
+    {
+      if (error) *error = strdup ("The new size must be between 1 and 524288 pixels.");
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+  if (! isfinite (x_resolution) || ! isfinite (y_resolution) ||
+      x_resolution < GLIMS_MIN_RESOLUTION || x_resolution > GLIMS_MAX_RESOLUTION ||
+      y_resolution < GLIMS_MIN_RESOLUTION || y_resolution > GLIMS_MAX_RESOLUTION)
+    return invalid_resolution (error);
+
+  gimp_image_get_resolution (image, &current_x, &current_y);
+  if (width == gimp_image_get_width (image) && height == gimp_image_get_height (image) &&
+      same_resolution (x_resolution, current_x) && same_resolution (y_resolution, current_y))
+    return GLIMS_STATUS_OK;
+
+  /* GIMP's Image Size callback (app/actions/image-commands.c
+   * image_scale_callback) opens one Scale Image undo group, sets the
+   * resolution, then scales only when the dimensions change. */
+  if (! gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_SCALE, "Scale Image"))
+    return glims_fail (error, NULL, "The image history could not group the size change.");
+  gimp_image_set_resolution (image, x_resolution, y_resolution);
+  if (width != gimp_image_get_width (image) || height != gimp_image_get_height (image))
+    gimp_image_scale (image, width, height, type, NULL);
+  gimp_image_undo_group_end (image);
+  gimp_image_flush (image);
+  return GLIMS_STATUS_OK;
+}
+
+/* Slot 252: the Crop tool's Fixed Target Size. The outer group wraps
+ * the undo groups gimp_image_crop and gimp_image_scale open themselves
+ * into one "Crop Image" step, so the crop, the resample and the
+ * resolution commit and undo together. */
+GlimsStatus
+glims_image_crop_resize (GlimsEngine  *engine,
+                         GlimsImageID  id,
+                         GlimsRect     rect,
+                         int32_t       width,
+                         int32_t       height,
+                         double        x_resolution,
+                         double        y_resolution,
+                         uint32_t      interpolation,
+                         char        **error)
+{
+  GlimsStatus           status;
+  GimpImage            *image = writable_image (engine, id, &status);
+  GimpInterpolationType type;
+  GeglRectangle         bounds;
+  double                current_x, current_y;
+  gboolean              crop_needed, scale_needed, resolution_needed;
+
+  if (! image)
+    return status;
+  if (! native_interpolation (engine, interpolation, &type))
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (width < 1 || height < 1 || width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
+    {
+      if (error) *error = strdup ("The target size must be between 1 and 524288 pixels.");
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+  if (! isfinite (x_resolution) || ! isfinite (y_resolution) ||
+      x_resolution < GLIMS_MIN_RESOLUTION || x_resolution > GLIMS_MAX_RESOLUTION ||
+      y_resolution < GLIMS_MIN_RESOLUTION || y_resolution > GLIMS_MAX_RESOLUTION)
+    return invalid_resolution (error);
+
+  bounds = (GeglRectangle) { 0, 0, gimp_image_get_width (image), gimp_image_get_height (image) };
+  if (! gegl_rectangle_intersect (&bounds, &bounds, GEGL_RECTANGLE (rect.x, rect.y, rect.width, rect.height)) ||
+      bounds.width < 1 || bounds.height < 1)
+    {
+      if (error) *error = strdup ("The crop rectangle is outside the image.");
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+
+  crop_needed = bounds.x != 0 || bounds.y != 0 ||
+    bounds.width != gimp_image_get_width (image) || bounds.height != gimp_image_get_height (image);
+  scale_needed = width != bounds.width || height != bounds.height;
+  gimp_image_get_resolution (image, &current_x, &current_y);
+  resolution_needed = ! same_resolution (x_resolution, current_x) ||
+    ! same_resolution (y_resolution, current_y);
+
+  if (! crop_needed && ! scale_needed && ! resolution_needed)
+    return GLIMS_STATUS_OK;
+
+  if (! gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_CROP, "Crop Image"))
+    return glims_fail (error, NULL, "The image history could not group the crop.");
+  if (crop_needed)
+    gimp_image_crop (image, gimp_get_user_context (engine->gimp), GIMP_FILL_TRANSPARENT,
+                     bounds.x, bounds.y, bounds.width, bounds.height, TRUE);
+  if (scale_needed)
+    gimp_image_scale (image, width, height, type, NULL);
+  if (resolution_needed)
+    gimp_image_set_resolution (image, x_resolution, y_resolution);
+  gimp_image_undo_group_end (image);
+  gimp_image_flush (image);
   return GLIMS_STATUS_OK;
 }
 
@@ -1417,14 +1722,11 @@ admit_transform_storage (GimpDrawable *drawable, gint64 left, gint64 top,
  * representation so equivalent H, 2H and -3H use the same near plane.
  * Keep affine W=1 unchanged, including its existing rounding behavior. */
 static GlimsStatus
-normalize_transform (GimpLayer *layer, GimpMatrix3 *matrix, char **error)
+normalize_transform_at (gdouble cx, gdouble cy, GimpMatrix3 *matrix,
+                        const char *flattened, char **error)
 {
-  gint x, y;
-  gdouble cx, cy, w, determinant;
+  gdouble w, determinant;
   GimpMatrix3 inverse;
-  gimp_item_get_offset (GIMP_ITEM (layer), &x, &y);
-  cx = x + gimp_item_get_width (GIMP_ITEM (layer)) / 2.0;
-  cy = y + gimp_item_get_height (GIMP_ITEM (layer)) / 2.0;
   w = matrix->coeff[2][0] * cx + matrix->coeff[2][1] * cy + matrix->coeff[2][2];
   if (! isfinite (w) || w == 0)
     return invalid_transform (error, "The transform crosses a perspective horizon. Move its corners closer together.");
@@ -1437,7 +1739,7 @@ normalize_transform (GimpLayer *layer, GimpMatrix3 *matrix, char **error)
       }
   determinant = gimp_matrix3_determinant (matrix);
   if (! isfinite (determinant) || fabs (determinant) < 1e-9)
-    return invalid_transform (error, "The transform would flatten the layer or exceed its numeric range.");
+    return invalid_transform (error, flattened);
   inverse = *matrix;
   gimp_matrix3_invert (&inverse);
   for (gint row = 0; row < 3; row++)
@@ -1445,6 +1747,17 @@ normalize_transform (GimpLayer *layer, GimpMatrix3 *matrix, char **error)
       if (! isfinite (inverse.coeff[row][column]))
         return invalid_transform (error, "The inverse transform is not finite.");
   return GLIMS_STATUS_OK;
+}
+
+static GlimsStatus
+normalize_transform (GimpLayer *layer, GimpMatrix3 *matrix, char **error)
+{
+  gint x, y;
+  gimp_item_get_offset (GIMP_ITEM (layer), &x, &y);
+  return normalize_transform_at (x + gimp_item_get_width (GIMP_ITEM (layer)) / 2.0,
+                                 y + gimp_item_get_height (GIMP_ITEM (layer)) / 2.0, matrix,
+                                 "The transform would flatten the layer or exceed its numeric range.",
+                                 error);
 }
 
 /* Bound every destination before native integer casts or mutation. The
@@ -1628,6 +1941,36 @@ preview_transform_raster (GimpLayer *layer, const GimpMatrix3 *matrix,
 }
 
 static GlimsStatus
+transform_from_matrix (const GlimsMatrix *matrix, GimpMatrix3 *transform, char **error)
+{
+  for (gint row = 0; row < 3; row++)
+    for (gint column = 0; column < 3; column++)
+      {
+        if (! isfinite (matrix->m[row][column]))
+          return invalid_transform (error, "The transform is not a finite matrix.");
+        transform->coeff[row][column] = matrix->m[row][column];
+      }
+  return GLIMS_STATUS_OK;
+}
+
+static GlimsStatus
+transform_interpolation (GlimsEngine *engine, uint32_t interpolation, GimpInterpolationType *type,
+                         char **error)
+{
+  switch (interpolation)
+    {
+    case GLIMS_INTERPOLATION_DEFAULT: *type = engine->gimp->config->interpolation_type; break;
+    case GLIMS_INTERPOLATION_NONE:    *type = GIMP_INTERPOLATION_NONE;   break;
+    case GLIMS_INTERPOLATION_LINEAR:  *type = GIMP_INTERPOLATION_LINEAR; break;
+    case GLIMS_INTERPOLATION_CUBIC:   *type = GIMP_INTERPOLATION_CUBIC;  break;
+    case GLIMS_INTERPOLATION_NOHALO:  *type = GIMP_INTERPOLATION_NOHALO; break;
+    case GLIMS_INTERPOLATION_LOHALO:  *type = GIMP_INTERPOLATION_LOHALO; break;
+    default:                          return invalid_transform (error, "The interpolation method is not supported.");
+    }
+  return GLIMS_STATUS_OK;
+}
+
+static GlimsStatus
 transform_layer_matrix (GlimsEngine       *engine,
                               GlimsImageID       id,
                               GlimsItemID        layer_id,
@@ -1642,34 +1985,17 @@ transform_layer_matrix (GlimsEngine       *engine,
   GimpLayer             *layer;
   GimpMatrix3            transform;
   GimpInterpolationType  type;
-  gint                   row, column;
 
   if (! image)
     return status;
   if (! matrix)
     return GLIMS_STATUS_INVALID_ARGUMENT;
-
-  for (row = 0; row < 3; row++)
-    for (column = 0; column < 3; column++)
-      {
-        if (! isfinite (matrix->m[row][column]))
-          {
-            glims_fail (error, NULL, "The transform is not a finite matrix.");
-            return GLIMS_STATUS_INVALID_ARGUMENT;
-          }
-        transform.coeff[row][column] = matrix->m[row][column];
-      }
-
-  switch (interpolation)
-    {
-    case GLIMS_INTERPOLATION_DEFAULT: type = engine->gimp->config->interpolation_type; break;
-    case GLIMS_INTERPOLATION_NONE:    type = GIMP_INTERPOLATION_NONE;   break;
-    case GLIMS_INTERPOLATION_LINEAR:  type = GIMP_INTERPOLATION_LINEAR; break;
-    case GLIMS_INTERPOLATION_CUBIC:   type = GIMP_INTERPOLATION_CUBIC;  break;
-    case GLIMS_INTERPOLATION_NOHALO:  type = GIMP_INTERPOLATION_NOHALO; break;
-    case GLIMS_INTERPOLATION_LOHALO:  type = GIMP_INTERPOLATION_LOHALO; break;
-    default:                          return GLIMS_STATUS_INVALID_ARGUMENT;
-    }
+  status = transform_from_matrix (matrix, &transform, error);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+  status = transform_interpolation (engine, interpolation, &type, error);
+  if (status != GLIMS_STATUS_OK)
+    return status;
 
   layer = find_layer (image, layer_id);
   if (! layer)
@@ -1743,6 +2069,87 @@ glims_layer_transform_matrix_captured (GlimsEngine *engine, GlimsImageID image, 
     return GLIMS_STATUS_INVALID_ARGUMENT;
   return transform_layer_matrix (engine, image, layer, &request->matrix, request->interpolation,
                                   &request->expected_bounds, TRANSFORM_COMMIT, error);
+}
+
+/* Quick Mask > Free Transform > Quick Mask, and a saved selection: the
+ * native transform tool's channel commit. GIMP clips every channel to
+ * its canvas-sized buffer (gimp_channel_get_clip), so pass CLIP: the
+ * layer path's ADJUST would grow and shift it. */
+GlimsStatus
+glims_channel_transform_matrix_captured (GlimsEngine *engine, GlimsImageID id, GlimsItemID channel_id,
+                                         const GlimsLayerTransformRequest *request, char **error)
+{
+  GlimsStatus            status;
+  GimpImage             *image;
+  GimpChannel           *channel;
+  GimpMatrix3            transform;
+  GimpInterpolationType  type;
+  gint                   x, y, width, height, offset_x, offset_y, bpp;
+  guint64                pixels;
+  const gdouble          coordinate_limit = 2.0 * GIMP_MAX_IMAGE_SIZE;
+
+  if (! request || request->struct_size < sizeof *request || channel_id <= 0 ||
+      request->expected_bounds.width < 1 || request->expected_bounds.height < 1)
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  image = writable_image (engine, id, &status);
+  if (! image)
+    return status;
+  status = transform_from_matrix (&request->matrix, &transform, error);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+  status = transform_interpolation (engine, request->interpolation, &type, error);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+
+  channel = glims_find_channel (image, channel_id);
+  if (! channel)
+    return GLIMS_STATUS_NOT_FOUND;
+  if (gimp_channel_is_empty (channel) ||
+      ! gimp_item_bounds (GIMP_ITEM (channel), &x, &y, &width, &height))
+    return glims_fail (error, NULL, "The channel is empty, so there is nothing to transform.");
+  gimp_item_get_offset (GIMP_ITEM (channel), &offset_x, &offset_y);
+  x += offset_x;
+  y += offset_y;
+  if (x != request->expected_bounds.x || y != request->expected_bounds.y ||
+      width != request->expected_bounds.width || height != request->expected_bounds.height)
+    return glims_fail (error, NULL, "The channel changed while the transform was pending. Start the transform again.");
+
+  status = glims_check_item_locks (GIMP_ITEM (channel), GLIMS_LOCK_PIXELS | GLIMS_LOCK_POSITION, error);
+  if (status != GLIMS_STATUS_OK) return status;
+  status = check_transform_effect_bounds (GIMP_DRAWABLE (channel), error);
+  if (status != GLIMS_STATUS_OK) return status;
+  status = normalize_transform_at (x + width / 2.0, y + height / 2.0, &transform,
+                                   "The transform would flatten the channel or exceed its numeric range.",
+                                   error);
+  if (status != GLIMS_STATUS_OK) return status;
+  /* The box's corners must stay in front of the horizon and within the
+   * coordinates native sampling handles, as for a layer. */
+  for (gint corner = 0; corner < 4; corner++)
+    {
+      const gdouble px = (gdouble) x + (corner & 1 ? width : 0);
+      const gdouble py = (gdouble) y + (corner & 2 ? height : 0);
+      const gdouble w = transform.coeff[2][0] * px + transform.coeff[2][1] * py + transform.coeff[2][2];
+      gdouble out_x, out_y;
+      if (! isfinite (w) || w <= GIMP_TRANSFORM_NEAR_Z + 1e-9)
+        return invalid_transform (error, "The transform crosses a perspective horizon. Move its corners closer together.");
+      out_x = (transform.coeff[0][0] * px + transform.coeff[0][1] * py + transform.coeff[0][2]) / w;
+      out_y = (transform.coeff[1][0] * px + transform.coeff[1][1] * py + transform.coeff[1][2]) / w;
+      if (! isfinite (out_x) || ! isfinite (out_y) ||
+          fabs (out_x) > coordinate_limit || fabs (out_y) > coordinate_limit)
+        return invalid_transform (error, "The transformed channel would exceed the supported coordinates.");
+    }
+  /* CLIP writes the result into a new canvas-sized buffer. Bound it as
+   * the layer path bounds its destinations (GlimsMatrix): 512 MiB. */
+  bpp = babl_format_get_bytes_per_pixel (gimp_drawable_get_format (GIMP_DRAWABLE (channel)));
+  pixels = (guint64) gimp_item_get_width (GIMP_ITEM (channel)) *
+           (guint64) gimp_item_get_height (GIMP_ITEM (channel));
+  if (bpp < 1 || pixels > GLIMS_MAX_PIXEL_BUFFER_BYTES / (guint64) bpp)
+    return invalid_transform (error, "The transformed channel would exceed the 512 MiB output limit.");
+
+  gimp_item_transform (GIMP_ITEM (channel), gimp_get_user_context (engine->gimp), &transform,
+                       GIMP_TRANSFORM_FORWARD, type, GIMP_TRANSFORM_RESIZE_CLIP, NULL);
+  gimp_image_flush (image);
+  return GLIMS_STATUS_OK;
 }
 
 GlimsStatus
@@ -1822,6 +2229,315 @@ glims_image_resize_canvas (GlimsEngine      *engine,
   context = command_context (engine->gimp, NULL, fill);
   gimp_image_resize_with_layers (image, context, GIMP_FILL_BACKGROUND, width, height,
                                  offset_x, offset_y, GIMP_ITEM_SET_IMAGE_SIZED, FALSE, NULL);
+  g_object_unref (context);
+  gimp_image_flush (image);
+
+  return GLIMS_STATUS_OK;
+}
+
+#define GLIMS_ALIGN_LAYERS_MAX 256
+
+/* The image rectangle a layer's nontransparent pixels cover, as
+ * Photoshop measures layers for Align; a layer without alpha or with
+ * no visible pixel at all is measured by its bounds. */
+static GeglRectangle
+layer_content_bounds (GimpLayer *layer)
+{
+  GimpItem           *item = GIMP_ITEM (layer);
+  GeglBuffer         *buffer = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
+  GeglRectangle       extent = { 0, 0, gimp_item_get_width (item), gimp_item_get_height (item) };
+  GeglRectangle       bounds = extent;
+  GeglBufferIterator *iter;
+  gint                x0 = G_MAXINT, y0 = G_MAXINT, x1 = G_MININT, y1 = G_MININT;
+  gint                ox, oy;
+
+  gimp_item_get_offset (item, &ox, &oy);
+  if (gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+    {
+      iter = gegl_buffer_iterator_new (buffer, &extent, 0, babl_format ("A u8"),
+                                       GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
+      while (gegl_buffer_iterator_next (iter))
+        {
+          const guint8        *alpha = iter->items[0].data;
+          const GeglRectangle *roi   = &iter->items[0].roi;
+
+          for (gint y = 0; y < roi->height; y++)
+            for (gint x = 0; x < roi->width; x++)
+              if (alpha[y * roi->width + x])
+                {
+                  x0 = MIN (x0, roi->x + x);
+                  y0 = MIN (y0, roi->y + y);
+                  x1 = MAX (x1, roi->x + x + 1);
+                  y1 = MAX (y1, roi->y + y + 1);
+                }
+        }
+      if (x0 < x1)
+        bounds = (GeglRectangle) { x0, y0, x1 - x0, y1 - y0 };
+    }
+
+  bounds.x += ox;
+  bounds.y += oy;
+
+  return bounds;
+}
+
+typedef struct {
+  gboolean horizontal;  /* moves along x */
+  gdouble  anchor;      /* 0, 0.5 or 1 across the measured extent */
+} LayerAlignment;
+
+static gboolean
+layer_alignment (uint32_t alignment, LayerAlignment *out)
+{
+  static const gdouble anchors[] = { 0.0, 0.5, 1.0 };
+
+  if (alignment < GLIMS_ALIGN_TOP || alignment > GLIMS_DISTRIBUTE_RIGHT)
+    return FALSE;
+
+  /* Values 1..12: align or distribute, then vertical (top, center,
+   * bottom) or horizontal (left, center, right). */
+  {
+    guint within = (alignment - GLIMS_ALIGN_TOP) % 6;
+
+    out->horizontal = within >= 3;
+    out->anchor     = anchors[within % 3];
+  }
+
+  return TRUE;
+}
+
+static gdouble
+alignment_point (const GeglRectangle *r, const LayerAlignment *a)
+{
+  return a->horizontal ? r->x + r->width * a->anchor : r->y + r->height * a->anchor;
+}
+
+typedef struct {
+  GimpLayer *layer;
+  gdouble    point;
+  gint       order;
+} AlignTarget;
+
+static gint
+align_target_compare (gconstpointer a, gconstpointer b)
+{
+  const AlignTarget *x = a, *y = b;
+
+  if (x->point != y->point) return x->point < y->point ? -1 : 1;
+  return x->order - y->order;
+}
+
+static GlimsStatus
+invalid_alignment (char **error, const char *message)
+{
+  glims_fail (error, NULL, message);
+  return GLIMS_STATUS_INVALID_ARGUMENT;
+}
+
+GlimsStatus
+glims_image_align_layers (GlimsEngine        *engine,
+                          GlimsImageID        id,
+                          const GlimsItemID  *ids,
+                          int32_t             count,
+                          GlimsItemID         reference_id,
+                          uint32_t            alignment,
+                          char              **error)
+{
+  GlimsStatus     status;
+  GlimsOpenImage *open = glims_lookup_image (engine, id);
+  GimpImage      *image;
+  LayerAlignment  how;
+  gboolean        distribute;
+  GimpLayer      *layers[GLIMS_ALIGN_LAYERS_MAX];
+  AlignTarget     targets[GLIMS_ALIGN_LAYERS_MAX];
+  gint            shifts[GLIMS_ALIGN_LAYERS_MAX];
+  gint            n = 0, moving = 0;
+  GimpLayer      *reference = NULL;
+  GeglRectangle   reference_bounds = { 0 };
+
+  if (! open) return GLIMS_STATUS_NOT_FOUND;
+  status = glims_edit_ready (engine, open, error);
+  if (status != GLIMS_STATUS_OK) return status;
+  if (! layer_alignment (alignment, &how))
+    return invalid_alignment (error, "Unknown alignment.");
+  distribute = alignment >= GLIMS_DISTRIBUTE_TOP;
+  if (! ids || count < 1 || count > GLIMS_ALIGN_LAYERS_MAX)
+    return invalid_alignment (error, "Choose between 1 and 256 layers.");
+  if (open->component_layout != GLIMS_COMPONENT_LAYOUT_ORDINARY)
+    {
+      glims_fail (error, NULL, "Align and Distribute are available for ordinary layered images only.");
+      return GLIMS_STATUS_UNSUPPORTED;
+    }
+
+  image = open->image;
+  if (gimp_image_get_floating_selection (image))
+    return glims_fail (error, NULL, "Anchor or cancel the floating selection before aligning layers.");
+
+  for (gint i = 0; i < count; i++)
+    {
+      GimpLayer *layer = ids[i] > 0 ? find_layer (image, ids[i]) : NULL;
+
+      if (! layer)
+        return invalid_alignment (error, "A layer to align is not in this image.");
+      for (gint j = 0; j < i; j++)
+        if (layers[j] == layer)
+          return invalid_alignment (error, "A layer is listed twice.");
+      layers[i] = layer;
+    }
+
+  if (distribute)
+    {
+      if (reference_id != 0)
+        return invalid_alignment (error, "Distribute takes no reference.");
+    }
+  else if (reference_id != 0)
+    {
+      reference = find_layer (image, reference_id);
+      if (! reference)
+        return invalid_alignment (error, "The reference layer is not in this image.");
+      for (gint i = 0; i < count; i++)
+        if (gimp_viewable_is_ancestor (GIMP_VIEWABLE (layers[i]), GIMP_VIEWABLE (reference)))
+          return invalid_alignment (error, "Deselect the group containing the reference layer before aligning.");
+      reference_bounds = layer_content_bounds (reference);
+    }
+  else
+    {
+      GimpChannel *mask = gimp_image_get_mask (image);
+      gint         x, y, w, h;
+
+      if (gimp_channel_is_empty (mask) || ! gimp_item_bounds (GIMP_ITEM (mask), &x, &y, &w, &h))
+        return invalid_alignment (error, "Make a selection to align layers to.");
+      reference_bounds = (GeglRectangle) { x, y, w, h };
+    }
+
+  /* A layer inside another listed group moves with that group; the
+   * reference layer stays put. */
+  for (gint i = 0; i < count; i++)
+    {
+      gboolean nested = FALSE;
+
+      if (layers[i] == reference)
+        continue;
+      for (gint j = 0; j < count && ! nested; j++)
+        nested = j != i && gimp_viewable_is_ancestor (GIMP_VIEWABLE (layers[j]), GIMP_VIEWABLE (layers[i]));
+      if (nested)
+        continue;
+      status = glims_check_item_locks (GIMP_ITEM (layers[i]), GLIMS_LOCK_POSITION, error);
+      if (status != GLIMS_STATUS_OK)
+        return status;
+      targets[n] = (AlignTarget) { layers[i], 0, n };
+      n++;
+    }
+
+  if (distribute ? n < 3 : n < 1)
+    return invalid_alignment (error, distribute ? "Distribute needs at least three layers that move on their own."
+                                  : "Choose a layer to align besides the reference.");
+
+  for (gint i = 0; i < n; i++)
+    {
+      GeglRectangle bounds = layer_content_bounds (targets[i].layer);
+
+      targets[i].point = alignment_point (&bounds, &how);
+    }
+
+  if (distribute)
+    {
+      gdouble first, step;
+
+      qsort (targets, n, sizeof targets[0], (int (*) (const void *, const void *)) align_target_compare);
+      first = targets[0].point;
+      step  = (targets[n - 1].point - first) / (n - 1);
+      for (gint i = 0; i < n; i++)
+        shifts[i] = (i == 0 || i == n - 1) ? 0 : (gint) floor (first + i * step - targets[i].point + 0.5);
+    }
+  else
+    {
+      gdouble goal = alignment_point (&reference_bounds, &how);
+
+      for (gint i = 0; i < n; i++)
+        shifts[i] = (gint) floor (goal - targets[i].point + 0.5);
+    }
+
+  for (gint i = 0; i < n; i++)
+    if (shifts[i] != 0)
+      moving++;
+  if (moving == 0)
+    return GLIMS_STATUS_OK;
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_DISPLACE,
+                               distribute ? "Distribute Layers" : "Align Layers");
+  for (gint i = 0; i < n; i++)
+    if (shifts[i] != 0)
+      gimp_item_translate (GIMP_ITEM (targets[i].layer),
+                           how.horizontal ? shifts[i] : 0, how.horizontal ? 0 : shifts[i], TRUE);
+  gimp_image_undo_group_end (image);
+  gimp_image_flush (image);
+
+  return GLIMS_STATUS_OK;
+}
+
+#define GLIMS_ROTATE_ARBITRARY_LIMIT 359.99
+
+GlimsStatus
+glims_image_rotate_arbitrary (GlimsEngine      *engine,
+                              GlimsImageID      id,
+                              double            degrees,
+                              const GlimsColor *fill,
+                              char            **error)
+{
+  GlimsStatus     status;
+  GlimsOpenImage *open = glims_lookup_image (engine, id);
+  GimpImage      *image;
+  GimpContext    *context;
+  GimpMatrix3     matrix;
+  GList          *layers;
+  GList          *opaque = NULL;
+  GList          *iter;
+
+  if (! open) return GLIMS_STATUS_NOT_FOUND;
+  status = glims_edit_ready (engine, open, error);
+  if (status != GLIMS_STATUS_OK) return status;
+  if (! fill || ! isfinite (degrees) || degrees == 0.0 ||
+      fabs (degrees) > GLIMS_ROTATE_ARBITRARY_LIMIT)
+    {
+      glims_fail (error, NULL, "Enter an angle between -359.99 and 359.99 degrees, other than 0.");
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+  if (open->component_layout != GLIMS_COMPONENT_LAYOUT_ORDINARY)
+    {
+      glims_fail (error, NULL, "Arbitrary rotation is available for ordinary layered images only.");
+      return GLIMS_STATUS_UNSUPPORTED;
+    }
+
+  image = open->image;
+  if (gimp_image_get_floating_selection (image))
+    return glims_fail (error, NULL, "Anchor or cancel the floating selection before rotating the canvas.");
+
+  /* Layers without alpha (a background) come back from the transform with
+   * alpha added and transparent corners; flattening them onto `fill`
+   * afterwards gives them the background color, as classic editors do. */
+  layers = gimp_image_get_layer_list (image);
+  for (iter = layers; iter; iter = iter->next)
+    if (! GIMP_IS_GROUP_LAYER (iter->data) &&
+        ! gimp_drawable_has_alpha (GIMP_DRAWABLE (iter->data)))
+      opaque = g_list_prepend (opaque, iter->data);
+  g_list_free (layers);
+
+  gimp_matrix3_identity (&matrix);
+  gimp_transform_matrix_rotate_center (&matrix,
+                                       gimp_image_get_width (image) / 2.0,
+                                       gimp_image_get_height (image) / 2.0,
+                                       gimp_deg_to_rad (degrees));
+
+  context = command_context (engine->gimp, NULL, fill);
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_TRANSFORM, "Rotate Canvas");
+  gimp_image_transform (image, context, &matrix, GIMP_TRANSFORM_FORWARD,
+                        engine->gimp->config->interpolation_type,
+                        GIMP_TRANSFORM_RESIZE_ADJUST, NULL);
+  for (iter = opaque; iter; iter = iter->next)
+    gimp_layer_remove_alpha (iter->data, context);
+  gimp_image_undo_group_end (image);
+  g_list_free (opaque);
   g_object_unref (context);
   gimp_image_flush (image);
 

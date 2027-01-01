@@ -22,6 +22,16 @@ struct RecorderFileValue: Equatable {
     struct Record: Equatable {
         let ordinal: Int
         let outcome: Outcome
+        /// A successful layer-creating command names the symbol its new
+        /// layer was described under, so later rows can bind it. Duplicate
+        /// Layers, Merge Visible and Merge Group produce a symbol.
+        let produces: UUID?
+
+        init(ordinal: Int, outcome: Outcome, produces: UUID? = nil) {
+            self.ordinal = ordinal
+            self.outcome = outcome
+            self.produces = produces
+        }
     }
 
     let recordingID: UUID
@@ -29,14 +39,44 @@ struct RecorderFileValue: Equatable {
     let origin: Origin
     let symbols: [Symbol]
     let records: [Record]
+
+    /// Symbols naming layers that recorded commands create. Replay binds
+    /// them itself, so they are outputs and never matchable inputs.
+    /// Symbols naming layers that recorded commands create. Replay binds
+    /// them itself, so they are outputs and never matchable inputs. Caveat:
+    /// removing the row that produced a symbol drops it from this set while
+    /// rows still bound to it remain, so the orphaned symbol becomes
+    /// matchable as an input even though no row will ever create that layer.
+    var producedSymbols: Set<UUID> { Set(records.compactMap(\.produces)) }
+
+    /// Return an edited copy without losing the original target descriptions.
+    /// Loaded files can intentionally include unused symbols, which remain part
+    /// of their metadata even when a row is removed.
+    func removingRecord(at index: Int) throws -> RecorderFileValue {
+        guard records.indices.contains(index),
+              records.enumerated().allSatisfy({ $0.offset == $0.element.ordinal }) else {
+            throw RecorderFileError.invalid("That recording step is no longer available.")
+        }
+        var remaining = records
+        remaining.remove(at: index)
+        let renumbered = remaining.enumerated().map {
+            Record(ordinal: $0.offset, outcome: $0.element.outcome, produces: $0.element.produces)
+        }
+        return RecorderFileValue(recordingID: recordingID, name: name, origin: origin,
+                                 symbols: symbols, records: renumbered)
+    }
 }
 
 enum RecorderFileCommand: Equatable {
     struct Point: Equatable { let x: Double; let y: Double }
     struct Rect: Equatable { let x: Double; let y: Double; let width: Double; let height: Double }
+    /// A whole-pixel layer offset. Live deltas are integral, so the file
+    /// stores integers and never a fractional or native value.
+    struct Offset: Equatable { let x: Int; let y: Int }
     enum Operation: String { case replace, add, subtract, intersect }
     enum Selection: String { case all, none, invert, feather, grow, shrink, border, sharpen, fromAlpha }
     enum Transform: String { case rotate90, rotate180, rotate270, flipHorizontal, flipVertical }
+    enum Adjustment: String { case autoLevels, equalize, desaturate, addAlpha, removeAlpha }
     struct Options: Equatable {
         let operation: Operation
         let antialias: Bool
@@ -176,6 +216,15 @@ enum RecorderFileCommand: Equatable {
     /// Glims' owned interpolation tags, not native enum ordinals.
     enum LayerInterpolation: String { case none, linear, cubic, noHalo, loHalo }
 
+    /// Glims' owned layer-mask source tags, not native enum ordinals.
+    enum MaskSource: String { case white, black, alpha, alphaTransfer, selection, grayscale }
+
+    /// Glims' owned Layer > Matting operation tags, not native enum ordinals.
+    enum Matting: String { case defringe, removeBlackMatte, removeWhiteMatte }
+
+    /// Glims' owned clipping-group command tags, not native enum ordinals.
+    enum Clipping: String { case groupWithPrevious, ungroup, mergeGroup }
+
     /// Native scalar edits use paper intensity: zero is full ink, one paper.
     struct InkEdit: Equatable {
         enum Operation: String { case fill, clear, invert }
@@ -284,13 +333,61 @@ enum RecorderFileCommand: Equatable {
     case selectionShape(Shape, Options)
     case selectColor(Point, Options)
     case selectCommand(Selection, radius: Double)
+    /// Select ▸ Smooth…: a whole-pixel sample radius. The command is
+    /// image-wide; the record carries no target binding.
+    case smoothSelection(radius: Int)
+    /// Image > Adjust's one-click command: the adjustment and the exact
+    /// sRGB background Remove Alpha composites on. The record's paint
+    /// target binding names the target; the command carries no native id.
+    case adjustment(Adjustment, background: RecorderColor)
     /// Channel ▸ To Selection: only the combination operation is a command
     /// value; the explicit source channel is the record's `channel` binding.
     case channelToSelection(Operation)
     case transformImage(Transform)
+    case rotateCanvas(degrees: Double, fill: RecorderColor)
     case scale(width: Int, height: Int)
+    /// Image Size with an explicitly chosen resampling method.
+    case scaleWithInterpolation(width: Int, height: Int, interpolation: LayerInterpolation)
+    /// Image Size with Resample off: a new resolution, the pixels fixed.
+    case setResolution(x: Double, y: Double)
+    /// Image Size with Resample on: a new resolution and pixel size as one
+    /// undo step.
+    case resize(width: Int, height: Int, xResolution: Double, yResolution: Double,
+                interpolation: LayerInterpolation)
     case resizeCanvas(width: Int, height: Int, offset: Point, fill: RecorderColor)
     case crop(Rect)
+    /// The Crop tool's Fixed Target Size: a crop rectangle, the pixel
+    /// size to resample to and the resolution, as one undo step. Absent
+    /// resolutions (always both) keep the receiving image's own.
+    case cropResize(rect: Rect, width: Int, height: Int, xResolution: Double?, yResolution: Double?,
+                    interpolation: LayerInterpolation)
+    /// The Move tool's offset move. The explicit layer is the record's
+    /// `layer` binding; the offset is in whole image pixels.
+    case moveLayer(offset: Offset)
+    /// Layer ▸ Duplicate Layers with exactly one selected layer. The
+    /// explicit layer is the record's `layer` binding.
+    case duplicateLayers
+    /// Layer ▸ Delete Layers with exactly one selected layer. The explicit
+    /// layer is the record's `layer` binding.
+    case deleteLayers
+    /// Layer ▸ Merge Visible: image-wide, with the `none` binding.
+    case mergeVisible
+    /// Layer ▸ Mask ▸ Add: the owned source tag and whether the new mask
+    /// starts as the edit target. The explicit layer is the record's
+    /// `layer` binding.
+    case addLayerMask(source: MaskSource, edit: Bool)
+    /// Layer > Matting: the owned operation tag and the Defringe width
+    /// (nil for the matte commands). The explicit layer is the record's
+    /// `layer` binding.
+    case matting(Matting, width: Int?)
+    /// Layer > Group with Previous, Ungroup and Merge Group: the owned
+    /// command tag. The explicit layer is the record's `layer` binding;
+    /// Merge Group also names the merged layer as its produced symbol.
+    case clipping(Clipping)
+    /// Select ▸ Similar: threshold, antialiasing and sample-merged. The
+    /// sample-merged form needs the `none` binding; the drawable form
+    /// requires the captured context.
+    case selectSimilar(threshold: Double, antialias: Bool, sampleMerged: Bool)
     case layerProperties(LayerProperties)
     /// A committed Transform-tool affine. The explicit layer is the record's
     /// `layer` binding; the command itself carries no native identity.
@@ -311,6 +408,8 @@ enum RecorderFileCommand: Equatable {
     case applyLabLevels(LabLevels)
     case applyLabCurves(LabCurves)
     case completeLabStroke(RecorderLabStrokeCommand)
+    case completeLabLayerStroke(RecorderLabLayerStrokeCommand)
+    case fillLabLayer(RecorderLabLayerFillValue)
     /// A newly applied Curves adjustment with its whole accepted settings:
     /// the owned TRC tag and all five named channels, each preserving both
     /// curve representations and the HDR bypass flag. The explicit layer is
@@ -328,18 +427,39 @@ enum RecorderFileCommand: Equatable {
     /// record's `layer` binding; the command carries no native
     /// filter/effect identity.
     case applyHueSaturation(RecorderHueSaturationValue)
+    /// Image > Adjust > Variations: the accumulated tonal ranges and
+    /// master lightness/saturation. The explicit layer is the record's
+    /// `layer` binding; the command carries no native filter identity.
+    case applyVariations(RecorderVariationsValue)
+    /// Select > Color Range: the mode, fuzziness, Invert and sampled colors.
+    /// Target-independent like the whole-image selection commands.
+    case colorRange(RecorderColorRangeValue)
     /// A newly applied Brightness/Contrast adjustment with its whole
     /// accepted settings. The explicit layer is the record's `layer`
     /// binding; the command carries no native filter/effect identity.
     case applyBrightnessContrast(RecorderBrightnessContrastValue)
+    /// A newly applied Gaussian Blur with its whole accepted settings. The
+    /// explicit layer is the record's `layer` binding.
+    case applyGaussianBlur(RecorderGaussianBlurValue)
+    /// A newly applied Unsharp Mask with its whole accepted settings. The
+    /// explicit layer is the record's `layer` binding.
+    case applyUnsharpMask(RecorderUnsharpMaskValue)
+    /// A newly applied Replace Color adjustment with its whole accepted
+    /// settings: fuzziness, sampled colors and the three corrections. The
+    /// explicit layer is the record's `layer` binding; the command carries
+    /// no native filter/effect identity.
+    case applyReplaceColor(RecorderReplaceColorValue)
     case completeStroke(RecorderStrokeCommand)
+    case completeTabletStroke(RecorderTabletStrokeCommand)
 
     var isTargetIndependent: Bool {
         switch self {
-        case .layerProperties, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .completeStroke, .channelToSelection, .editInk, .applyInkLevels, .applyInkCurves, .completeInkStroke, .fillLab, .applyLabLevels, .applyLabCurves, .completeLabStroke: return false
+        case .layerProperties, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .applyGaussianBlur, .applyUnsharpMask, .applyReplaceColor, .completeStroke, .completeTabletStroke, .channelToSelection, .editInk, .applyInkLevels, .applyInkCurves, .completeInkStroke, .fillLab, .applyLabLevels, .applyLabCurves, .completeLabStroke, .completeLabLayerStroke, .fillLabLayer, .moveLayer, .duplicateLayers, .deleteLayers, .addLayerMask, .matting, .applyVariations, .clipping: return false
         case .selectColor(_, let options): return options.sampleMerged
+        case .selectSimilar(_, _, let sampleMerged): return sampleMerged
         case .selectCommand(.fromAlpha, _): return false
-        case .labSelection, .selectCommand, .selectionShape, .transformImage, .scale, .resizeCanvas, .crop: return true
+        case .labSelection, .selectCommand, .smoothSelection, .selectionShape, .transformImage, .rotateCanvas, .scale, .scaleWithInterpolation, .setResolution, .resize, .resizeCanvas, .crop, .cropResize, .mergeVisible, .colorRange: return true
+        case .adjustment: return false
         }
     }
 }
@@ -415,5 +535,74 @@ enum RecorderFileLimits {
             count += batch.count
         }
         return count
+    }
+}
+
+extension RecorderFileCommand.LayerInterpolation {
+    /// The owned file name of a facade interpolation.
+    init(_ value: EngineSession.Interpolation) {
+        switch value {
+        case .none: self = .none
+        case .linear: self = .linear
+        case .cubic: self = .cubic
+        case .noHalo: self = .noHalo
+        case .loHalo: self = .loHalo
+        }
+    }
+
+    var engine: EngineSession.Interpolation {
+        switch self {
+        case .none: return .none
+        case .linear: return .linear
+        case .cubic: return .cubic
+        case .noHalo: return .noHalo
+        case .loHalo: return .loHalo
+        }
+    }
+}
+
+extension RecorderFileCommand.Clipping {
+    /// The owned file name of a facade clipping command. Never store the
+    /// raw enum value: upstream can renumber it in a micro release.
+    init(_ value: EngineSession.ClippingCommand) {
+        switch value {
+        case .groupWithPrevious: self = .groupWithPrevious
+        case .ungroup: self = .ungroup
+        case .mergeGroup: self = .mergeGroup
+        }
+    }
+
+    var engine: EngineSession.ClippingCommand {
+        switch self {
+        case .groupWithPrevious: return .groupWithPrevious
+        case .ungroup: return .ungroup
+        case .mergeGroup: return .mergeGroup
+        }
+    }
+}
+
+extension RecorderFileCommand.MaskSource {
+    /// The owned file name of a facade mask source. Never store the raw
+    /// enum value: upstream can renumber it in a micro release.
+    init(_ value: EngineSession.MaskSource) {
+        switch value {
+        case .white: self = .white
+        case .black: self = .black
+        case .alpha: self = .alpha
+        case .alphaTransfer: self = .alphaTransfer
+        case .selection: self = .selection
+        case .grayscale: self = .grayscale
+        }
+    }
+
+    var engine: EngineSession.MaskSource {
+        switch self {
+        case .white: return .white
+        case .black: return .black
+        case .alpha: return .alpha
+        case .alphaTransfer: return .alphaTransfer
+        case .selection: return .selection
+        case .grayscale: return .grayscale
+        }
     }
 }

@@ -26,6 +26,12 @@ extension RecorderFileCodec {
                     pointCount += points.count
                 }
                 fileVersion = max(fileVersion, labSelectionVersion)
+            case .success(.fillLabLayer, _):
+                fileVersion = max(fileVersion, labLayerFillVersion)
+            case .success(.completeLabLayerStroke(let stroke), _):
+                let count = try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
+                pointCount += count
+                fileVersion = max(fileVersion, labLayerStrokeVersion)
             case .success(.completeLabStroke(let stroke), _):
                 let count = try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
                 pointCount += count
@@ -41,10 +47,18 @@ extension RecorderFileCodec {
                     }
                     inkIdentities[symbol] = identity
                 }
+            case .success(.completeTabletStroke(let stroke), _):
+                pointCount += try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
+                let required = stroke.settings.hasRecordedPaintOptions ? paintOptionsStrokeVersion :
+                    (stroke.settings.eraserBackground == nil ? tabletStrokeVersion : eraserBackgroundVersion)
+                fileVersion = max(fileVersion, required)
             case .success(.completeStroke(let stroke), _):
                 let count = try RecorderFileLimits.strokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
                 pointCount += count
-                fileVersion = max(fileVersion, strokeVersion)
+                let required = stroke.settings.hasRecordedPaintOptions ? paintOptionsStrokeVersion :
+                    (stroke.settings.eraserBackground != nil ? eraserBackgroundVersion :
+                    (stroke.settings.tool.isSponge ? spongeStrokeVersion : strokeVersion))
+                fileVersion = max(fileVersion, required)
             case .success(.channelToSelection, _):
                 // Version 3 covers both extensions; keep the highest.
                 fileVersion = max(fileVersion, channelVersion)
@@ -52,22 +66,61 @@ extension RecorderFileCodec {
                 fileVersion = max(fileVersion, layerTransformVersion)
             case .success(.transformProjectiveLayer, _):
                 fileVersion = max(fileVersion, projectiveLayerTransformVersion)
-            case .success(.applyLevels, _):
-                fileVersion = max(fileVersion, levelsVersion)
-            case .success(.applyCurves(let curves), _):
+            case .success(.applyLevels, let binding):
+                if case .context = binding {
+                    fileVersion = max(fileVersion, maskLevelsVersion)
+                } else {
+                    fileVersion = max(fileVersion, levelsVersion)
+                }
+            case .success(.applyCurves(let curves), let binding):
                 let count = curves.value.points.count + curves.red.points.count + curves.green.points.count
                     + curves.blue.points.count + curves.alpha.points.count
                 guard count <= RecorderFileLimits.points - pointCount else {
                     throw RecorderFileError.invalid("Invalid Curves point count.")
                 }
                 pointCount += count
-                fileVersion = max(fileVersion, curvesVersion)
+                if case .context = binding {
+                    fileVersion = max(fileVersion, maskCurvesVersion)
+                } else {
+                    fileVersion = max(fileVersion, curvesVersion)
+                }
             case .success(.applyColorBalance, _):
                 fileVersion = max(fileVersion, colorBalanceVersion)
             case .success(.applyHueSaturation, _):
                 fileVersion = max(fileVersion, hueSaturationVersion)
-            case .success(.applyBrightnessContrast, _):
-                fileVersion = max(fileVersion, brightnessContrastVersion)
+            case .success(.applyBrightnessContrast, let binding):
+                if case .context = binding {
+                    fileVersion = max(fileVersion, maskBrightnessContrastVersion)
+                } else {
+                    fileVersion = max(fileVersion, brightnessContrastVersion)
+                }
+            case .success(.rotateCanvas, _):
+                fileVersion = max(fileVersion, arbitraryRotationVersion)
+            case .success(.smoothSelection, _):
+                fileVersion = max(fileVersion, smoothSelectionVersion)
+            case .success(.adjustment, _):
+                fileVersion = max(fileVersion, adjustmentVersion)
+            case .success(.scaleWithInterpolation, _):
+                fileVersion = max(fileVersion, scaleInterpolationVersion)
+            case .success(.setResolution, _), .success(.resize, _):
+                fileVersion = max(fileVersion, imageResolutionVersion)
+            case .success(.cropResize, _):
+                fileVersion = max(fileVersion, cropResizeVersion)
+            case .success(.moveLayer, _), .success(.duplicateLayers, _), .success(.deleteLayers, _),
+                 .success(.mergeVisible, _), .success(.addLayerMask, _), .success(.selectSimilar, _):
+                fileVersion = max(fileVersion, layerEditsVersion)
+            case .success(.matting, _):
+                fileVersion = max(fileVersion, mattingVersion)
+            case .success(.clipping, _):
+                fileVersion = max(fileVersion, clippingVersion)
+            case .success(.applyVariations, _):
+                fileVersion = max(fileVersion, variationsVersion)
+            case .success(.colorRange, _):
+                fileVersion = max(fileVersion, colorRangeVersion)
+            case .success(.applyGaussianBlur, _), .success(.applyUnsharpMask, _):
+                fileVersion = max(fileVersion, blurFilterVersion)
+            case .success(.applyReplaceColor, _):
+                fileVersion = max(fileVersion, replaceColorVersion)
             case .success(.editInk, let binding), .success(.applyInkLevels, let binding):
                 fileVersion = max(fileVersion, inkVersion)
                 if case .ink(let symbol, let identity) = binding {
@@ -100,6 +153,7 @@ extension RecorderFileCodec {
                 fields["outcome"] = .string("success")
                 fields["command"] = try commandJSON(command)
                 fields["binding"] = try bindingJSON(binding)
+                if let produces = record.produces { fields["produces"] = id(produces) }
             case .failure(let reason): fields["outcome"] = .string("failure"); fields["reason"] = .string(reason)
             case .cancelled(let reason): fields["outcome"] = .string("cancelled"); fields["reason"] = .string(reason)
             }
@@ -125,6 +179,18 @@ extension RecorderFileCodec {
         }
         if fileVersion == labLevelsVersion, !hasLabLevels {
             throw RecorderFileError.invalid("Version 17 requires a successful Lab Levels command.")
+        }
+        if fileVersion == labLayerStrokeVersion, !value.records.contains(where: {
+            if case .success(.completeLabLayerStroke, _) = $0.outcome { return true }
+            return false
+        }) {
+            throw RecorderFileError.invalid("Version 18 requires a successful Lab layer stroke.")
+        }
+        if fileVersion == labLayerFillVersion, !value.records.contains(where: {
+            if case .success(.fillLabLayer, _) = $0.outcome { return true }
+            return false
+        }) {
+            throw RecorderFileError.invalid("Version 19 requires a successful Lab layer Fill.")
         }
         let symbols = try value.symbols.map { symbol in
             RecorderJSON.object(["id": id(symbol.id), "description": try descriptionJSON(symbol.description)])
@@ -201,6 +267,59 @@ extension RecorderFileCodec {
                         "first": try labStrokePointJSON(stroke.trace.first), "batches": .array(batches)])
     }
 
+    /// The recorded paint options: absent fields stay absent in the file.
+    private static func paintOptionsJSON(_ brush: RecorderStrokeCommand.Settings,
+                                         into settings: inout [String: RecorderJSON]) throws {
+        if let paintMode = brush.paintMode { settings["paintMode"] = .string(paintMode) }
+        if let spacing = brush.spacing { settings["spacing"] = try d(spacing) }
+        if let fade = brush.fade {
+            var fadeFields: [String: RecorderJSON] = ["steps": j(fade.steps)]
+            switch fade.target {
+            case .transparent:
+                fadeFields["target"] = .string("transparent")
+            case .background:
+                fadeFields["target"] = .string("background")
+                if let background = brush.fadeBackground {
+                    fadeFields["background"] = .object(["red": try d(background.red), "green": try d(background.green), "blue": try d(background.blue)])
+                }
+            }
+            settings["fade"] = .object(fadeFields)
+        }
+    }
+
+    private static func tabletStrokeJSON(_ value: RecorderTabletStrokeCommand) throws -> RecorderJSON {
+        let stroke = try value.validated()
+        _ = try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points)
+        let brush = stroke.settings
+        var settings: [String: RecorderJSON] = [
+            "tool": .string(brush.tool.rawValue), "size": try d(brush.size), "opacity": try d(brush.opacity),
+            "red": try d(brush.red), "green": try d(brush.green), "blue": try d(brush.blue),
+            "pressureSize": .bool(brush.pressureSize), "antiErase": .bool(brush.antiErase),
+        ]
+        if let hardness = brush.hardness { settings["hardness"] = try d(hardness) }
+        if let background = brush.eraserBackground {
+            settings["eraserBackground"] = .object(["red": try d(background.red), "green": try d(background.green), "blue": try d(background.blue)])
+        }
+        try paintOptionsJSON(brush, into: &settings)
+        let identity = stroke.facts.brush
+        var brushIdentity: [String: RecorderJSON] = ["name": .string(identity.name), "isInternal": .bool(identity.isInternal)]
+        if let collection = identity.collection { brushIdentity["collection"] = .string(collection) }
+        let facts = RecorderJSON.object(["brush": .object(brushIdentity), "fingerprint": .string(stroke.facts.fingerprint)])
+        let batches = try stroke.trace.batches.map { RecorderJSON.array(try $0.map(labStrokePointJSON)) }
+        return .object(["tag": .string("completeTabletStroke"), "settings": .object(settings), "facts": facts,
+                        "first": try labStrokePointJSON(stroke.trace.first), "batches": .array(batches)])
+    }
+
+    private static func labLayerStrokeJSON(_ value: RecorderLabLayerStrokeCommand) throws -> RecorderJSON {
+        let stroke = try value.validated()
+        let shared = RecorderInkStrokeCommand(settings: stroke.settings, trace: stroke.trace, facts: stroke.facts)
+        guard case .object(var fields) = try inkStrokeJSON(shared) else {
+            throw RecorderFileError.invalid("Could not encode the Lab layer stroke.")
+        }
+        fields["tag"] = .string("completeLabLayerStroke")
+        return .object(fields)
+    }
+
     private static func strokeJSON(_ value: RecorderStrokeCommand) throws -> RecorderJSON {
         let brush = value.settings
         var settings: [String: RecorderJSON] = [
@@ -209,6 +328,10 @@ extension RecorderFileCodec {
             "pressureSize": .bool(brush.pressureSize), "antiErase": .bool(brush.antiErase),
         ]
         if let hardness = brush.hardness { settings["hardness"] = try d(hardness) }
+        if let background = brush.eraserBackground {
+            settings["eraserBackground"] = .object(["red": try d(background.red), "green": try d(background.green), "blue": try d(background.blue)])
+        }
+        try paintOptionsJSON(brush, into: &settings)
         let identity = value.facts.brush
         var brushIdentity: [String: RecorderJSON] = ["name": .string(identity.name), "isInternal": .bool(identity.isInternal)]
         if let collection = identity.collection { brushIdentity["collection"] = .string(collection) }
@@ -253,13 +376,67 @@ extension RecorderFileCodec {
             return .object(["tag": .string("selectColor"), "point": try pointJSON(point), "options": try optionsJSON(options)])
         case .selectCommand(let command, let radius):
             return .object(["tag": .string("selectCommand"), "command": .string(command.rawValue), "radius": try d(radius)])
+        case .smoothSelection(let radius):
+            return .object(["tag": .string("smoothSelection"), "radius": j(radius)])
+        case .adjustment(let adjustment, let background):
+            return .object(["tag": .string("adjustment"), "adjustment": .string(adjustment.rawValue),
+                            "background": try colorJSON(background)])
         case .channelToSelection(let operation):
             return .object(["tag": .string("channelToSelection"), "operation": .string(operation.rawValue)])
         case .transformImage(let transform): return .object(["tag": .string("transformImage"), "transform": .string(transform.rawValue)])
+        case .rotateCanvas(let degrees, let fill):
+            return .object(["tag": .string("rotateCanvas"), "degrees": try d(degrees), "fill": try colorJSON(fill)])
         case .scale(let width, let height): return .object(["tag": .string("scale"), "width": j(width), "height": j(height)])
+        case .scaleWithInterpolation(let width, let height, let interpolation):
+            return .object(["tag": .string("scaleWithInterpolation"), "width": j(width), "height": j(height),
+                            "interpolation": .string(interpolation.rawValue)])
+        case .setResolution(let x, let y):
+            return .object(["tag": .string("setResolution"), "x": try d(x), "y": try d(y)])
+        case .resize(let width, let height, let xResolution, let yResolution, let interpolation):
+            return .object(["tag": .string("resize"), "width": j(width), "height": j(height),
+                            "xResolution": try d(xResolution), "yResolution": try d(yResolution),
+                            "interpolation": .string(interpolation.rawValue)])
         case .resizeCanvas(let width, let height, let offset, let color):
             return .object(["tag": .string("resizeCanvas"), "width": j(width), "height": j(height), "offset": try pointJSON(offset), "fill": try colorJSON(color)])
         case .crop(let rect): return .object(["tag": .string("crop"), "rect": try rectJSON(rect)])
+        case .cropResize(let rect, let width, let height, let xResolution, let yResolution, let interpolation):
+            var fields: [String: RecorderJSON] = ["tag": .string("cropResize"), "rect": try rectJSON(rect),
+                                                  "width": j(width), "height": j(height),
+                                                  "interpolation": .string(interpolation.rawValue)]
+            switch (xResolution, yResolution) {
+            case let (x?, y?):
+                fields["xResolution"] = try d(x)
+                fields["yResolution"] = try d(y)
+            case (nil, nil):
+                break
+            default:
+                // The decoder refuses this too; never write it as "keep".
+                throw RecorderFileError.invalid("A crop to a target size needs both resolutions or neither.")
+            }
+            return .object(fields)
+        case .moveLayer(let offset):
+            return .object(["tag": .string("moveLayer"),
+                            "offset": .object(["x": j(offset.x), "y": j(offset.y)])])
+        case .duplicateLayers:
+            return .object(["tag": .string("duplicateLayers")])
+        case .deleteLayers:
+            return .object(["tag": .string("deleteLayers")])
+        case .mergeVisible:
+            return .object(["tag": .string("mergeVisible")])
+        case .addLayerMask(let source, let edit):
+            return .object(["tag": .string("addLayerMask"), "source": .string(source.rawValue),
+                            "edit": .bool(edit)])
+        case .matting(let operation, let width):
+            var fields: [String: RecorderJSON] = ["tag": .string("matting"),
+                                                  "operation": .string(operation.rawValue)]
+            if let width { fields["width"] = j(width) }
+            return .object(fields)
+        case .clipping(let command):
+            return .object(["tag": .string("clipping"),
+                            "command": .string(command.rawValue)])
+        case .selectSimilar(let threshold, let antialias, let sampleMerged):
+            return .object(["tag": .string("selectSimilar"), "threshold": try d(threshold),
+                            "antialias": .bool(antialias), "sampleMerged": .bool(sampleMerged)])
         case .layerProperties(let properties):
             var fields: [String: RecorderJSON] = [:]
             if let name = properties.name { fields["name"] = .string(name) }
@@ -308,6 +485,27 @@ extension RecorderFileCodec {
                 "shadows": try rangeJSON(balance.shadows), "midtones": try rangeJSON(balance.midtones),
                 "highlights": try rangeJSON(balance.highlights),
                 "preserveLuminosity": .bool(balance.preserveLuminosity)])])
+        case .colorRange(let value):
+            let value = try value.validated()
+            return .object(["tag": .string("colorRange"),
+                            "mode": .string(value.mode.rawValue),
+                            "fuzziness": try d(value.fuzziness),
+                            "invert": .bool(value.invert),
+                            "samples": .array(try value.samples.map {
+                                .object(["red": try d($0.red), "green": try d($0.green),
+                                         "blue": try d($0.blue), "subtract": .bool($0.subtract)]) })])
+        case .applyVariations(let variations):
+            let variations = try variations.validated()
+            func rangeJSON(_ range: RecorderVariationsValue.Range) throws -> RecorderJSON {
+                .object(["cyanRed": try d(range.cyanRed), "magentaGreen": try d(range.magentaGreen),
+                    "yellowBlue": try d(range.yellowBlue)])
+            }
+            return .object(["tag": .string("applyVariations"), "settings": .object([
+                "shadows": try rangeJSON(variations.shadows),
+                "midtones": try rangeJSON(variations.midtones),
+                "highlights": try rangeJSON(variations.highlights),
+                "lightness": try d(variations.lightness),
+                "saturation": try d(variations.saturation)])])
         case .applyHueSaturation(let hueSaturation):
             let hueSaturation = try hueSaturation.validated()
             func rangeJSON(_ range: RecorderHueSaturationValue.Range) throws -> RecorderJSON {
@@ -323,6 +521,26 @@ extension RecorderFileCodec {
             let value = try value.validated()
             return .object(["tag": .string("applyBrightnessContrast"), "settings": .object([
                 "brightness": try d(value.brightness), "contrast": try d(value.contrast)])])
+        case .applyGaussianBlur(let value):
+            let value = try value.validated()
+            return .object(["tag": .string("applyGaussianBlur"), "settings": .object([
+                "deviationX": try d(value.deviationX), "deviationY": try d(value.deviationY),
+                "kernel": .string(value.kernel.rawValue), "abyss": .string(value.abyss.rawValue),
+                "clipsToInput": .bool(value.clipsToInput)])])
+        case .applyUnsharpMask(let value):
+            let value = try value.validated()
+            return .object(["tag": .string("applyUnsharpMask"), "settings": .object([
+                "radius": try d(value.radius), "amount": try d(value.amount),
+                "threshold": try d(value.threshold)])])
+        case .applyReplaceColor(let value):
+            let value = try value.validated()
+            return .object(["tag": .string("applyReplaceColor"), "settings": .object([
+                "fuzziness": try d(value.fuzziness),
+                "samples": .array(try value.samples.map {
+                    .object(["red": try d($0.red), "green": try d($0.green),
+                             "blue": try d($0.blue), "subtract": .bool($0.subtract)]) }),
+                "hue": try d(value.hue), "saturation": try d(value.saturation),
+                "lightness": try d(value.lightness)])])
         case .editInk(let edit):
             guard edit.isValid else { throw RecorderFileError.invalid("Invalid ink edit values.") }
             return .object(["tag": .string("editInk"), "operation": .string(edit.operation.rawValue),
@@ -348,8 +566,13 @@ extension RecorderFileCodec {
             guard curves.isValid else { throw RecorderFileError.invalid("Invalid ink Curves values.") }
             return .object(["tag": .string("applyInkCurves"), "samples": .array(try curves.samples.map { try d($0) })])
         case .completeLabStroke(let stroke): return try labStrokeJSON(stroke)
+        case .completeLabLayerStroke(let stroke): return try labLayerStrokeJSON(stroke)
+        case .fillLabLayer(let fill):
+            let value = try fill.validated()
+            return .object(["tag": .string("fillLabLayer"), "color": try colorJSON(value.color), "opacity": try d(value.opacity)])
         case .completeInkStroke(let stroke): return try inkStrokeJSON(stroke)
         case .completeStroke(let stroke): return try strokeJSON(stroke)
+        case .completeTabletStroke(let stroke): return try tabletStrokeJSON(stroke)
         }
     }
     private static func descriptionKindJSON(_ value: RecorderTargetDescription.Kind) -> RecorderJSON {

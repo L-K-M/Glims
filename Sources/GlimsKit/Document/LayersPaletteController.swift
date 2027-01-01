@@ -27,6 +27,8 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
     private static let dragType = NSPasteboard.PasteboardType("ch.lkmc.Glims.layerID")
 
     private weak var document: ImageDocument?
+    private var recorderObserver: UUID?
+    private var recorderActivity: (recording: Bool, replaying: Bool)?
     private let outline = NSOutlineView()
     private var reloading = false
     private var snapshot = LayerListSnapshot(document: nil, layers: [])
@@ -37,15 +39,20 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
         weak var document: ImageDocument?
         let owner: ObjectIdentifier
         let layer: Int32
+        let labIdentity: UUID?
         init(_ document: ImageDocument, _ layer: Int32) {
             self.document = document; owner = ObjectIdentifier(document); self.layer = layer
+            labIdentity = document.labLayerIdentities[layer]
         }
         func matches(_ other: OpacityTarget?) -> Bool {
             guard let other else { return false }
-            return document === other.document && other.owner == owner && other.layer == layer
+            return document === other.document && other.owner == owner && other.layer == layer && other.labIdentity == labIdentity
         }
         var isAvailable: Bool {
             guard let document else { return false }
+            if document.storage.layout == .layeredLab && document.recorder.isRecording {
+                guard let labIdentity, document.labLayerIdentities[layer] == labIdentity else { return false }
+            }
             return document.acceptsLayerProperties && !document.targetCommandIsPending
                 && document.layers.contains { $0.id == layer }
         }
@@ -303,7 +310,7 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
         opacityWrite = token
         opacityWriteTarget = captured
         opacityControl.isEnabled = false
-        owner.changeLayer(captured.layer, .init(opacity: opacity)) { [weak self] _ in
+        owner.changeLayer(captured.layer, .init(opacity: opacity), labIdentity: captured.labIdentity) { [weak self] _ in
             guard let self, self.opacityWrite == token else { return }
             self.opacityWrite = nil
             self.opacityWriteTarget = nil
@@ -327,6 +334,14 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
         let group = NSMenuItem(title: "New Layer Group", action: #selector(newLayerGroup(_:)), keyEquivalent: "")
         group.target = self
         menu.addItem(group)
+        for (title, command) in [("Group with Previous", EngineSession.ClippingCommand.groupWithPrevious),
+                                 ("Ungroup", .ungroup),
+                                 ("Merge Group", .mergeGroup)] {
+            let item = NSMenuItem(title: title, action: #selector(runClippingCommand(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(command.rawValue)
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
         let mask = NSMenuItem(title: "Mask", action: nil, keyEquivalent: "")
         mask.submenu = NSMenu(title: "Mask")
@@ -457,6 +472,28 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
     @objc private func newLayerGroup(_ sender: NSMenuItem) {
         guard document?.colorInfo.mode.usesNativeChannels != true else { return }
         document?.createGroup()
+    }
+
+    /// The palette menu's clipping commands run on the active layer, with
+    /// the same cached refusal as the Layer menu.
+    @objc private func runClippingCommand(_ sender: NSMenuItem) {
+        guard let command = EngineSession.ClippingCommand(rawValue: UInt32(sender.tag)) else { return }
+        document?.clippingEdit(command)
+    }
+
+    /// Option-click on a row's lower boundary toggles clipping between
+    /// that row and the sibling below it: Group with Previous when the
+    /// upper row is not clipped, Ungroup when it is. Both rows must be
+    /// layer siblings; effect rows and non-adjacent rows do nothing.
+    private func toggleClipping(for row: LayerRowView) {
+        guard let document, document.acceptsEdits,
+              let node = snapshot.tree.nodesByID[row.context.layerID] else { return }
+        let siblings = node.parent?.children ?? snapshot.tree.roots
+        guard let index = siblings.firstIndex(where: { $0 === node }),
+              index + 1 < siblings.count,
+              let upper = snapshot.layer(for: node, for: document, currentLayers: document.layers) else { return }
+        let command: EngineSession.ClippingCommand = upper.clipping.role == .clipped ? .ungroup : .groupWithPrevious
+        document.clippingEdit(command, layer: upper.id)
     }
 
     @objc private func toggleLock(_ sender: NSMenuItem) {
@@ -756,6 +793,12 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
             return menuItem.tag == Int(EngineSession.LayerCommand.new.rawValue) || document.activeLayer != nil
         case #selector(newLayerGroup(_:)):
             return document?.acceptsEdits == true
+        case #selector(runClippingCommand(_:)):
+            guard let document,
+                  let command = EngineSession.ClippingCommand(rawValue: UInt32(menuItem.tag)) else { return false }
+            let reason = document.clippingRefusal(command)
+            menuItem.toolTip = reason
+            return reason == nil
         case #selector(toggleLock(_:)):
             guard let document, let active = document.activeLayer else { return false }
             if document.hasMultipleSelectedLayers,
@@ -820,11 +863,26 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
             finishOpacityField()
             // A field-end callback can itself retarget the palette.
             guard generation == targetGeneration else { return }
+            if let recorderObserver { document?.removeRecorderObserver(recorderObserver) }
+            recorderObserver = nil
+            recorderActivity = target.map { ($0.recorder.isRecording, $0.recorder.isReplaying) }
             lastSyncedSelectionIDs = []
             selectedEffect = nil
             effectSelectionIsNew = false
         }
         document = target
+        if recorderObserver == nil, let target {
+            recorderObserver = target.addRecorderObserver { [weak self, weak target] in
+                guard let self, let target, self.document === target else { return }
+                let activity = (target.recorder.isRecording, target.recorder.isReplaying)
+                guard self.recorderActivity?.recording != activity.0 || self.recorderActivity?.replaying != activity.1 else { return }
+                self.recorderActivity = activity
+                DispatchQueue.main.async { [weak self, weak target] in
+                    guard let self, let target, self.document === target else { return }
+                    self.reload()
+                }
+            }
+        }
         reload()
     }
 
@@ -873,7 +931,8 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
         displayedDocument = shown
 
         snapshot = LayerListSnapshot(document: document, layers: document?.layers ?? [],
-                                     effects: document?.layerEffects ?? [:])
+                                     effects: document?.layerEffects ?? [:],
+                                     labIdentities: document?.labLayerIdentities ?? [:])
         outline.reloadData()
         for id in expandedGroupIDs {
             if let node = snapshot.tree.nodesByID[id] { outline.expandItem(node) }
@@ -1041,7 +1100,10 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
               (document.acceptsEdits || change.isLimitedLayerPropertyChange),
               (change.name == nil || document.acceptsLayerRename),
               LayerRowView.canChange(context, document: document, layers: document.layers) else { return false }
-        document.changeLayer(context.layerID, change)
+        if document.storage.layout == .layeredLab && document.recorder.isRecording {
+            guard let identity = context.labIdentity, document.labLayerIdentities[context.layerID] == identity else { return false }
+        }
+        document.changeLayer(context.layerID, change, labIdentity: context.labIdentity)
         return true
     }
 
@@ -1057,7 +1119,7 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
     static func detailsSuffix(for layer: EngineSession.Layer, floating: Bool = false) -> String {
         var details: [String] = []
         switch layer.kind {
-        case .group: details.append("group")
+        case .group: details.append(layer.clipping.role == .group ? "Clipping Group" : "group")
         case .text: details.append("text")
         case .link: details.append("linked")
         case .vector: details.append("vector")
@@ -1112,18 +1174,25 @@ final class LayersPaletteController: NSViewController, PaletteContent, PaletteEd
         // The native floating layer shows as a temporary row, labelled so.
         let isFloating = document.floatingState.isActive && document.floatingState.floating == layer.id
         let rowView = LayerRowView(layer: layer,
-                                   context: LayerRowView.Context(document: document, layerID: layer.id),
+                                   context: LayerRowView.Context(document: document, layerID: layer.id,
+                                                                 labIdentity: snapshot.labIdentity(for: layer.id)),
                                    details: Self.detailsSuffix(for: layer, floating: isFloating),
                                    locks: locks, mask: mask, activeTarget: target) { [weak self] context, change in
             self?.commitLayerChange(context, change) ?? false
         }
-        rowView.checkbox.isEnabled = document.acceptsLayerProperties
-        rowView.nameField.isEditable = document.acceptsLayerRename
+        let canRecordRow = document.storage.layout != .layeredLab || !document.recorder.isRecording ||
+            (rowView.context.labIdentity != nil && rowView.context.labIdentity == document.labLayerIdentities[layer.id])
+        rowView.checkbox.isEnabled = document.acceptsLayerProperties && canRecordRow
+        rowView.nameField.isEditable = document.acceptsLayerRename && canRecordRow
         rowView.layerThumb.isEnabled = document.acceptsLayerSelection
         rowView.maskThumb?.isEnabled = document.acceptsEdits
         rowView.onThumbnail = { [weak self, weak rowView] pick, option in
             guard let self, let rowView else { return }
             self.thumbnailPicked(pick, option, row: rowView)
+        }
+        rowView.onLowerBoundaryOptionClick = { [weak self, weak rowView] in
+            guard let self, let rowView else { return }
+            self.toggleClipping(for: rowView)
         }
         rowView.onEditEnded = { [weak self] in
             DispatchQueue.main.async { self?.reload() }

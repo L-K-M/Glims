@@ -22,6 +22,7 @@
 #include "display-sample.h"
 #include "component-document.h"
 #include "operation-posterize.h"
+#include "operation-replace-color.h"
 #include "operation-selective-color.h"
 #include "resource-mutation.h"
 #include "resource-rename.h"
@@ -54,9 +55,13 @@
 
 #include "core/gimp.h"
 #include "core/gimp-user-install.h"
+#include "core/gimpchannel.h"
 #include "core/gimpgrid.h"
 #include "core/gimpimage.h"
+#include "core/gimpimage-undo.h"
 #include "core/gimpitem.h"
+#include "core/gimplayer.h"
+#include "core/gimpobject.h"
 #include "core/gimpprojection.h"
 
 #include "paint/gimppaintcore.h"
@@ -1242,6 +1247,7 @@ engine_initialize (GlimsEngine  *engine,
 
   gimp_gegl_init (gimp);
   glims_operation_selective_color_register ();
+  glims_operation_replace_color_register ();
 
   /* The adapter's own operations register the way GIMP's do inside
    * gimp_gegl_init(): the held class reference puts the type in GEGL's
@@ -1566,6 +1572,8 @@ open_image_free (gpointer data)
         g_signal_handler_disconnect (projection, open->projection_update_handler);
       if (open->undo_event_handler)
         g_signal_handler_disconnect (open->image, open->undo_event_handler);
+      if (open->dirty_handler)
+        g_signal_handler_disconnect (open->image, open->dirty_handler);
       if (open->layers_changed_handler)
         g_signal_handler_disconnect (open->image, open->layers_changed_handler);
       if (open->mask_changed_handler)
@@ -1728,6 +1736,12 @@ api_engine_version (GlimsEngine *engine)
   return GIMP_VERSION;
 }
 
+static uint64_t
+api_brush_settings_features (void)
+{
+  return GLIMS_BRUSH_FEATURE_ERASER_BACKGROUND | GLIMS_BRUSH_FEATURE_PAINT_OPTIONS;
+}
+
 /* ---- Facade: marshalled calls ------------------------------------------
  * Each facade function packs its arguments, runs the matching glims_*
  * function on the engine thread and returns its status. */
@@ -1766,6 +1780,7 @@ typedef struct
 
 MARSHAL (image_new,    return glims_image_new (e, a->width, a->height, a->out, a->error);)
 MARSHAL (image_open,   return glims_image_open (e, a->string, a->out, a->error);)
+MARSHAL (image_open_psd_composite, return glims_image_open_psd_composite (e, a->string, a->out, a->error);)
 MARSHAL (image_close,  return glims_image_close (e, a->image);)
 MARSHAL (image_info,   return glims_image_info (e, a->image, a->out);)
 MARSHAL (image_render, return glims_image_render (e, a->image, a->number, a->area, a->pixels, a->stride);)
@@ -1819,6 +1834,80 @@ MARSHAL (image_crop, return glims_image_crop (e, a->image, a->area, a->error);)
 MARSHAL (image_transform, return glims_image_transform (e, a->image, (uint32_t) a->width);)
 MARSHAL (layer_transform, return glims_layer_transform (e, a->image, a->item, (uint32_t) a->width);)
 MARSHAL (image_scale, return glims_image_scale (e, a->image, a->width, a->height, a->error);)
+MARSHAL (image_scale_with_interpolation,
+         return glims_image_scale_with_interpolation (e, a->image, a->width, a->height,
+                                                      (uint32_t) a->n, a->error);)
+MARSHAL (image_resolution,
+         return glims_image_resolution (e, a->image, (double *) a->out, (double *) a->in_out,
+                                      a->error);)
+MARSHAL (image_set_resolution,
+         return glims_image_set_resolution (e, a->image, a->number, a->number2,
+                                             (uint32_t) a->n, a->error);)
+MARSHAL (image_resize,
+         return glims_image_resize (e, a->image, a->width, a->height, a->number, a->number2,
+                                     (uint32_t) a->n, a->error);)
+MARSHAL (image_crop_resize,
+         return glims_image_crop_resize (e, a->image, a->area, a->width, a->height,
+                                         a->number, a->number2, (uint32_t) a->n, a->error);)
+MARSHAL (layer_matting,
+         return glims_layer_matting (e, a->image, a->item, (uint32_t) a->width,
+                                     (uint32_t) a->height, a->error);)
+MARSHAL (edit_purge, return glims_edit_purge (e, a->image, (uint32_t) a->n, a->error);)
+MARSHAL (image_variations_apply, {
+  const GlimsVariationsSettings *settings = a->in;
+  return glims_image_variations_apply (e, a->image, a->item, settings, a->error);
+})
+MARSHAL (image_variations_preview, {
+  const GlimsVariationsSettings *settings = a->in;
+  return glims_image_variations_preview (e, a->image, a->item, settings, a->width,
+                                         a->pixels, a->stride, (uint8_t *) a->out, a->n,
+                                         (int32_t *) a->count, (int32_t *) a->in_out,
+                                         a->error);
+})
+MARSHAL (selection_color_range, {
+  const GlimsColorRangeSettings *settings = a->in;
+  return glims_selection_color_range (e, a->image, settings, a->error);
+})
+MARSHAL (color_range_preview, {
+  const GlimsColorRangeSettings *settings = a->in;
+  return glims_color_range_preview (e, a->image, settings, a->width, a->pixels,
+                                     a->stride, (int32_t *) a->count,
+                                     (int32_t *) a->in_out, a->error);
+})
+MARSHAL (image_layer_clipping, {
+  return glims_image_layer_clipping (e, a->image, (GlimsLayerClipping *) a->out,
+                                     a->capacity, a->count);
+})
+MARSHAL (layer_clipping_edit, {
+  return glims_layer_clipping_edit (e, a->image, a->item, (uint32_t) a->width,
+                                    (GlimsItemID *) a->out, a->error);
+})
+MARSHAL (image_apply_image, {
+  const GlimsApplyImageSettings *settings = a->in;
+  return glims_image_apply_image (e, a->image, a->item, settings, a->error);
+})
+MARSHAL (image_apply_image_preview, {
+  const GlimsApplyImageSettings *settings = a->in;
+  return glims_image_apply_image_preview (e, a->image, a->item, settings, a->width,
+                                          a->pixels, (int32_t) a->stride,
+                                          (int32_t *) a->count, (int32_t *) a->in_out,
+                                          a->error);
+})
+MARSHAL (image_calculations, {
+  const GlimsCalculationsSettings *settings = a->in;
+  return glims_image_calculations (e, settings, (GlimsImageID *) a->out,
+                                  (GlimsItemID *) a->in2, a->error);
+})
+MARSHAL (image_calculations_preview, {
+  const GlimsCalculationsSettings *settings = a->in;
+  return glims_image_calculations_preview (e, settings, a->width, a->pixels,
+                                           (int32_t) a->stride,
+                                           (int32_t *) a->count, (int32_t *) a->in_out,
+                                           a->error);
+})
+MARSHAL (image_merge_visible, return glims_image_merge_visible (e, a->image, a->out, a->error);)
+MARSHAL (selection_to_new_layer, return glims_selection_to_new_layer (e, a->image, a->item,
+                                                                      (uint32_t) a->width, a->out, a->error);)
 MARSHAL (fonts, return glims_fonts (e, a->out);)
 MARSHAL (text_layer_new, return glims_text_layer_new (e, a->image, a->string, a->in,
                                                       (GlimsPoint) { a->number, a->number2 },
@@ -2063,6 +2152,29 @@ stroke_begin_v2_on_engine (GlimsEngine *e, gpointer data)
                                 a->brush, a->packet, &a->stroke, a->error);
 }
 
+typedef struct
+{
+  GlimsImageID image;
+  GlimsItemID drawable;
+  GlimsResourceID brush_resource;
+  const GlimsBrushSettings *brush;
+  const GlimsStrokePacketV2 *packet;
+  const char *expected_fingerprint;
+  GlimsStrokeID stroke;
+  GlimsStrokeCaptureFacts facts;
+  char **error;
+} GlimsStrokeV2CaptureArgs;
+
+static GlimsStatus
+stroke_begin_v2_with_capture_facts_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsStrokeV2CaptureArgs *a = data;
+  return glims_stroke_begin_v2_with_capture_facts (e, a->image, a->drawable,
+                                                   a->brush_resource, a->brush, a->packet,
+                                                   a->expected_fingerprint, &a->stroke,
+                                                   &a->facts, a->error);
+}
+
 static GlimsStatus
 stroke_continue_v2_on_engine (GlimsEngine *e, gpointer data)
 {
@@ -2166,6 +2278,17 @@ api_image_open (GlimsEngine *e, const char *path, GlimsImageID *image, char **er
   return glims_facade_call (e, GLIMS_FACADE_OP_image_open,
                             (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_NONE, 0, { 0, 0 } },
                             image_open_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_open_psd_composite (GlimsEngine *e, const char *path, GlimsImageID *image, char **error)
+{
+  if (image) *image = 0;
+  if (error) *error = NULL;
+  GlimsArgs a = { .string = path, .out = image, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_open_psd_composite,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_NONE, 0, { 0, 0 } },
+                            image_open_psd_composite_on_engine, &a, error);
 }
 
 static GlimsStatus
@@ -2448,6 +2571,45 @@ api_stroke_begin_with_capture_facts (GlimsEngine *e, GlimsImageID image,
 }
 
 static GlimsStatus
+api_stroke_begin_v2_with_capture_facts (GlimsEngine *e, GlimsImageID image,
+                                         GlimsItemID drawable, GlimsResourceID brush_resource,
+                                         const GlimsBrushSettings *brush,
+                                         const GlimsStrokePacketV2 *packet,
+                                         const char *expected_fingerprint, GlimsStrokeID *out,
+                                         GlimsStrokeCaptureFacts *facts, char **error)
+{
+  if (out) *out = 0;
+  if (error) *error = NULL;
+  gboolean facts_ready = clear_stroke_capture_facts (facts);
+  if (!out || !brush || !packet || !facts_ready)
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+
+  GlimsStrokeV2CaptureArgs a = {
+    .image = image, .drawable = drawable, .brush_resource = brush_resource,
+    .brush = brush, .packet = packet, .expected_fingerprint = expected_fingerprint,
+    .facts = { .struct_size = sizeof (GlimsStrokeCaptureFacts) }, .error = error
+  };
+  GlimsStatus status = glims_facade_call (e, GLIMS_FACADE_OP_stroke_begin_v2_with_capture_facts,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { glims_facade_brush_source (brush), 0 } },
+                            stroke_begin_v2_with_capture_facts_on_engine, &a, error);
+  if (status == GLIMS_STATUS_OK)
+    {
+      *out = a.stroke;
+      facts->brush_internal = a.facts.brush_internal;
+      facts->brush_name = a.facts.brush_name;
+      facts->brush_collection = a.facts.brush_collection;
+      facts->fingerprint = a.facts.fingerprint;
+    }
+  else
+    {
+      api_free_string (a.facts.brush_name);
+      api_free_string (a.facts.brush_collection);
+      api_free_string (a.facts.fingerprint);
+    }
+  return status;
+}
+
+static GlimsStatus
 api_filter_begin (GlimsEngine *e, GlimsImageID image, GlimsItemID drawable,
                   const char *operation, GlimsFilterID *filter, char **error)
 {
@@ -2611,6 +2773,25 @@ api_layer_command (GlimsEngine *e, GlimsImageID image, GlimsItemID layer, uint32
 }
 
 static GlimsStatus
+api_image_merge_visible (GlimsEngine *e, GlimsImageID image, GlimsItemID *result, char **error)
+{
+  GlimsArgs a = { .image = image, .out = result, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_merge_visible,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_merge_visible_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_selection_to_new_layer (GlimsEngine *e, GlimsImageID image, GlimsItemID target, uint32_t mode,
+                            GlimsItemID *result, char **error)
+{
+  GlimsArgs a = { .image = image, .item = target, .width = (int32_t) mode, .out = result, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_selection_to_new_layer,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            selection_to_new_layer_on_engine, &a, error);
+}
+
+static GlimsStatus
 api_layer_change (GlimsEngine *e, GlimsImageID image, GlimsItemID layer, const GlimsLayerChange *change,
                   char **error)
 {
@@ -2663,6 +2844,258 @@ api_image_scale (GlimsEngine *e, GlimsImageID image, int32_t width, int32_t heig
   return glims_facade_call (e, GLIMS_FACADE_OP_image_scale,
                             (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
                             image_scale_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_scale_with_interpolation (GlimsEngine *e, GlimsImageID image, int32_t width, int32_t height,
+                                    uint32_t interpolation, char **error)
+{
+  GlimsArgs a = { .image = image, .width = width, .height = height, .n = interpolation, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_scale_with_interpolation,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_scale_with_interpolation_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_resolution (GlimsEngine *e, GlimsImageID image, double *x_resolution,
+                     double *y_resolution, char **error)
+{
+  GlimsArgs a = { .image = image, .out = x_resolution, .in_out = y_resolution, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_resolution,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_resolution_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_set_resolution (GlimsEngine *e, GlimsImageID image, double x_resolution,
+                         double y_resolution, uint32_t edit, char **error)
+{
+  GlimsArgs a = { .image = image, .number = x_resolution, .number2 = y_resolution,
+                  .n = edit, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_set_resolution,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_set_resolution_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_resize (GlimsEngine *e, GlimsImageID image, int32_t width, int32_t height,
+                  double x_resolution, double y_resolution, uint32_t interpolation, char **error)
+{
+  GlimsArgs a = { .image = image, .width = width, .height = height, .number = x_resolution,
+                  .number2 = y_resolution, .n = interpolation, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_resize,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_resize_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_crop_resize (GlimsEngine *e, GlimsImageID image, GlimsRect rect, int32_t width,
+                       int32_t height, double x_resolution, double y_resolution,
+                       uint32_t interpolation, char **error)
+{
+  GlimsArgs a = { .image = image, .area = rect, .width = width, .height = height,
+                  .number = x_resolution, .number2 = y_resolution,
+                  .n = interpolation, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_crop_resize,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_crop_resize_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_layer_matting (GlimsEngine *e, GlimsImageID image, GlimsItemID layer, uint32_t operation,
+                   uint32_t width, char **error)
+{
+  GlimsArgs a = { .image = image, .item = layer, .width = (int32_t) operation,
+                  .height = (int32_t) width, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_layer_matting,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            layer_matting_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_edit_purge (GlimsEngine *e, GlimsImageID image, uint32_t targets, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .n = targets, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_edit_purge,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_NONE, 0, { 0, 0 } },
+                            edit_purge_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_variations_apply (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                            const GlimsVariationsSettings *settings, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .item = layer, .in = settings, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_variations_apply,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_variations_apply_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_variations_preview (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                              const GlimsVariationsSettings *settings, int32_t max_size,
+                              uint8_t *pixels, size_t byte_count,
+                              uint8_t *clipping, size_t clipping_byte_count,
+                              int32_t *width, int32_t *height, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .item = layer, .in = settings, .width = max_size,
+                  .pixels = pixels, .stride = byte_count, .out = clipping,
+                  .n = clipping_byte_count, .count = width, .in_out = height,
+                  .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_variations_preview,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_variations_preview_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_selection_color_range (GlimsEngine *e, GlimsImageID image,
+                           const GlimsColorRangeSettings *settings, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .in = settings, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_selection_color_range,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            selection_color_range_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_color_range_preview (GlimsEngine *e, GlimsImageID image,
+                         const GlimsColorRangeSettings *settings, int32_t max_size,
+                         uint8_t *mask, size_t byte_count,
+                         int32_t *width, int32_t *height, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .in = settings, .width = max_size,
+                  .pixels = mask, .stride = byte_count,
+                  .count = width, .in_out = height, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_color_range_preview,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            color_range_preview_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_layer_clipping (GlimsEngine *e, GlimsImageID image, GlimsLayerClipping *rows,
+                          int32_t capacity, int32_t *count)
+{
+  GlimsArgs a = { .image = image, .out = rows, .capacity = capacity, .count = count };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_layer_clipping,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_layer_clipping_on_engine, &a, NULL);
+}
+
+static GlimsStatus
+api_layer_clipping_edit (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                         uint32_t command, GlimsItemID *result, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .item = layer, .width = (int32_t) command,
+                  .out = result, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_layer_clipping_edit,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            layer_clipping_edit_on_engine, &a, error);
+}
+
+/* The item a channel reference names: a saved channel id for SAVED, the
+ * layer id otherwise. Merged and selection references name no item, so
+ * they contribute 0 to the facade's captured sources. */
+static GlimsItemID
+channel_ref_item (const GlimsChannelRef *ref)
+{
+  if (! ref)
+    return 0;
+  return ref->channel == GLIMS_CHANNEL_SAVED ? ref->item : ref->layer;
+}
+
+static GlimsItemID
+apply_image_source_item (const GlimsApplyImageSettings *settings)
+{
+  return settings ? channel_ref_item (&settings->source) : 0;
+}
+
+static GlimsItemID
+apply_image_mask_item (const GlimsApplyImageSettings *settings)
+{
+  return settings ? channel_ref_item (&settings->mask) : 0;
+}
+
+static GlimsItemID
+calculations_first_item (const GlimsCalculationsSettings *settings)
+{
+  return settings ? channel_ref_item (&settings->first) : 0;
+}
+
+static GlimsItemID
+calculations_second_item (const GlimsCalculationsSettings *settings)
+{
+  return settings ? channel_ref_item (&settings->second) : 0;
+}
+
+static GlimsImageID
+calculations_destination (const GlimsCalculationsSettings *settings)
+{
+  return settings ? settings->destination_image : 0;
+}
+
+static GlimsStatus
+api_image_apply_image (GlimsEngine *e, GlimsImageID image, GlimsItemID target,
+                       const GlimsApplyImageSettings *settings, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .item = target, .in = settings, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_apply_image,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image,
+                              { apply_image_source_item (settings),
+                                apply_image_mask_item (settings) } },
+                            image_apply_image_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_apply_image_preview (GlimsEngine *e, GlimsImageID image, GlimsItemID target,
+                               const GlimsApplyImageSettings *settings, int32_t max_side,
+                               uint8_t *rgba, int32_t capacity,
+                               int32_t *width, int32_t *height, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .image = image, .item = target, .in = settings, .width = max_side,
+                  .pixels = rgba, .stride = (size_t) capacity,
+                  .count = width, .in_out = height, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_apply_image_preview,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image,
+                              { apply_image_source_item (settings),
+                                apply_image_mask_item (settings) } },
+                            image_apply_image_preview_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_calculations (GlimsEngine *e, const GlimsCalculationsSettings *settings,
+                        GlimsImageID *result_image, GlimsItemID *result_item, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .in = settings, .out = result_image, .in2 = result_item, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_calculations,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE,
+      calculations_destination (settings),
+      { calculations_first_item (settings), calculations_second_item (settings) } },
+    image_calculations_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_calculations_preview (GlimsEngine *e, const GlimsCalculationsSettings *settings,
+                                int32_t max_side, uint8_t *gray, int32_t capacity,
+                                int32_t *width, int32_t *height, char **error)
+{
+  if (error) *error = NULL;
+  GlimsArgs a = { .in = settings, .width = max_side, .pixels = gray,
+                  .stride = (size_t) capacity, .count = width, .in_out = height,
+                  .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_calculations_preview,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE,
+      calculations_destination (settings),
+      { calculations_first_item (settings), calculations_second_item (settings) } },
+    image_calculations_preview_on_engine, &a, error);
 }
 
 static GlimsStatus
@@ -3394,6 +3827,7 @@ api_vector_layer_style_set (GlimsEngine *e, GlimsImageID image, GlimsItemID laye
 MARSHAL (image_guides, return glims_image_guides (e, a->image, a->out, a->capacity, a->count);)
 MARSHAL (guide_put, return glims_guide_put (e, a->image, a->in, a->out, a->error);)
 MARSHAL (guide_remove, return glims_guide_remove (e, a->image, a->width, a->error);)
+MARSHAL (image_clear_guides, return glims_image_clear_guides (e, a->image, a->error);)
 MARSHAL (layer_source_info, return glims_layer_source_info (e, a->image, a->item, a->out, a->error);)
 MARSHAL (image_pick_layer, { const GlimsPoint *point = a->in; return glims_image_pick_layer (e, a->image, *point, a->out); })
 MARSHAL (image_convert_indexed, return glims_image_convert_indexed (e, a->image, a->in,
@@ -3461,6 +3895,15 @@ api_guide_remove (GlimsEngine *e, GlimsImageID image, GlimsGuideID guide, char *
   return glims_facade_call (e, GLIMS_FACADE_OP_guide_remove,
                             (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
                             guide_remove_on_engine, &a, error);
+}
+
+static GlimsStatus
+api_image_clear_guides (GlimsEngine *e, GlimsImageID image, char **error)
+{
+  GlimsArgs a = { .image = image, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_clear_guides,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_clear_guides_on_engine, &a, error);
 }
 
 static GlimsStatus
@@ -4409,6 +4852,237 @@ static GlimsStatus api_filter_input_histogram (GlimsEngine *e, GlimsFilterID fil
                             (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_FILTER, filter, { 0, 0 } },
                             filter_histogram_on_engine, &a, error);
 }
+typedef struct {
+  GlimsImageID image;
+  GlimsItemID drawable;
+  GlimsHistogramSnapshot *histogram;
+  char **error;
+} GlimsDrawableHistogramArgs;
+static GlimsStatus drawable_histogram_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsDrawableHistogramArgs *a = data;
+  return glims_drawable_histogram (e, a->image, a->drawable, a->histogram, a->error);
+}
+static GlimsStatus api_drawable_histogram (GlimsEngine *e, GlimsImageID image, GlimsItemID drawable,
+                                          GlimsHistogramSnapshot *out, char **error)
+{
+  glims_histogram_snapshot_clear (out);
+  GlimsDrawableHistogramArgs a = { .image = image, .drawable = drawable, .histogram = out, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_drawable_histogram,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            drawable_histogram_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  uint32_t radius;
+  char **error;
+} GlimsSelectionSmoothArgs;
+static GlimsStatus selection_smooth_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsSelectionSmoothArgs *a = data;
+  return glims_selection_smooth (e, a->image, a->radius, a->error);
+}
+static GlimsStatus api_selection_smooth (GlimsEngine *e, GlimsImageID image, uint32_t radius, char **error)
+{
+  GlimsSelectionSmoothArgs a = { .image = image, .radius = radius, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_selection_smooth,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            selection_smooth_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  const GlimsSelectOptions *options;
+  char **error;
+} GlimsSelectionSimilarArgs;
+static GlimsStatus selection_similar_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsSelectionSimilarArgs *a = data;
+  return glims_selection_similar (e, a->image, a->options, a->error);
+}
+static GlimsStatus api_selection_similar (GlimsEngine *e, GlimsImageID image,
+                                         const GlimsSelectOptions *options, char **error)
+{
+  GlimsSelectionSimilarArgs a = { .image = image, .options = options, .error = error };
+  return glims_facade_call (e, GLIMS_FACADE_OP_selection_similar,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            selection_similar_on_engine, &a, error);
+}
+typedef struct {
+  int32_t width, height;
+  uint32_t contents;
+  const GlimsColor *color;
+  GlimsImageID *image;
+  char **error;
+} GlimsImageNewFilledArgs;
+static GlimsStatus image_new_filled_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsImageNewFilledArgs *a = data;
+  return glims_image_new_filled (e, a->width, a->height, a->contents, a->color, a->image, a->error);
+}
+static GlimsStatus api_image_new_filled (GlimsEngine *e, int32_t width, int32_t height, uint32_t contents,
+                                         const GlimsColor *color, GlimsImageID *image, char **error)
+{
+  GlimsImageNewFilledArgs a = { width, height, contents, color, image, error };
+  if (error) *error = NULL;
+  if (image) *image = 0;
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_new_filled,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_NONE, 0, { 0, 0 } },
+                            image_new_filled_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  const char *name;
+  GlimsImageID *result;
+  char **error;
+} GlimsImageDuplicateMergedArgs;
+static GlimsStatus image_duplicate_merged_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsImageDuplicateMergedArgs *a = data;
+  return glims_image_duplicate_merged (e, a->image, a->name, a->result, a->error);
+}
+static GlimsStatus api_image_duplicate_merged (GlimsEngine *e, GlimsImageID image, const char *name,
+                                               GlimsImageID *result, char **error)
+{
+  GlimsImageDuplicateMergedArgs a = { image, name, result, error };
+  if (error) *error = NULL;
+  if (result) *result = 0;
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_duplicate_merged,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_duplicate_merged_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  double degrees;
+  const GlimsColor *fill;
+  char **error;
+} GlimsImageRotateArbitraryArgs;
+static GlimsStatus image_rotate_arbitrary_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsImageRotateArbitraryArgs *a = data;
+  return glims_image_rotate_arbitrary (e, a->image, a->degrees, a->fill, a->error);
+}
+static GlimsStatus api_image_rotate_arbitrary (GlimsEngine *e, GlimsImageID image, double degrees,
+                                               const GlimsColor *fill, char **error)
+{
+  GlimsImageRotateArbitraryArgs a = { image, degrees, fill, error };
+  if (error) *error = NULL;
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_rotate_arbitrary,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_rotate_arbitrary_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  const GlimsItemID *layers;
+  int32_t count;
+  GlimsItemID reference;
+  uint32_t alignment;
+  char **error;
+} GlimsImageAlignLayersArgs;
+static GlimsStatus image_align_layers_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsImageAlignLayersArgs *a = data;
+  return glims_image_align_layers (e, a->image, a->layers, a->count, a->reference, a->alignment, a->error);
+}
+static GlimsStatus api_image_align_layers (GlimsEngine *e, GlimsImageID image, const GlimsItemID *layers,
+                                           int32_t count, GlimsItemID reference, uint32_t alignment,
+                                           char **error)
+{
+  GlimsImageAlignLayersArgs a = { image, layers, count, reference, alignment, error };
+  if (error) *error = NULL;
+  return glims_facade_call (e, GLIMS_FACADE_OP_image_align_layers,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_align_layers_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  GlimsItemID layer;
+  GlimsPoint start;
+  GlimsPoint end;
+  const GlimsLineDrawSettings *settings;
+  char **error;
+} GlimsLayerDrawLineArgs;
+static GlimsStatus layer_draw_line_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsLayerDrawLineArgs *a = data;
+  return glims_layer_draw_line (e, a->image, a->layer, a->start, a->end, a->settings, a->error);
+}
+static GlimsStatus api_layer_draw_line (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                                        GlimsPoint start, GlimsPoint end,
+                                        const GlimsLineDrawSettings *settings, char **error)
+{
+  GlimsLayerDrawLineArgs a = { image, layer, start, end, settings, error };
+  if (error) *error = NULL;
+  return glims_facade_call (e, GLIMS_FACADE_OP_layer_draw_line,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            layer_draw_line_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  uint32_t adjustment;
+  const GlimsColor *background;
+  char **error;
+} GlimsAdjustmentApplyArgs;
+static GlimsStatus adjustment_apply_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsAdjustmentApplyArgs *a = data;
+  return glims_adjustment_apply (e, a->image, a->adjustment, a->background, a->error);
+}
+static GlimsStatus api_adjustment_apply (GlimsEngine *e, GlimsImageID image, uint32_t adjustment,
+                                         const GlimsColor *background, char **error)
+{
+  GlimsAdjustmentApplyArgs a = { image, adjustment, background, error };
+  if (error) *error = NULL;
+  return glims_facade_call (e, GLIMS_FACADE_OP_adjustment_apply,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            adjustment_apply_on_engine, &a, error);
+}
+typedef struct {
+  GlimsImageID image;
+  GlimsItemID channel;
+  bool *empty;
+  GlimsRect *bounds;
+} GlimsChannelBoundsArgs;
+static GlimsStatus channel_bounds_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsChannelBoundsArgs *a = data;
+  return glims_channel_bounds (e, a->image, a->channel, a->empty, a->bounds);
+}
+static GlimsStatus api_channel_bounds (GlimsEngine *e, GlimsImageID image, GlimsItemID channel,
+                                       bool *empty, GlimsRect *bounds)
+{
+  GlimsChannelBoundsArgs a = { image, channel, empty, bounds };
+  return glims_facade_call (e, GLIMS_FACADE_OP_channel_bounds,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            channel_bounds_on_engine, &a, NULL);
+}
+typedef struct {
+  GlimsImageID image;
+  GlimsItemID channel;
+  GlimsLayerTransformRequest request;
+  char **error;
+} GlimsChannelTransformArgs;
+static GlimsStatus channel_transform_matrix_captured_on_engine (GlimsEngine *e, gpointer data)
+{
+  GlimsChannelTransformArgs *a = data;
+  return glims_channel_transform_matrix_captured (e, a->image, a->channel, &a->request, a->error);
+}
+static GlimsStatus api_channel_transform_matrix_captured (GlimsEngine *e, GlimsImageID image,
+                                                          GlimsItemID channel,
+                                                          const GlimsLayerTransformRequest *request,
+                                                          char **error)
+{
+  GlimsChannelTransformArgs a = { image, channel, { 0 }, error };
+  uint32_t size;
+  if (error) *error = NULL;
+  /* Copy the known prefix: the caller's struct may be larger or unaligned. */
+  if (! request) return GLIMS_STATUS_INVALID_ARGUMENT;
+  memcpy (&size, request, sizeof size);
+  if (size < sizeof a.request) return GLIMS_STATUS_INVALID_ARGUMENT;
+  memcpy (&a.request, request, sizeof a.request);
+  return glims_facade_call (e, GLIMS_FACADE_OP_channel_transform_matrix_captured,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            channel_transform_matrix_captured_on_engine, &a, error);
+}
 static GlimsStatus api_filter_levels_auto (GlimsEngine *e, GlimsFilterID filter,
                                           GlimsLevelsSettings *out, char **error)
 {
@@ -4470,6 +5144,26 @@ typedef struct {
   GlimsSampledColor *out;
   char **error;
 } GlimsSampleColorArgs;
+
+static GlimsStatus
+image_sample_layered_lab_on_engine (GlimsEngine *engine, gpointer data)
+{
+  GlimsSampleColorArgs *args = data;
+  return glims_image_sample_layered_lab (engine, args->image, args->x, args->y, args->out, args->error);
+}
+
+static GlimsStatus
+api_image_sample_layered_lab (GlimsEngine *engine, GlimsImageID image, int32_t x, int32_t y,
+                              GlimsSampledColor *out, char **error)
+{
+  if (error) *error = NULL;
+  if (!out) return GLIMS_STATUS_INVALID_ARGUMENT;
+  *out = (GlimsSampledColor) {0};
+  GlimsSampleColorArgs args = {image, x, y, out, error};
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_sample_layered_lab,
+                           (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, {0, 0} },
+                           image_sample_layered_lab_on_engine, &args, error);
+}
 
 static GlimsStatus
 image_sample_color_on_engine (GlimsEngine *e, gpointer data)
@@ -4612,6 +5306,85 @@ image_export_native_cmyk_psd_on_engine (GlimsEngine *engine, gpointer data)
 {
   NativeCmykExportArgs *a = data;
   return glims_image_export_native_cmyk_psd (engine, a->image, a->path, a->error);
+}
+
+static GlimsStatus
+image_export_duotone_psd_on_engine (GlimsEngine *engine, gpointer data)
+{
+  NativeCmykExportArgs *a = data;
+  return glims_image_export_duotone_psd (engine, a->image, a->path, a->error);
+}
+
+static GlimsStatus
+api_image_export_duotone_psd (GlimsEngine *engine, GlimsImageID image,
+                              const char *path, char **error)
+{
+  if (error) *error = NULL;
+  NativeCmykExportArgs a = { image, path, error };
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_export_duotone_psd,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_export_duotone_psd_on_engine, &a, error);
+}
+
+static GlimsStatus
+image_export_bitmap_psd_on_engine (GlimsEngine *engine, gpointer data)
+{
+  NativeCmykExportArgs *a = data;
+  return glims_image_export_bitmap_psd (engine, a->image, a->path, a->error);
+}
+
+static GlimsStatus
+api_image_export_bitmap_psd (GlimsEngine *engine, GlimsImageID image,
+                             const char *path, char **error)
+{
+  if (error) *error = NULL;
+  NativeCmykExportArgs a = { image, path, error };
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_export_bitmap_psd,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_export_bitmap_psd_on_engine, &a, error);
+}
+
+typedef struct {
+  GlimsImageID image;
+  const char *path;
+  uint32_t threshold;
+  char **error;
+} BitmapThresholdExportArgs;
+
+static GlimsStatus
+image_export_bitmap_threshold_psd_on_engine (GlimsEngine *engine, gpointer data)
+{
+  BitmapThresholdExportArgs *a = data;
+  return glims_image_export_bitmap_threshold_psd (engine, a->image, a->path, a->threshold, a->error);
+}
+
+static GlimsStatus
+api_image_export_bitmap_threshold_psd (GlimsEngine *engine, GlimsImageID image,
+                                      const char *path, uint32_t threshold, char **error)
+{
+  if (error) *error = NULL;
+  BitmapThresholdExportArgs a = { image, path, threshold, error };
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_export_bitmap_threshold_psd,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_export_bitmap_threshold_psd_on_engine, &a, error);
+}
+
+static GlimsStatus
+image_export_bitmap_diffusion_psd_on_engine (GlimsEngine *engine, gpointer data)
+{
+  NativeCmykExportArgs *a = data;
+  return glims_image_export_bitmap_diffusion_psd (engine, a->image, a->path, a->error);
+}
+
+static GlimsStatus
+api_image_export_bitmap_diffusion_psd (GlimsEngine *engine, GlimsImageID image,
+                                      const char *path, char **error)
+{
+  if (error) *error = NULL;
+  NativeCmykExportArgs a = { image, path, error };
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_export_bitmap_diffusion_psd,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_export_bitmap_diffusion_psd_on_engine, &a, error);
 }
 
 static GlimsStatus
@@ -5107,6 +5880,82 @@ api_image_convert_lab_copy (GlimsEngine *engine, GlimsImageID image,
     image_convert_lab_copy_on_engine, &a, error);
 }
 
+static GlimsStatus
+image_convert_layered_lab_copy_on_engine (GlimsEngine *engine, gpointer data)
+{
+  LabCopyArgs *a = data;
+  return glims_image_convert_layered_lab_copy (engine, a->image, a->settings, a->result, a->error);
+}
+
+static GlimsStatus
+api_image_convert_layered_lab_copy (GlimsEngine *engine, GlimsImageID image,
+                                    const GlimsLabCopySettings *settings,
+                                    GlimsImageID *result, char **error)
+{
+  if (result) *result = 0;
+  if (error) *error = NULL;
+  if (!result) return GLIMS_STATUS_INVALID_ARGUMENT;
+  LabCopyArgs a = { image, settings, result, error };
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_convert_layered_lab_copy,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    image_convert_layered_lab_copy_on_engine, &a, error);
+}
+
+typedef struct {
+  GlimsImageID image;
+  const GlimsCmykCopySettings *settings;
+  GlimsImageID *result;
+  char **error;
+} CmykCopyArgs;
+
+static GlimsStatus
+image_convert_cmyk_copy_on_engine (GlimsEngine *engine, gpointer data)
+{
+  CmykCopyArgs *a = data;
+  return glims_image_convert_cmyk_copy (engine, a->image, a->settings, a->result, a->error);
+}
+
+static GlimsStatus
+api_image_convert_cmyk_copy (GlimsEngine *engine, GlimsImageID image,
+                             const GlimsCmykCopySettings *settings,
+                             GlimsImageID *result, char **error)
+{
+  if (result) *result = 0;
+  if (error) *error = NULL;
+  if (!result) return GLIMS_STATUS_INVALID_ARGUMENT;
+  CmykCopyArgs a = { image, settings, result, error };
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_convert_cmyk_copy,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    image_convert_cmyk_copy_on_engine, &a, error);
+}
+
+typedef struct {
+  GlimsImageID image;
+  GlimsTrapSettings settings;
+  char **error;
+} TrapArgs;
+
+static GlimsStatus
+image_trap_on_engine (GlimsEngine *engine, gpointer data)
+{
+  TrapArgs *a = data;
+  return glims_image_trap (engine, a->image, &a->settings, a->error);
+}
+
+static GlimsStatus
+api_image_trap (GlimsEngine *engine, GlimsImageID image,
+                const GlimsTrapSettings *settings, char **error)
+{
+  if (error) *error = NULL;
+  if (!settings || settings->struct_size < sizeof *settings)
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  TrapArgs a = { .image = image, .error = error };
+  memcpy (&a.settings, settings, sizeof a.settings);
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_trap,
+                            (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+                            image_trap_on_engine, &a, error);
+}
+
 typedef struct {
   GlimsImageID image;
   GlimsLabCurvesSettings settings;
@@ -5272,7 +6121,7 @@ api_stroke_begin_ink_with_capture_facts (GlimsEngine *engine, GlimsImageID image
   memcpy (&target_size, target, sizeof target_size);
   if (target_size < sizeof *target) return GLIMS_STATUS_INVALID_ARGUMENT;
   memcpy (&settings_size, settings, sizeof settings_size);
-  if (settings_size < sizeof *settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (settings_size < offsetof (GlimsBrushSettings, has_eraser_background)) return GLIMS_STATUS_INVALID_ARGUMENT;
   memcpy (&packet_size, first, sizeof packet_size);
   if (packet_size < sizeof *first) return GLIMS_STATUS_INVALID_ARGUMENT;
 
@@ -5281,7 +6130,7 @@ api_stroke_begin_ink_with_capture_facts (GlimsEngine *engine, GlimsImageID image
     .facts = { .struct_size = sizeof a.facts }, .error = error
   };
   memcpy (&a.target, target, sizeof a.target);
-  memcpy (&a.settings, settings, sizeof a.settings);
+  memcpy (&a.settings, settings, MIN ((size_t) settings_size, sizeof a.settings));
   memcpy (&a.packet, first, sizeof a.packet);
   /* The borrowed samples remain immutable until this synchronous call returns;
    * the local header exposes only the copied known prefix to native validation. */
@@ -5489,6 +6338,63 @@ api_image_lab_layer_identity (GlimsEngine *engine, GlimsImageID image,
 
 typedef struct {
   GlimsImageID image;
+  GlimsLabLayerSnapshotRow *rows;
+  int32_t capacity;
+  int32_t count;
+} LabLayerSnapshotArgs;
+
+static GlimsStatus
+image_lab_layer_snapshot_on_engine (GlimsEngine *engine, gpointer data)
+{
+  LabLayerSnapshotArgs *args = data;
+  GlimsOpenImage *open = glims_lookup_image (engine, args->image);
+  if (!open) return GLIMS_STATUS_NOT_FOUND;
+  if (open->component_layout != GLIMS_COMPONENT_LAYOUT_LAYERED_LAB)
+    return GLIMS_STATUS_UNSUPPORTED;
+  g_autofree GlimsLabLayerStorage *storage = g_try_new0 (GlimsLabLayerStorage, 1);
+  g_autofree GlimsLayerInfo *layers = g_try_new0 (GlimsLayerInfo, GLIMS_LAB_LAYER_LIMIT);
+  g_autofree GlimsLabLayerSnapshotRow *snapshot = g_try_new0 (GlimsLabLayerSnapshotRow, GLIMS_LAB_LAYER_LIMIT);
+  if (!storage || !layers || !snapshot) return GLIMS_STATUS_FAILED;
+  if (glims_lab_layer_storage_read (open->image, storage) != GLIMS_LAB_LAYER_STORAGE_VALID)
+    return GLIMS_STATUS_UNSUPPORTED;
+  int32_t count = 0;
+  GlimsStatus status = glims_image_layers (engine, args->image, layers, GLIMS_LAB_LAYER_LIMIT, &count);
+  if (status != GLIMS_STATUS_OK) return status;
+  if (count < 0 || (guint) count != storage->map.count) return GLIMS_STATUS_UNSUPPORTED;
+  for (int32_t i = 0; i < count; i++)
+    {
+      guint index = storage->layers[i].map_index;
+      if (index >= storage->map.count ||
+          layers[i].id != gimp_item_get_id (GIMP_ITEM (storage->layers[i].group)))
+        return GLIMS_STATUS_UNSUPPORTED;
+      snapshot[i].layer = layers[i];
+      memcpy (snapshot[i].uuid, storage->map.entries[index].group, sizeof snapshot[i].uuid);
+    }
+  /* All validation precedes writes, and memcpy supports unaligned output. */
+  int32_t written = MIN (count, args->capacity);
+  if (written > 0) memcpy (args->rows, snapshot, (size_t) written * sizeof *snapshot);
+  args->count = count;
+  return GLIMS_STATUS_OK;
+}
+
+static GlimsStatus
+api_image_lab_layer_snapshot (GlimsEngine *engine, GlimsImageID image,
+                              GlimsLabLayerSnapshotRow *rows, int32_t capacity,
+                              int32_t *count)
+{
+  if (!count) return GLIMS_STATUS_INVALID_ARGUMENT;
+  *count = 0;
+  if (capacity < 0 || (!rows && capacity != 0)) return GLIMS_STATUS_INVALID_ARGUMENT;
+  LabLayerSnapshotArgs args = { image, rows, capacity, 0 };
+  GlimsStatus status = glims_facade_call (engine, GLIMS_FACADE_OP_image_lab_layer_snapshot,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    image_lab_layer_snapshot_on_engine, &args, NULL);
+  if (status == GLIMS_STATUS_OK) *count = args.count;
+  return status;
+}
+
+typedef struct {
+  GlimsImageID image;
   GlimsLabLayerFillSettings settings;
   char **error;
 } LabLayerFillArgs;
@@ -5552,12 +6458,29 @@ typedef struct {
   GlimsImageID image;
   GlimsLabLayerColorFillSettings settings;
   char **error;
+  gboolean require_empty_selection;
 } LabLayerColorFillArgs;
 
 static GlimsStatus
 image_fill_lab_layer_srgb_on_engine (GlimsEngine *engine, gpointer data)
 {
   LabLayerColorFillArgs *args = data;
+  if (args->require_empty_selection)
+    {
+      GlimsOpenImage *open = glims_lookup_image (engine, args->image);
+      if (!open) return GLIMS_STATUS_NOT_FOUND;
+      if (open->component_layout != GLIMS_COMPONENT_LAYOUT_LAYERED_LAB)
+        return GLIMS_STATUS_UNSUPPORTED;
+      GimpChannel *selection = gimp_image_get_mask (open->image);
+      if (!selection || !gimp_channel_is_empty (selection))
+        {
+          if (args->error) *args->error = strdup ("Clear the selection before recording or replaying a Lab layer fill.");
+          return GLIMS_STATUS_INVALID_ARGUMENT;
+        }
+      /* No event loop is entered before the fill captures its selection.
+       * The fill rechecks that the captured empty mask is still empty before
+       * publishing its staged pixels, including after progress callbacks. */
+    }
   const double channels[3] = { args->settings.color.red, args->settings.color.green,
                                args->settings.color.blue };
   float linear[3], lab[3];
@@ -5581,26 +6504,137 @@ image_fill_lab_layer_srgb_on_engine (GlimsEngine *engine, gpointer data)
 }
 
 static GlimsStatus
+prepare_lab_layer_color_fill (const GlimsLabLayerColorFillSettings *settings,
+                              LabLayerColorFillArgs *args)
+{
+  uint32_t size;
+  if (!settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  memcpy (&size, settings, sizeof size);
+  if (size < sizeof (GlimsLabLayerColorFillSettings)) return GLIMS_STATUS_INVALID_ARGUMENT;
+  memcpy (&args->settings, settings, sizeof args->settings);
+  const double values[] = { args->settings.color.red, args->settings.color.green,
+                            args->settings.color.blue, args->settings.color.alpha,
+                            args->settings.opacity };
+  guint8 zero_uuid[16] = { 0 };
+  if (args->settings.root <= 0 || !memcmp (args->settings.uuid, zero_uuid, sizeof zero_uuid))
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  for (guint i = 0; i < G_N_ELEMENTS (values); i++)
+    if (!isfinite (values[i]) || values[i] < 0 || values[i] > 1)
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+  return GLIMS_STATUS_OK;
+}
+
+static GlimsStatus
 api_image_fill_lab_layer_srgb (GlimsEngine *engine, GlimsImageID image,
                                const GlimsLabLayerColorFillSettings *settings, char **error)
+{
+  if (error) *error = NULL;
+  LabLayerColorFillArgs args = { .image = image, .error = error };
+  GlimsStatus status = prepare_lab_layer_color_fill (settings, &args);
+  if (status != GLIMS_STATUS_OK) return status;
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_fill_lab_layer_srgb,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    image_fill_lab_layer_srgb_on_engine, &args, error);
+}
+
+typedef struct {
+  GlimsImageID image;
+  GlimsLabLayerPropertyChange settings;
+  char **error;
+} LabLayerPropertyArgs;
+
+static GlimsStatus
+image_change_lab_layer_properties_on_engine (GlimsEngine *engine, gpointer data)
+{
+  LabLayerPropertyArgs *args = data;
+  GlimsOpenImage *open = glims_lookup_image (engine, args->image);
+  if (!open) return GLIMS_STATUS_NOT_FOUND;
+  if (open->component_layout != GLIMS_COMPONENT_LAYOUT_LAYERED_LAB) return GLIMS_STATUS_UNSUPPORTED;
+  g_autofree GlimsLabLayerStorage *storage = g_try_new0 (GlimsLabLayerStorage, 1);
+  if (!storage) return GLIMS_STATUS_FAILED;
+  if (glims_lab_layer_storage_read (open->image, storage) != GLIMS_LAB_LAYER_STORAGE_VALID)
+    return GLIMS_STATUS_UNSUPPORTED;
+  for (guint i = 0; i < storage->map.count; i++)
+    if (gimp_item_get_id (GIMP_ITEM (storage->layers[i].group)) == args->settings.root)
+      {
+        guint index = storage->layers[i].map_index;
+        if (index >= storage->map.count || memcmp (storage->map.entries[index].group, args->settings.uuid, 16))
+          {
+            if (args->error) *args->error = strdup ("The captured Lab layer has changed. Select it again.");
+            return GLIMS_STATUS_INVALID_ARGUMENT;
+          }
+        if (!gimp_image_undo_is_enabled (open->image) || gimp_image_get_undo_group_count (open->image))
+          {
+            if (args->error) *args->error = strdup ("Finish the current Undo operation before changing this Lab layer.");
+            return GLIMS_STATUS_BUSY;
+          }
+        GlimsStatus ready = glims_edit_ready (engine, open, args->error);
+        if (ready != GLIMS_STATUS_OK) return ready;
+        GimpLayer *layer = storage->layers[i].group;
+        const GlimsLayerChange *change = &args->settings.change;
+        gboolean unchanged;
+        if (change->properties == GLIMS_LAYER_NAME)
+          unchanged = g_strcmp0 (gimp_object_get_name (GIMP_OBJECT (layer)), change->name) == 0;
+        else
+          unchanged = (!(change->properties & GLIMS_LAYER_VISIBLE) ||
+                       gimp_item_get_visible (GIMP_ITEM (layer)) == change->visible) &&
+                      (!(change->properties & GLIMS_LAYER_OPACITY) ||
+                       gimp_layer_get_opacity (layer) == change->opacity);
+        if (unchanged) return GLIMS_STATUS_OK;
+        /* The existing typed change runs directly on this engine-thread
+         * call; no main loop is entered between the identity check and it. */
+        return glims_layer_change (engine, args->image, args->settings.root, &args->settings.change, args->error);
+      }
+  if (args->error) *args->error = strdup ("The captured Lab layer no longer exists.");
+  return GLIMS_STATUS_NOT_FOUND;
+}
+
+static GlimsStatus
+api_image_change_lab_layer_properties (GlimsEngine *engine, GlimsImageID image,
+                                       const GlimsLabLayerPropertyChange *settings, char **error)
 {
   if (error) *error = NULL;
   uint32_t size;
   if (!settings) return GLIMS_STATUS_INVALID_ARGUMENT;
   memcpy (&size, settings, sizeof size);
-  if (size < sizeof (GlimsLabLayerColorFillSettings)) return GLIMS_STATUS_INVALID_ARGUMENT;
-  LabLayerColorFillArgs args = { .image = image, .error = error };
+  if (size < sizeof (GlimsLabLayerPropertyChange)) return GLIMS_STATUS_INVALID_ARGUMENT;
+  LabLayerPropertyArgs args = { .image = image, .error = error };
   memcpy (&args.settings, settings, sizeof args.settings);
-  const double values[] = { args.settings.color.red, args.settings.color.green,
-                            args.settings.color.blue, args.settings.color.alpha,
-                            args.settings.opacity };
   guint8 zero_uuid[16] = { 0 };
-  if (args.settings.root <= 0 || !memcmp (args.settings.uuid, zero_uuid, sizeof zero_uuid))
+  if (args.settings.root <= 0 || !memcmp (args.settings.uuid, zero_uuid, sizeof zero_uuid) ||
+      args.settings.change.struct_size < sizeof (GlimsLayerChange)) return GLIMS_STATUS_INVALID_ARGUMENT;
+  const guint32 properties = args.settings.change.properties;
+  if (properties == GLIMS_LAYER_NAME)
+    {
+      if (!memchr (args.settings.change.name, '\0', sizeof args.settings.change.name) ||
+          !args.settings.change.name[0] || !g_utf8_validate (args.settings.change.name, -1, NULL))
+        return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+  else if (!properties || (properties & ~(GLIMS_LAYER_VISIBLE | GLIMS_LAYER_OPACITY)) ||
+           ((properties & GLIMS_LAYER_OPACITY) &&
+            (!isfinite (args.settings.change.opacity) || args.settings.change.opacity < 0 ||
+             args.settings.change.opacity > 1)))
     return GLIMS_STATUS_INVALID_ARGUMENT;
-  for (guint i = 0; i < G_N_ELEMENTS (values); i++)
-    if (!isfinite (values[i]) || values[i] < 0 || values[i] > 1)
-      return GLIMS_STATUS_INVALID_ARGUMENT;
-  return glims_facade_call (engine, GLIMS_FACADE_OP_image_fill_lab_layer_srgb,
+  if (args.settings.change.properties & GLIMS_LAYER_VISIBLE)
+    {
+      const bool no = false, yes = true;
+      if (memcmp (&args.settings.change.visible, &no, sizeof no) &&
+          memcmp (&args.settings.change.visible, &yes, sizeof yes)) return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_change_lab_layer_properties,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    image_change_lab_layer_properties_on_engine, &args, error);
+}
+
+static GlimsStatus
+api_image_fill_lab_layer_srgb_empty_selection (GlimsEngine *engine, GlimsImageID image,
+                                               const GlimsLabLayerColorFillSettings *settings, char **error)
+{
+  if (error) *error = NULL;
+  LabLayerColorFillArgs args = { .image = image, .error = error, .require_empty_selection = TRUE };
+  GlimsStatus status = prepare_lab_layer_color_fill (settings, &args);
+  if (status != GLIMS_STATUS_OK) return status;
+  return glims_facade_call (engine, GLIMS_FACADE_OP_image_fill_lab_layer_srgb_empty_selection,
     (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
     image_fill_lab_layer_srgb_on_engine, &args, error);
 }
@@ -5611,6 +6645,11 @@ typedef struct {
   GlimsLabLayerBrushSettings settings;
   const GlimsStrokePacketV2 *packet;
   GlimsStrokeID stroke;
+  gboolean pressure_size;
+  gboolean capture;
+  gboolean require_empty_selection;
+  const char *expected;
+  GlimsStrokeCaptureFacts facts;
   char **error;
 } LabLayerStrokeArgs;
 
@@ -5619,7 +6658,9 @@ stroke_begin_lab_layer_on_engine (GlimsEngine *engine, gpointer data)
 {
   LabLayerStrokeArgs *args = data;
   return glims_stroke_begin_lab_layer (engine, args->image, args->brush,
-                                      &args->settings, args->packet, &args->stroke, args->error);
+                                      &args->settings, args->packet, &args->stroke,
+                                      args->pressure_size, args->require_empty_selection,
+                                      args->expected, args->capture ? &args->facts : NULL, args->error);
 }
 
 static GlimsStatus
@@ -5639,6 +6680,107 @@ api_stroke_begin_lab_layer (GlimsEngine *engine, GlimsImageID image, GlimsResour
     (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
     stroke_begin_lab_layer_on_engine, &args, error);
   if (status == GLIMS_STATUS_OK) *out = args.stroke;
+  return status;
+}
+
+static GlimsStatus
+api_stroke_begin_lab_layer_pressure (GlimsEngine *engine, GlimsImageID image, GlimsResourceID brush,
+                                    const GlimsLabLayerBrushSettings *settings,
+                                    const GlimsStrokePacketV2 *packet, GlimsStrokeID *out, char **error)
+{
+  if (out) *out = 0;
+  if (error) *error = NULL;
+  if (!out || !settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  uint32_t size;
+  memcpy (&size, settings, sizeof size);
+  if (size < sizeof *settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  LabLayerStrokeArgs args = { .image = image, .brush = brush, .packet = packet,
+                              .pressure_size = TRUE, .error = error };
+  memcpy (&args.settings, settings, sizeof args.settings);
+  GlimsStatus status = glims_facade_call (engine, GLIMS_FACADE_OP_stroke_begin_lab_layer_pressure,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    stroke_begin_lab_layer_on_engine, &args, error);
+  if (status == GLIMS_STATUS_OK) *out = args.stroke;
+  return status;
+}
+
+static GlimsStatus
+api_stroke_begin_lab_layer_with_capture_facts (GlimsEngine *engine, GlimsImageID image,
+    GlimsResourceID brush, const GlimsLabLayerBrushSettings *settings, bool pressure_size,
+    const GlimsStrokePacketV2 *packet, const char *expected_fingerprint,
+    GlimsStrokeID *out, GlimsStrokeCaptureFacts *facts, char **error)
+{
+  if (out) *out = 0;
+  if (error) *error = NULL;
+  if (!facts) return GLIMS_STATUS_INVALID_ARGUMENT;
+  uint32_t facts_size;
+  memcpy (&facts_size, facts, sizeof facts_size);
+  if (facts_size < sizeof *facts) return GLIMS_STATUS_INVALID_ARGUMENT;
+  GlimsStrokeCaptureFacts empty = { .struct_size = facts_size };
+  memcpy (facts, &empty, sizeof empty);
+  if (!out || !settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  uint32_t settings_size;
+  memcpy (&settings_size, settings, sizeof settings_size);
+  if (settings_size < sizeof *settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  LabLayerStrokeArgs args = { .image = image, .brush = brush, .packet = packet,
+    .pressure_size = pressure_size, .capture = TRUE, .expected = expected_fingerprint,
+    .facts = { .struct_size = sizeof args.facts }, .error = error };
+  memcpy (&args.settings, settings, sizeof args.settings);
+  GlimsStatus status = glims_facade_call (engine, GLIMS_FACADE_OP_stroke_begin_lab_layer_with_capture_facts,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    stroke_begin_lab_layer_on_engine, &args, error);
+  if (status == GLIMS_STATUS_OK)
+    {
+      *out = args.stroke;
+      args.facts.struct_size = facts_size;
+      memcpy (facts, &args.facts, sizeof args.facts);
+    }
+  else
+    {
+      g_free (args.facts.brush_name);
+      g_free (args.facts.brush_collection);
+      g_free (args.facts.fingerprint);
+    }
+  return status;
+}
+
+static GlimsStatus
+api_stroke_begin_lab_layer_empty_selection (GlimsEngine *engine, GlimsImageID image,
+    GlimsResourceID brush, const GlimsLabLayerBrushSettings *settings, bool pressure_size,
+    const GlimsStrokePacketV2 *packet, const char *expected_fingerprint,
+    GlimsStrokeID *out, GlimsStrokeCaptureFacts *facts, char **error)
+{
+  if (out) *out = 0;
+  if (error) *error = NULL;
+  if (!facts) return GLIMS_STATUS_INVALID_ARGUMENT;
+  uint32_t facts_size;
+  memcpy (&facts_size, facts, sizeof facts_size);
+  if (facts_size < sizeof *facts) return GLIMS_STATUS_INVALID_ARGUMENT;
+  GlimsStrokeCaptureFacts empty = { .struct_size = facts_size };
+  memcpy (facts, &empty, sizeof empty);
+  if (!out || !settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  uint32_t settings_size;
+  memcpy (&settings_size, settings, sizeof settings_size);
+  if (settings_size < sizeof *settings) return GLIMS_STATUS_INVALID_ARGUMENT;
+  LabLayerStrokeArgs args = { .image = image, .brush = brush, .packet = packet,
+    .pressure_size = pressure_size, .capture = TRUE, .require_empty_selection = TRUE, .expected = expected_fingerprint,
+    .facts = { .struct_size = sizeof args.facts }, .error = error };
+  memcpy (&args.settings, settings, sizeof args.settings);
+  GlimsStatus status = glims_facade_call (engine, GLIMS_FACADE_OP_stroke_begin_lab_layer_empty_selection,
+    (GlimsFacadeTarget) { GLIMS_FACADE_TARGET_IMAGE, image, { 0, 0 } },
+    stroke_begin_lab_layer_on_engine, &args, error);
+  if (status == GLIMS_STATUS_OK)
+    {
+      *out = args.stroke;
+      args.facts.struct_size = facts_size;
+      memcpy (facts, &args.facts, sizeof args.facts);
+    }
+  else
+    {
+      g_free (args.facts.brush_name);
+      g_free (args.facts.brush_collection);
+      g_free (args.facts.fingerprint);
+    }
   return status;
 }
 

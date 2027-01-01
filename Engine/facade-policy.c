@@ -34,12 +34,21 @@ layered_lab_operation_allowed (GlimsFacadeOperation operation)
     case GLIMS_FACADE_OP_image_layers:
     case GLIMS_FACADE_OP_image_color_info:
     case GLIMS_FACADE_OP_image_storage_info:
+    case GLIMS_FACADE_OP_image_resolution:
     case GLIMS_FACADE_OP_image_select_lab_shape:
     case GLIMS_FACADE_OP_image_select_lab_command:
     case GLIMS_FACADE_OP_image_lab_layer_identity:
+    case GLIMS_FACADE_OP_image_lab_layer_snapshot:
+    case GLIMS_FACADE_OP_image_convert_layered_lab_copy:
+    case GLIMS_FACADE_OP_image_sample_layered_lab:
     case GLIMS_FACADE_OP_image_fill_lab_layer:
     case GLIMS_FACADE_OP_image_fill_lab_layer_srgb:
+    case GLIMS_FACADE_OP_image_fill_lab_layer_srgb_empty_selection:
+    case GLIMS_FACADE_OP_image_change_lab_layer_properties:
     case GLIMS_FACADE_OP_stroke_begin_lab_layer:
+    case GLIMS_FACADE_OP_stroke_begin_lab_layer_pressure:
+    case GLIMS_FACADE_OP_stroke_begin_lab_layer_with_capture_facts:
+    case GLIMS_FACADE_OP_stroke_begin_lab_layer_empty_selection:
     case GLIMS_FACADE_OP_image_render:
     case GLIMS_FACADE_OP_image_render_to_profile:
     case GLIMS_FACADE_OP_image_save:
@@ -88,6 +97,8 @@ component_lab_operation_allowed (GlimsFacadeOperation operation)
     case GLIMS_FACADE_OP_image_layers:
     case GLIMS_FACADE_OP_image_color_info:
     case GLIMS_FACADE_OP_image_storage_info:
+    case GLIMS_FACADE_OP_image_resolution:
+    case GLIMS_FACADE_OP_image_set_resolution:
     case GLIMS_FACADE_OP_image_lab_axes:
     case GLIMS_FACADE_OP_image_fill_lab:
     case GLIMS_FACADE_OP_image_curves_lab:
@@ -332,8 +343,13 @@ glims_facade_call_reporting_admission (GlimsEngine *engine, GlimsFacadeOperation
 GlimsItemID
 glims_facade_brush_source (const GlimsBrushSettings *settings)
 {
-  if (!settings || settings->struct_size < sizeof *settings ||
+  if (!settings || settings->struct_size < offsetof (GlimsBrushSettings, has_eraser_background) ||
       (settings->tool != GLIMS_PAINT_CLONE && settings->tool != GLIMS_PAINT_HEAL)) return 0;
+  /* A pattern clone reads no drawable (complete paint options tail only,
+   * as glims_read_brush reads it). */
+  if (settings->struct_size >= GLIMS_BRUSH_PAINT_OPTIONS_END &&
+      settings->clone_source == GLIMS_CLONE_FROM_PATTERN)
+    return 0;
   return settings->source_drawable;
 }
 

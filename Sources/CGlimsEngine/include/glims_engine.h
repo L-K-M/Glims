@@ -136,11 +136,23 @@ typedef struct GlimsLayerInfo {
   int32_t     filter_count;  /* non-destructive filters on the layer */
 } GlimsLayerInfo;
 
+/* One row of the clipping report (slot 259). */
+typedef struct GlimsLayerClipping {
+  uint32_t    struct_size;  /* sizeof (GlimsLayerClipping) */
+  GlimsItemID layer;
+  uint32_t    role;         /* GlimsClippingRole */
+  GlimsItemID base;         /* the group's bottom layer, or 0 */
+  GlimsItemID group;        /* the clipping group, or 0 */
+} GlimsLayerClipping;
+
 /* Owned export choices. These values never encode an upstream enum. */
 typedef enum { GLIMS_EXPORT_PNG = 1, GLIMS_EXPORT_JPEG = 2,
                GLIMS_EXPORT_TIFF = 3, GLIMS_EXPORT_PSD = 4,
                GLIMS_EXPORT_GIF = 5, GLIMS_EXPORT_BMP = 6,
-               GLIMS_EXPORT_TGA = 7 } GlimsExportFormat;
+               GLIMS_EXPORT_TGA = 7,
+               GLIMS_EXPORT_PCX = 8,
+               GLIMS_EXPORT_EPS = 9,
+               GLIMS_EXPORT_PDF = 10 } GlimsExportFormat;
 /* PSD supports RGB/grayscale here. Layers retain the native exporter's
  * baked effects and perceptual blending; merged captures visible pixels
  * into one alpha-capable layer without editing the source image. */
@@ -182,7 +194,8 @@ typedef struct GlimsUndoInfo {
 
 /* History positions are ordered from the earliest retained state (0) to
  * the last redo state. A revision is valid for this open image only and
- * changes whenever its native undo/redo history changes. */
+ * changes whenever its native undo/redo history changes, and whenever an
+ * edit dirties the image while its undo is frozen, which adds no state. */
 typedef struct GlimsHistoryInfo {
   uint64_t revision;
   int32_t  count;             /* includes the earliest retained state */
@@ -218,6 +231,21 @@ typedef enum GlimsToneRange {
   GLIMS_TONES_HIGHLIGHTS = 2
 } GlimsToneRange;
 
+#define GLIMS_BRUSH_FEATURE_ERASER_BACKGROUND (UINT64_C (1) << 0)
+#define GLIMS_BRUSH_FEATURE_PAINT_OPTIONS     (UINT64_C (1) << 1)
+
+/* Where a fade ends (GlimsBrushSettings.fade_target). */
+typedef enum GlimsFadeTarget {
+  GLIMS_FADE_TO_TRANSPARENT = 0,  /* the stroke's opacity falls to nothing */
+  GLIMS_FADE_TO_BACKGROUND  = 1   /* the color moves to fade_background_* and stays there */
+} GlimsFadeTarget;
+
+/* What the Clone tool copies (GlimsBrushSettings.clone_source). */
+typedef enum GlimsCloneSource {
+  GLIMS_CLONE_FROM_IMAGE   = 0,   /* source_drawable at source_x, source_y */
+  GLIMS_CLONE_FROM_PATTERN = 1    /* the pattern clone_pattern */
+} GlimsCloneSource;
+
 typedef struct GlimsBrushSettings {
   uint32_t struct_size;     /* sizeof (GlimsBrushSettings) */
   double   size;            /* diameter in image pixels */
@@ -237,6 +265,51 @@ typedef struct GlimsBrushSettings {
   GlimsItemID source_drawable; /* clone and heal: what to copy from (any open image) */
   double      source_x;        /* clone and heal: the source point, in the source's */
   double      source_y;        /* image pixels; the stroke's first point copies it */
+
+  /* Optional opaque sRGB background, for Eraser on drawables without
+   * alpha. Set has_eraser_background only when the engine advertises the
+   * corresponding capability. The complete tail must be present. */
+  bool        has_eraser_background;
+  double      eraser_background_red, eraser_background_green, eraser_background_blue;
+
+  /* Capture callers set this only when they retain the explicit background
+   * in their recording and provide it again for replay. Absent on older
+   * callers, so an opaque Eraser remains live but returns no capture facts. */
+  bool        record_eraser_background;
+
+  /* Paint options. Set them only when the engine advertises
+   * GLIMS_BRUSH_FEATURE_PAINT_OPTIONS. The engine reads the tail only when
+   * all of it, through clone_pattern, is present; zero in every field
+   * paints exactly as before. A refused value is INVALID_ARGUMENT, and
+   * any option on a CMYK or multichannel document or an ink target is
+   * UNSUPPORTED, with no stroke, pixel or undo change. Capture facts
+   * cover Pencil and Paintbrush strokes with any of them and Eraser
+   * strokes with spacing alone; every other combination still returns
+   * no capture facts, so a recording keeps it as an unrecorded step. */
+  char        paint_mode[64];  /* blend mode nick, as GlimsLayerInfo reports it,
+                                * "behind" or "color-erase"; "" is "normal".
+                                * Paintbrush, Pencil, Airbrush and Clone only. */
+  double      spacing;         /* distance between brush dabs as a fraction of
+                                * the brush size, 0.01 ... 10; 0 keeps GIMP's
+                                * paint default of 0.1 (not the brush's own
+                                * spacing). Every tool. */
+  uint32_t    fade_steps;      /* 0, or fade over this many dabs at the stroke's
+                                * spacing, 1 ... 9999, at most 32767 pixels.
+                                * Paintbrush, Pencil and Airbrush only. */
+  uint32_t    fade_target;     /* GlimsFadeTarget */
+  double      fade_background_red, fade_background_green, fade_background_blue;
+                               /* sRGB 0 ... 1, for GLIMS_FADE_TO_BACKGROUND */
+  uint32_t    clone_source;    /* GlimsCloneSource; Clone only */
+  bool        clone_pattern_aligned; /* true: the pattern tiles from a fixed
+                                * phase of the drawable, so strokes join up;
+                                * false: each stroke starts at the pattern's
+                                * center */
+  uint64_t    clone_pattern;   /* GlimsResourceID of a pattern, for
+                                * GLIMS_CLONE_FROM_PATTERN, validated as
+                                * fill_pattern validates its handle: 0 or an
+                                * ill-formed value is INVALID_ARGUMENT, a
+                                * stale handle or one naming another kind
+                                * of resource NOT_FOUND */
 } GlimsBrushSettings;
 
 typedef struct GlimsStrokePoint {
@@ -308,6 +381,20 @@ typedef enum GlimsSelectCommand {
   GLIMS_SELECT_FROM_ALPHA = 9   /* the active layer's opacity */
 } GlimsSelectCommand;
 
+/* Select > Modify > Smooth accepts radii 1 ... 100, as Photoshop does. */
+#define GLIMS_SELECTION_SMOOTH_MAX_RADIUS 100
+
+/* The image resolution bounds, owned here from GIMP's
+ * libgimpbase/gimplimits.h. The canonical unit is pixels per inch. */
+#define GLIMS_MIN_RESOLUTION 5e-3
+#define GLIMS_MAX_RESOLUTION 1048576.0
+
+/* How image_set_resolution records its change. */
+typedef enum GlimsResolutionEdit {
+  GLIMS_RESOLUTION_UNDOABLE = 0,
+  GLIMS_RESOLUTION_CLEAN = 1
+} GlimsResolutionEdit;
+
 typedef struct GlimsSelectOptions {
   uint32_t struct_size;    /* sizeof (GlimsSelectOptions) */
   uint32_t operation;      /* GlimsSelectOperation */
@@ -351,6 +438,26 @@ typedef struct GlimsLabCopySettings {
   uint32_t output_component; /* GLIMS_COLOR_COMPONENT_FLOAT only. */
 } GlimsLabCopySettings;
 
+/* Explicit pixel-only converted copy; settings may be unaligned and future
+ * tails are ignored. The complete known prefix is required. Borrowed input
+ * stays readable and unchanged until the synchronous call returns. */
+typedef struct GlimsCmykCopySettings {
+  uint32_t struct_size;
+  uint32_t destination_mode; /* GLIMS_COLOR_MODE_CMYK or GLIMS_COLOR_MODE_RGB. */
+  uint32_t output_component; /* GlimsColorComponent: U8, U16 or FLOAT. */
+  const uint8_t *profile_icc; /* CMYK destination profile, required for CMYK,
+                                 must be NULL for RGB. */
+  size_t profile_length;
+} GlimsCmykCopySettings;
+
+/* Image > Trap (slot 266); settings may be unaligned and future tails are
+ * ignored. The complete known prefix is required. Borrowed input stays
+ * readable and unchanged until the synchronous call returns. */
+typedef struct GlimsTrapSettings {
+  uint32_t struct_size;
+  int32_t width; /* whole pixels, 1 ... 16 */
+} GlimsTrapSettings;
+
 typedef struct GlimsPoint {
   double x, y;             /* image pixels */
 } GlimsPoint;
@@ -372,6 +479,54 @@ typedef struct GlimsColor {
 typedef struct GlimsSampledColor {
   double red, green, blue, alpha;
 } GlimsSampledColor;
+
+/* What a new RGB image's one layer holds (slot 240). */
+typedef enum GlimsNewImageContents {
+  GLIMS_NEW_IMAGE_WHITE       = 0,  /* an opaque white "Background" */
+  GLIMS_NEW_IMAGE_COLOR       = 1,  /* an opaque "Background" of a given color */
+  GLIMS_NEW_IMAGE_TRANSPARENT = 2   /* a transparent "Layer 1" with alpha */
+} GlimsNewImageContents;
+
+/* Layer > Align and Layer > Distribute (slot 243). Align moves layers so
+ * their content edge or center meets the reference's; Distribute spaces
+ * their edges or centers evenly between the outermost two. */
+typedef enum GlimsLayerAlignment {
+  GLIMS_ALIGN_TOP                    = 1,
+  GLIMS_ALIGN_VERTICAL_CENTER        = 2,
+  GLIMS_ALIGN_BOTTOM                 = 3,
+  GLIMS_ALIGN_LEFT                   = 4,
+  GLIMS_ALIGN_HORIZONTAL_CENTER      = 5,
+  GLIMS_ALIGN_RIGHT                  = 6,
+  GLIMS_DISTRIBUTE_TOP               = 7,
+  GLIMS_DISTRIBUTE_VERTICAL_CENTER   = 8,
+  GLIMS_DISTRIBUTE_BOTTOM            = 9,
+  GLIMS_DISTRIBUTE_LEFT              = 10,
+  GLIMS_DISTRIBUTE_HORIZONTAL_CENTER = 11,
+  GLIMS_DISTRIBUTE_RIGHT             = 12
+} GlimsLayerAlignment;
+
+/* The Line tool's arrowheads (slot 244). */
+typedef enum GlimsLineArrowheads {
+  GLIMS_LINE_ARROW_START = 1u << 0,  /* a tip at the line's start point */
+  GLIMS_LINE_ARROW_END   = 1u << 1   /* a tip at the line's end point */
+} GlimsLineArrowheads;
+
+/* How layer_draw_line draws a straight line (slot 244), as Photoshop's
+ * Line tool does: `width` image pixels wide with square ends at the
+ * endpoints; an arrowhead's tip sits on its endpoint. Arrowhead width
+ * and length are percentages of the line width and concavity is a
+ * percentage of the arrowhead length, in Photoshop's ranges. */
+typedef struct GlimsLineDrawSettings {
+  uint32_t   struct_size;      /* sizeof (GlimsLineDrawSettings) */
+  double     width;            /* image pixels, > 0 and at most 1000 */
+  GlimsColor color;            /* sRGB, 0 ... 1; its alpha multiplies the line */
+  double     opacity;          /* 0 ... 1 */
+  bool       antialias;
+  uint32_t   arrowheads;       /* GlimsLineArrowheads; no unknown bits */
+  double     arrow_width;      /* 10 ... 1000 percent of the line width */
+  double     arrow_length;     /* 10 ... 5000 percent of the line width */
+  double     arrow_concavity;  /* -50 ... 50 percent of the arrowhead length */
+} GlimsLineDrawSettings;
 
 typedef enum GlimsFillMode {
   GLIMS_FILL_SIMILAR_COLORS = 1,  /* the area of similar color around the point */
@@ -499,6 +654,14 @@ typedef struct GlimsLayerChange {
   double   opacity;          /* 0 ... 1 */
   char     mode[64];         /* blend mode nick, as GlimsLayerInfo reports it */
 } GlimsLayerChange;
+
+/* An explicit logical Lab root and its document-scoped identity. */
+typedef struct GlimsLabLayerPropertyChange {
+  uint32_t struct_size;
+  GlimsItemID root;
+  uint8_t uuid[16];
+  GlimsLayerChange change;
+} GlimsLabLayerPropertyChange;
 
 /* The locks a layer or group can hold; `mask` and `values` of
  * set_layer_locks and the fields of GlimsLayerState are these bits. */
@@ -825,6 +988,60 @@ typedef struct GlimsHueSaturationSettings {
   GlimsHueSaturationRange blue;
   GlimsHueSaturationRange magenta;
 } GlimsHueSaturationSettings;
+
+/* Image > Adjust > Variations' accumulated corrections. The dialog's
+ * color ring and its Lighter/Darker column accumulate into these owned
+ * values; every correction is a finite fraction of the native slider's
+ * range. Preserve Luminosity is fixed on, so it has no field here. */
+typedef struct GlimsVariationsSettings {
+  uint32_t struct_size;           /* >= sizeof(GlimsVariationsSettings) */
+  GlimsColorBalanceRange shadows;
+  GlimsColorBalanceRange midtones;
+  GlimsColorBalanceRange highlights;
+  double lightness;               /* finite -1..1; positive is lighter */
+  double saturation;              /* finite -1..1; positive is more saturated */
+} GlimsVariationsSettings;
+
+/* Select > Color Range's owned mode values. They never encode an upstream
+ * enum: Sampled Colors compares sampled pixels, the six hue ranges select a
+ * fixed sector of the color wheel, and Highlights/Midtones/Shadows are luma
+ * bands. */
+typedef enum GlimsColorRangeMode {
+  GLIMS_COLOR_RANGE_SAMPLED    = 1,
+  GLIMS_COLOR_RANGE_REDS       = 2,
+  GLIMS_COLOR_RANGE_YELLOWS    = 3,
+  GLIMS_COLOR_RANGE_GREENS     = 4,
+  GLIMS_COLOR_RANGE_CYANS      = 5,
+  GLIMS_COLOR_RANGE_BLUES      = 6,
+  GLIMS_COLOR_RANGE_MAGENTAS   = 7,
+  GLIMS_COLOR_RANGE_HIGHLIGHTS = 8,
+  GLIMS_COLOR_RANGE_MIDTONES   = 9,
+  GLIMS_COLOR_RANGE_SHADOWS    = 10
+} GlimsColorRangeMode;
+
+/* A sampled color. Components are finite straight nonlinear sRGB and may
+ * lie slightly outside 0...1; the kernel clamps them. `subtract` removes the
+ * sample's contribution instead of adding it. */
+typedef struct GlimsColorRangeSample {
+  double   red, green, blue;
+  uint32_t subtract;             /* exactly 0 or 1 */
+} GlimsColorRangeSample;
+
+#define GLIMS_COLOR_RANGE_MAX_SAMPLES 64u
+
+/* Select > Color Range's borrowed settings. Samples stay owned by the caller
+ * and must remain readable until the synchronous call returns. Extension
+ * tails are accepted and ignored. No native enum or layout crosses here. */
+typedef struct GlimsColorRangeSettings {
+  uint32_t struct_size;          /* >= sizeof(GlimsColorRangeSettings) */
+  uint32_t mode;                 /* GlimsColorRangeMode */
+  double   fuzziness;            /* finite 0...200 in every mode; only
+                                    sampled modes use it */
+  uint32_t invert;               /* exactly 0 or 1 */
+  uint32_t sample_count;         /* 0...GLIMS_COLOR_RANGE_MAX_SAMPLES */
+  const GlimsColorRangeSample *samples;  /* borrowed for the call; NULL
+                                            only with a zero count */
+} GlimsColorRangeSettings;
 
 typedef struct GlimsLevelsChannel {
   double low_input;         /* finite 0..1; default 0 */
@@ -1258,6 +1475,13 @@ typedef struct GlimsLabLayerIdentity {
   uint8_t uuid[16]; /* Durable root identity within this document. */
 } GlimsLabLayerIdentity;
 
+/* A logical layer's display data and document-scoped identity, captured
+ * together on the engine thread. The row has a fixed ABI size. */
+typedef struct GlimsLabLayerSnapshotRow {
+  GlimsLayerInfo layer;
+  uint8_t uuid[16];
+} GlimsLabLayerSnapshotRow;
+
 typedef struct GlimsLabLayerFillSettings {
   uint32_t struct_size;
   GlimsItemID root;       /* Explicit captured logical root. */
@@ -1674,6 +1898,123 @@ typedef enum GlimsInkEditOperation {
   GLIMS_INK_EDIT_CLEAR = 1,
   GLIMS_INK_EDIT_INVERT = 2
 } GlimsInkEditOperation;
+
+/* Image > Adjust's one-click commands (slot 245). Each acts on the
+ * active paint target as its upstream action does. */
+typedef enum GlimsAdjustment {
+  GLIMS_ADJUSTMENT_AUTO_LEVELS  = 1, /* Image > Colors > Auto > White Balance */
+  GLIMS_ADJUSTMENT_EQUALIZE     = 2, /* Image > Colors > Auto > Equalize */
+  GLIMS_ADJUSTMENT_DESATURATE   = 3, /* Image > Colors > Desaturate, lightness */
+  GLIMS_ADJUSTMENT_ADD_ALPHA    = 4, /* Layer > Transparency > Add Alpha Channel */
+  GLIMS_ADJUSTMENT_REMOVE_ALPHA = 5  /* Layer > Transparency > Remove Alpha Channel */
+} GlimsAdjustment;
+
+/* Edit > Purge (slot 254): which memory a purge frees. The bits are the
+ * facade's own; no GIMP value crosses. */
+typedef enum GlimsPurgeTarget {
+  GLIMS_PURGE_UNDO      = 1u << 0, /* one image's undo and redo history */
+  GLIMS_PURGE_CLIPBOARD = 1u << 1, /* the engine's clipboard and named buffers */
+  GLIMS_PURGE_HISTORIES = 1u << 2  /* every open image's undo and redo history */
+} GlimsPurgeTarget;
+
+/* Image > Blend With Image's blend modes. These values are the facade's own;
+ * they never encode a native GIMP enum. The pure kernel in
+ * Engine/apply-image-math.h and the Swift panel read them here. */
+typedef enum GlimsBlendMode {
+  GLIMS_BLEND_NORMAL = 0,
+  GLIMS_BLEND_MULTIPLY,
+  GLIMS_BLEND_SCREEN,
+  GLIMS_BLEND_OVERLAY,
+  GLIMS_BLEND_SOFT_LIGHT,
+  GLIMS_BLEND_HARD_LIGHT,
+  GLIMS_BLEND_DARKEN,
+  GLIMS_BLEND_LIGHTEN,
+  GLIMS_BLEND_DIFFERENCE,
+  GLIMS_BLEND_EXCLUSION,
+  GLIMS_BLEND_ADD,
+  GLIMS_BLEND_SUBTRACT
+} GlimsBlendMode;
+
+/* One channel of one open image, as Blend With Image and Blend Channels name
+ * it. COMPOSITE is the RGB color of a layer or of the merged visible
+ * image. RED, GREEN, BLUE, GRAY and ALPHA pick one plane. SELECTION
+ * reads the image's selection mask. SAVED reads a saved channel by its
+ * `item`. NONE is meaningful only for an optional mask and means "no
+ * mask". The values are the facade's own and never encode a native
+ * enum. */
+typedef enum GlimsChannelKind {
+  GLIMS_CHANNEL_COMPOSITE = 0,
+  GLIMS_CHANNEL_RED = 1,
+  GLIMS_CHANNEL_GREEN = 2,
+  GLIMS_CHANNEL_BLUE = 3,
+  GLIMS_CHANNEL_GRAY = 4,
+  GLIMS_CHANNEL_ALPHA = 5,
+  GLIMS_CHANNEL_SELECTION = 6,
+  GLIMS_CHANNEL_SAVED = 7,
+  GLIMS_CHANNEL_NONE = 255
+} GlimsChannelKind;
+
+/* The previews' long-side cap. */
+#define GLIMS_APPLY_IMAGE_PREVIEW_MAX 1024
+
+/* A channel of an open image. `image` must be an open image of the same
+ * pixel size as the command's target image. `layer` 0 means the merged
+ * visible image (the projection); otherwise it names a layer of `image`.
+ * `item` names a saved channel when `channel` is GLIMS_CHANNEL_SAVED and
+ * is ignored otherwise, as `layer` is for SELECTION and SAVED. */
+typedef struct GlimsChannelRef {
+  uint32_t    struct_size;  /* >= sizeof(GlimsChannelRef) */
+  GlimsImageID image;
+  GlimsItemID  layer;
+  uint32_t     channel;     /* GlimsChannelKind */
+  GlimsItemID  item;
+  uint32_t     invert;      /* exactly 0 or 1 */
+} GlimsChannelRef;
+
+/* Image > Blend With Image's borrowed settings. `source` may be any channel
+ * kind except NONE, including COMPOSITE. `mask` is an optional mask
+ * channel: NONE means no mask, any other kind is read as one scalar
+ * value per pixel (COMPOSITE contributes its luma). Scale and offset are
+ * finite and in range for every mode, including the modes that ignore
+ * them, so a settings struct is either wholly usable or refused. */
+typedef struct GlimsApplyImageSettings {
+  uint32_t         struct_size;  /* >= sizeof(GlimsApplyImageSettings) */
+  GlimsChannelRef  source;
+  uint32_t         mode;         /* GlimsBlendMode */
+  double           opacity;      /* finite (0,1] */
+  double           scale;        /* finite [1,2] */
+  double           offset;       /* finite [-1,1] */
+  GlimsChannelRef  mask;         /* GLIMS_CHANNEL_NONE: no mask */
+} GlimsApplyImageSettings;
+
+/* Where Image > Blend Channels puts its one-channel result. */
+typedef enum GlimsCalculationsDestination {
+  GLIMS_CALCULATIONS_NEW_CHANNEL   = 1,
+  GLIMS_CALCULATIONS_NEW_SELECTION = 2,
+  GLIMS_CALCULATIONS_NEW_IMAGE     = 3
+} GlimsCalculationsDestination;
+
+/* Image > Blend Channels' borrowed settings. `first` is the backdrop (cb)
+ * and `second` the source (cs); both must be single channels (GRAY, RED,
+ * GREEN, BLUE, ALPHA, SELECTION or SAVED), never COMPOSITE or NONE.
+ * `mask` follows Blend With Image's rule. `destination` decides where the
+ * result goes: NEW_CHANNEL and NEW_SELECTION use `destination_image`
+ * (which must be open and the same size), NEW_IMAGE ignores it and
+ * creates a new grayscale image. `channel_name` names the new channel
+ * and is ignored by the other destinations. */
+typedef struct GlimsCalculationsSettings {
+  uint32_t         struct_size;  /* >= sizeof(GlimsCalculationsSettings) */
+  GlimsChannelRef  first;
+  GlimsChannelRef  second;
+  uint32_t         mode;         /* GlimsBlendMode */
+  double           opacity;      /* finite (0,1] */
+  double           scale;        /* finite [1,2] */
+  double           offset;       /* finite [-1,1] */
+  GlimsChannelRef  mask;         /* GLIMS_CHANNEL_NONE: no mask */
+  uint32_t         destination;  /* GlimsCalculationsDestination */
+  GlimsImageID     destination_image;
+  const char      *channel_name; /* borrowed; NULL or empty: "Blend Channels" */
+} GlimsCalculationsSettings;
 
 typedef struct GlimsEngineAPI {
   uint32_t api_version;     /* GLIMS_ENGINE_API_VERSION of the library */
@@ -2635,7 +2976,9 @@ typedef struct GlimsEngineAPI {
    * no pixels and push no undo: INVALID_ARGUMENT for a missing or
    * short `settings`, an unknown `tool`, a non-finite or
    * non-positive `size`, a non-finite `opacity` or color component,
-   * and for the malformed `brush` handles above; NOT_FOUND for an
+   * any paint option other than its zero default (paint_mode through
+   * clone_pattern; a selection stroke always paints in "normal" at the
+   * default spacing), and for the malformed `brush` handles above; NOT_FOUND for an
    * unknown image or a stale brush handle; FAILED with `error` for an
    * empty selection ("There is no selection to stroke.", checked
    * before the native undo group opens), for a target that is no
@@ -4245,7 +4588,665 @@ typedef struct GlimsEngineAPI {
                                          GlimsStrokeID *result, char **error);
   /* Slot218: cancel only a live layered Lab stroke, restoring all planes. */
   GlimsStatus (*stroke_cancel_lab_layer) (GlimsEngine *engine, GlimsStrokeID stroke);
+  /* Slot219: the slot217 contract with pressure controlling brush size via
+   * a private linear pressure curve. No other dynamics are enabled. */
+  GlimsStatus (*stroke_begin_lab_layer_pressure) (GlimsEngine *engine, GlimsImageID image,
+                                                  GlimsResourceID brush,
+                                                  const GlimsLabLayerBrushSettings *settings,
+                                                  const GlimsStrokePacketV2 *first,
+                                                  GlimsStrokeID *result, char **error);
+  /* Slot220: begin with same-call brush/configuration facts. NULL expected
+   * permits a live stroke with no facts for an unsupported brush. Replay
+   * supplies an explicit brush and captured lowercase SHA-256 fingerprint;
+   * mismatch or unavailable facts refuse before the first dab. The root
+   * and UUID still validate the selected logical target separately. Clear
+   * facts except struct_size before the call; release strings with free_string. */
+  GlimsStatus (*stroke_begin_lab_layer_with_capture_facts) (GlimsEngine *engine,
+                                                  GlimsImageID image, GlimsResourceID brush,
+                                                  const GlimsLabLayerBrushSettings *settings,
+                                                  bool pressure_size, const GlimsStrokePacketV2 *first,
+                                                  const char *expected_fingerprint,
+                                                  GlimsStrokeID *result,
+                                                  GlimsStrokeCaptureFacts *facts, char **error);
+  /* Slot221: slot220 with an atomically checked empty image selection. The
+   * selection must remain empty for the full stroke; a changed selection
+   * cancels the gesture and restores its pixels. This permits recording a
+   * gesture only when no uncaptured selection mask can affect the result. */
+  GlimsStatus (*stroke_begin_lab_layer_empty_selection) (GlimsEngine *engine,
+                                                  GlimsImageID image, GlimsResourceID brush,
+                                                  const GlimsLabLayerBrushSettings *settings,
+                                                  bool pressure_size, const GlimsStrokePacketV2 *first,
+                                                  const char *expected_fingerprint,
+                                                  GlimsStrokeID *result,
+                                                  GlimsStrokeCaptureFacts *facts, char **error);
+  /* Slot222: sample the composited layered Lab image at an integer pixel.
+   * Returns straight nonlinear sRGB and alpha without display quantization,
+   * clipping or proofing. The result is cleared on failure; out-of-bounds
+   * coordinates and a NULL result are invalid. Other layouts are refused. */
+  GlimsStatus (*image_sample_layered_lab) (GlimsEngine *engine, GlimsImageID image,
+                                          int32_t x, int32_t y,
+                                          GlimsSampledColor *result, char **error);
+  /* Slot223: slot216 with an empty image selection checked on the engine
+   * thread at entry and immediately before publishing the staged pixels.
+   * A nonempty selection at either check refuses without publishing pixels
+   * or adding an Undo step. */
+  GlimsStatus (*image_fill_lab_layer_srgb_empty_selection) (GlimsEngine *engine,
+                                            GlimsImageID image,
+                                            const GlimsLabLayerColorFillSettings *settings,
+                                            char **error);
+  /* Slot224: change a logical Lab root only if its captured UUID matches.
+   * Refuses when Undo is disabled or another Undo group is open. */
+  GlimsStatus (*image_change_lab_layer_properties) (GlimsEngine *engine, GlimsImageID image,
+                                            const GlimsLabLayerPropertyChange *settings,
+                                            char **error);
+  /* Slot225: read logical Lab rows and their UUIDs in one engine-thread
+   * snapshot. On success *count is the total row count; at most capacity
+   * rows are written, in display order. NULL rows require capacity zero.
+   * On failure *count is zero and rows are untouched. Rows may be unaligned.
+   * This read is allowed while busy and never changes image state. */
+  GlimsStatus (*image_lab_layer_snapshot) (GlimsEngine *engine, GlimsImageID image,
+                                          GlimsLabLayerSnapshotRow *rows,
+                                          int32_t capacity, int32_t *count);
+  /* Slot226: export an ordinary grayscale/indexed document's visible canvas
+   * as a flat 1-bit Bitmap PSD. Every composited pixel must be fully opaque,
+   * exactly black or white; no threshold or color conversion is implied.
+   * Documents containing linked layers refuse, including hidden/frozen links.
+   * Layers, metadata, resolution and profiles are omitted. Absolute local PSD
+   * path only; atomic publication and cancellation match slot182. The source
+   * pixels, history and file identity remain unchanged. Clears *error. */
+  GlimsStatus (*image_export_bitmap_psd) (GlimsEngine *engine, GlimsImageID image,
+                                          const char *path, char **error);
+  /* Slot227: export an ordinary grayscale canvas as flat Bitmap PSD with an
+   * explicit threshold in 0..255. Each finite opaque Y-prime sample in [0,1]
+   * is rounded to nearest 8-bit value; samples <= threshold become black,
+   * others white. No dithering. Linked layers refuse. Source and destination
+   * transaction, cancellation and metadata policy match slot226. */
+  GlimsStatus (*image_export_bitmap_threshold_psd) (GlimsEngine *engine, GlimsImageID image,
+                                                    const char *path, uint32_t threshold,
+                                                    char **error);
+  /* Slot228: flat Bitmap PSD from opaque grayscale, using left-to-right
+   * Floyd-Steinberg diffusion on finite document-encoded Y-prime samples in
+   * [0,1]. One half is the white decision; row state is bounded by image
+   * width. Linked layers refuse. Source, atomic destination and cancellation
+   * rules match slot227. */
+  GlimsStatus (*image_export_bitmap_diffusion_psd) (GlimsEngine *engine, GlimsImageID image,
+                                                    const char *path, char **error);
+  /* Slot229: export opaque 8-bit integer grayscale with its retained
+   * uninterpreted Duotone color-mode bytes. Samples are encoded Y-prime,
+   * rounded to the output depth. Requires retained nonempty settings and
+   * refuses linked layers. Output is flat; other metadata, profiles and
+   * resolution are omitted. Atomic publication and source rules match slot226. */
+  GlimsStatus (*image_export_duotone_psd) (GlimsEngine *engine, GlimsImageID image,
+                                           const char *path, char **error);
+  /* Slot230: explicitly open the merged appearance of a PSD or PSB as a
+   * flattened imported image. Layer editability and layer-specific metadata
+   * are not preserved. Absolute local path only. On failure *image is zero;
+   * *error is cleared on entry. No automatic fallback to another loader. */
+  GlimsStatus (*image_open_psd_composite) (GlimsEngine *engine, const char *path,
+                                           GlimsImageID *image, char **error);
+  /* Slot231: create an independent float linear-sRGB RGBA copy of the full
+   * visible layered Lab canvas, preserving transparency. Selection and
+   * hidden layers do not contribute. Resolution is copied; layer structure,
+   * metadata and history are not. Busy, ownership, cancellation and
+   * result/error rules match slot197. Only layered Lab and RGB merged-canvas
+   * FLOAT settings are admitted. */
+  GlimsStatus (*image_convert_layered_lab_copy) (GlimsEngine *engine, GlimsImageID image,
+                                                 const GlimsLabCopySettings *settings,
+                                                 GlimsImageID *result, char **error);
+  /* Slot232: begin one V2-sample stroke and atomically capture the actual
+   * brush and supported paint configuration. Packet validation, timestamp,
+   * axes and V2 continuation rules match slot172. Brush identity, optional
+   * expected fingerprint, owned facts and failure clearing match slot171.
+   * An unsupported live capture can paint with a NULL fingerprint; guarded
+   * replay refuses before first paint unless the facts match. Finish with
+   * stroke_end and continue only with stroke_continue_v2. */
+  GlimsStatus (*stroke_begin_v2_with_capture_facts) (GlimsEngine *engine,
+                                                     GlimsImageID image,
+                                                     GlimsItemID drawable,
+                                                     GlimsResourceID brush_resource,
+                                                     const GlimsBrushSettings *brush,
+                                                     const GlimsStrokePacketV2 *packet,
+                                                     const char *expected_fingerprint,
+                                                     GlimsStrokeID *out,
+                                                     GlimsStrokeCaptureFacts *facts,
+                                                     char **error);
+  /* Slot233: supported optional tails of GlimsBrushSettings. A missing slot
+   * means no optional brush features. This query has no engine side effects. */
+  uint64_t (*brush_settings_features) (void);
+  /* Slot234: image_scale with an explicit GlimsInterpolation. DEFAULT uses
+   * the engine's preference, exactly like image_scale; an unknown value is
+   * GLIMS_STATUS_INVALID_ARGUMENT and leaves the image unchanged. One undo
+   * step, like image_scale. */
+  GlimsStatus (*image_scale_with_interpolation) (GlimsEngine *engine, GlimsImageID image,
+                                                 int32_t width, int32_t height,
+                                                 uint32_t interpolation, char **error);
+  /* Slot235: Layer > Merge Visible. Merges every visible top-level layer
+   * (visible groups whole) into one layer, keeping hidden layers, as one
+   * undo step; the merged layer becomes selected and `result` (may be
+   * NULL) receives it. Fewer than two visible layers fails before any
+   * change; a non-ordinary component layout is UNSUPPORTED; strokes,
+   * filter dialogs and plug-ins report BUSY. */
+  GlimsStatus (*image_merge_visible) (GlimsEngine *engine, GlimsImageID image,
+                                      GlimsItemID *result, char **error);
+
+  /* Slot 236. Layer > New > Layer via Copy (GLIMS_FLOAT_COPY) and Layer
+   * via Cut (GLIMS_FLOAT_MOVE): the selected pixels of the layer
+   * `target` (0: the image's one selected drawable) become a new
+   * ordinary layer directly above it, named after the command, and the
+   * selection is cleared. It is selection_float followed by the
+   * TO_LAYER floating_command, as exactly one undo step: one Undo
+   * removes the new layer and restores the target's pixels (Cut) and
+   * the selection. `result` (may be NULL) receives the new layer's id.
+   * Admission is selection_float's, with the same statuses, plus FAILED
+   * when `target` is a layer mask or a channel. Every refusal happens
+   * before any native call and changes nothing. */
+  GlimsStatus (*selection_to_new_layer) (GlimsEngine *engine, GlimsImageID image, GlimsItemID target,
+                                         uint32_t mode, GlimsItemID *result, char **error);
+  /* Slot 237: Image > Histogram. Reads one drawable's histogram the way
+   * GIMP's Histogram dockable does: in the drawable's own TRC, with its
+   * visible non-destructive filters, weighted by the image selection and
+   * the drawable's alpha. `drawable` 0 means the single selected drawable;
+   * none or several selected, or the selection mask itself, is FAILED.
+   * Unknown image or drawable is NOT_FOUND, a short `out` is
+   * INVALID_ARGUMENT and a busy engine is BUSY. The snapshot follows the
+   * slot 161 rules (free it with free_histogram_snapshot); bin_count 0
+   * means the selection misses the drawable. Never changes the image,
+   * its history or its dirty state, and pixel locks do not apply. */
+  GlimsStatus (*drawable_histogram) (GlimsEngine *engine, GlimsImageID image, GlimsItemID drawable,
+                                     GlimsHistogramSnapshot *out, char **error);
+  /* Slot 238: Select > Modify > Smooth. Replaces the selection with the
+   * median of the mask over the square of `radius` pixels on each side
+   * of every pixel, so a pixel stays selected when most of its square is
+   * selected, as in Photoshop. The canvas edge clamps: a selection that
+   * reaches it stays there. One undo step, "Smooth Selection".
+   * `radius` outside 1 ... GLIMS_SELECTION_SMOOTH_MAX_RADIUS is
+   * INVALID_ARGUMENT, an empty selection is FAILED with a message, an
+   * unknown image is NOT_FOUND and a busy engine is BUSY; every refusal
+   * changes nothing. Component (CMYK, Lab) documents are refused. */
+  GlimsStatus (*selection_smooth) (GlimsEngine *engine, GlimsImageID image, uint32_t radius,
+                                   char **error);
+  /* Slot 239: Select > Similar. Adds every pixel of the source whose
+   * premultiplied R'G'B'A channels each lie within `threshold` of the
+   * range spanned by the selected pixels (mask value at least one half),
+   * as Photoshop's Similar does with the Magic Wand tolerance. The source
+   * is the active drawable, or the composite image with `sample_merged`;
+   * `antialias` softens the range edge like Fuzzy Select. `operation`,
+   * `feather`, `corner_radius` and `contiguous` are ignored: the result is
+   * always added to the selection, unfeathered. One undo step, "Select
+   * Similar". NULL or invalid `options` is INVALID_ARGUMENT; an empty
+   * selection, one that misses the source and no active drawable are
+   * FAILED with a message; an unknown image is NOT_FOUND and a busy engine
+   * BUSY. Every refusal changes nothing. Component (CMYK, Lab) documents
+   * are refused. */
+  GlimsStatus (*selection_similar) (GlimsEngine *engine, GlimsImageID image,
+                                    const GlimsSelectOptions *options, char **error);
+  /* Slot 240: File > New with Photoshop's Contents choice. Like
+   * image_new (8-bit RGB, an empty history, clean), but the one layer is
+   * white, `color` (sRGB, clamped to 0 ... 1; its alpha is ignored, so
+   * the layer stays opaque) or transparent with an alpha channel, per
+   * GlimsNewImageContents. `color` is read only for
+   * GLIMS_NEW_IMAGE_COLOR, where NULL is INVALID_ARGUMENT, as are an
+   * unknown `contents`, NULL `image` and a size outside 1 ... GIMP's
+   * maximum. A busy engine is BUSY. Every refusal creates nothing. */
+  GlimsStatus (*image_new_filled) (GlimsEngine *engine, int32_t width, int32_t height,
+                                   uint32_t contents, const GlimsColor *color,
+                                   GlimsImageID *image, char **error);
+  /* Slot 241: Image > Duplicate with Merged Layers Only. Like
+   * image_duplicate (an independent unsaved copy with no undo history;
+   * the source is unchanged), but the copy's layers are replaced by one
+   * layer named `name` holding the source's visible composite clipped to
+   * the canvas, with an alpha channel and the source's color profile.
+   * Channels and paths are copied as image_duplicate copies them. NULL
+   * or empty `name` and NULL `result` are INVALID_ARGUMENT; a component
+   * layout is UNSUPPORTED; strokes, previews and plug-ins report BUSY.
+   * Every refusal creates nothing. */
+  GlimsStatus (*image_duplicate_merged) (GlimsEngine *engine, GlimsImageID image,
+                                         const char *name, GlimsImageID *result,
+                                         char **error);
+  /* Slot 242: Image > Rotate Canvas > Arbitrary. Rotates every layer,
+   * mask, channel, path and the selection by `degrees` clockwise around
+   * the canvas center with the engine's interpolation preference, and
+   * grows the canvas to hold the rotated image. Layers without an alpha
+   * channel (a background) fill the uncovered corners with `fill` and
+   * stay without alpha; other layers leave them transparent. One undo
+   * step. `degrees` must be finite, nonzero and within -359.99..359.99,
+   * and `fill` non-NULL, else INVALID_ARGUMENT; a component layout is
+   * UNSUPPORTED; a floating selection, strokes, previews and plug-ins
+   * refuse. Every refusal leaves the image unchanged. */
+  GlimsStatus (*image_rotate_arbitrary) (GlimsEngine *engine, GlimsImageID image,
+                                         double degrees, const GlimsColor *fill,
+                                         char **error);
+  /* Slot 243: Layer > Align and Layer > Distribute. `layers` are 1..256
+   * distinct top-level or nested layers of `image`; a layer inside
+   * another listed group moves with it. Layers are measured by their
+   * nontransparent content, as in Photoshop, or by their bounds when
+   * empty. Align (GLIMS_ALIGN_*) moves every listed layer except
+   * `reference` to the reference: a layer ID, which need not be listed,
+   * or 0 for the selection's bounds. Distribute (GLIMS_DISTRIBUTE_*)
+   * needs at least three layers and `reference` 0; the outermost two
+   * stay put. One undo step. An unknown alignment, a count out of range,
+   * a repeated or foreign layer, a missing reference, a listed ancestor
+   * of the reference or an empty selection is INVALID_ARGUMENT; a position-locked layer is LOCKED; a
+   * component layout is UNSUPPORTED; a floating selection, strokes,
+   * previews and plug-ins refuse. Every refusal changes nothing. */
+  GlimsStatus (*image_align_layers) (GlimsEngine *engine, GlimsImageID image,
+                                     const GlimsItemID *layers, int32_t count,
+                                     GlimsItemID reference, uint32_t alignment,
+                                     char **error);
+  /* Slot 244: the Line tool. Draws a straight line from `start` to `end`
+   * (image pixels) on `layer` (0: the selected layer), inside the
+   * selection if there is one, with the paint mode Normal, as one undo
+   * step named "Line". An arrowhead narrower than the line is drawn as
+   * wide as the line; arrowheads longer together than the line are
+   * shortened in proportion until they meet. A line that misses the
+   * layer or the selection changes nothing and adds no undo step. Equal or non-finite points and
+   * settings out of range are INVALID_ARGUMENT; an unknown image is
+   * NOT_FOUND; a component layout is UNSUPPORTED; a group, a layer
+   * whose pixels are locked or no target layer refuses. Every refusal
+   * changes nothing. */
+  GlimsStatus (*layer_draw_line) (GlimsEngine *engine, GlimsImageID image, GlimsItemID layer,
+                                  GlimsPoint start, GlimsPoint end,
+                                  const GlimsLineDrawSettings *settings, char **error);
+  /* Slot 245: Image > Adjust's one-click commands. `adjustment` is one
+   * of GlimsAdjustment. The command acts on the image's active paint
+   * target — the selected layer, its mask while mask editing is on, or
+   * the selected channel — exactly as the upstream drawable and layer
+   * actions do, and the selection bounds the three pixel adjustments.
+   * Auto Levels stretches each RGB channel's range (GIMP's White
+   * Balance); Equalize histogram-equalizes the target; Desaturate
+   * applies GIMP's lightness (HSL) formula destructively; Add Alpha and
+   * Remove Alpha change the target layer's format, Remove Alpha
+   * compositing its transparent pixels on `background` (sRGB, 0 ... 1;
+   * required for that adjustment, ignored otherwise). Each success is
+   * one undo step. A group, an unrasterized text, link or vector layer,
+   * a content-locked target, a component document, an unknown image, a
+   * busy engine, an unknown adjustment, a non-RGB target where the
+   * command needs RGB, a missing alpha channel, or a selection that
+   * misses the target refuses with an actionable message and changes
+   * nothing: no undo step, no dirty mark, no selection change. */
+  GlimsStatus (*adjustment_apply) (GlimsEngine *engine, GlimsImageID image, uint32_t adjustment,
+                                   const GlimsColor *background, char **error);
+  /* Slot 246: read the image resolution in pixels per inch. `x_resolution`
+   * and `y_resolution` must both be non-NULL and receive finite values in
+   * GLIMS_MIN_RESOLUTION ... GLIMS_MAX_RESOLUTION. An unknown image is
+   * NOT_FOUND, a NULL output is INVALID_ARGUMENT
+   * and the image is unchanged. Component layouts may read it. */
+  GlimsStatus (*image_resolution) (GlimsEngine *engine, GlimsImageID image,
+                                   double *x_resolution, double *y_resolution,
+                                   char **error);
+  /* Slot 247: set the image resolution in pixels per inch without changing
+   * the pixel dimensions, as Image > Image Size does with Resample off.
+   * `edit` is a GlimsResolutionEdit: UNDOABLE pushes one undo step named
+   * "Change Image Resolution" (a value already held, within GIMP's 1e-5
+   * comparison, adds none); CLEAN is the creation path and leaves no undo
+   * step, and refuses unless the image has no undo or redo history yet.
+   * Component documents accept CLEAN only; UNDOABLE is UNSUPPORTED. Values
+   * must be finite and within GLIMS_MIN_RESOLUTION ...
+   * GLIMS_MAX_RESOLUTION, else INVALID_ARGUMENT; an unknown image is
+   * NOT_FOUND; a busy engine is BUSY. Every refusal changes nothing. */
+  GlimsStatus (*image_set_resolution) (GlimsEngine *engine, GlimsImageID image,
+                                       double x_resolution, double y_resolution,
+                                       uint32_t edit, char **error);
+  /* Slot 248: Image > Image Size. Sets the resolution and, when the pixel
+   * dimensions also change, resamples to `width` x `height` with
+   * `interpolation` (a GlimsInterpolation; DEFAULT uses the engine's
+   * preference), as ONE undo step named "Scale Image", GIMP's own Image
+   * Size callback groups the two. A change that leaves both the dimensions
+   * and the resolution (within GIMP's 1e-5 comparison) untouched adds no
+   * undo step. `width` and `height` are 1 ... GIMP_MAX_IMAGE_SIZE and the
+   * resolutions are finite and within GLIMS_MIN_RESOLUTION ...
+   * GLIMS_MAX_RESOLUTION, else INVALID_ARGUMENT; an unknown interpolation
+   * is INVALID_ARGUMENT; an unknown image is NOT_FOUND; a busy engine is
+   * BUSY. Every refusal changes nothing. */
+  GlimsStatus (*image_resize) (GlimsEngine *engine, GlimsImageID image,
+                               int32_t width, int32_t height,
+                               double x_resolution, double y_resolution,
+                               uint32_t interpolation, char **error);
+  /* Slot 249: View > Clear Guides. Removes every ordinary guide as ONE
+   * undo step named "Clear Guides". Custom tool-owned guides stay, as
+   * image_guides and guide_remove leave them. An image without ordinary
+   * guides succeeds with no undo step, also while busy. An unknown image
+   * is NOT_FOUND; a busy engine is BUSY. Every refusal changes nothing.
+   * GLIMS_EVENT_GUIDES follows each removed guide. */
+  GlimsStatus (*image_clear_guides) (GlimsEngine *engine, GlimsImageID image,
+                                     char **error);
+  /* Slot 250: the bounds of the pixels a channel of the channel list
+   * covers, the Quick Mask's included, in image pixels: the box a
+   * channel transform starts from. *empty is true, with zero bounds,
+   * when it covers nothing. NULL out is INVALID_ARGUMENT; an unknown
+   * image, a layer, a layer mask, the selection mask or a foreign id is
+   * NOT_FOUND; a component layout is UNSUPPORTED. A read: it changes
+   * nothing. */
+  GlimsStatus (*channel_bounds) (GlimsEngine *engine, GlimsImageID image, GlimsItemID channel,
+                                 bool *empty, GlimsRect *bounds);
+  /* Slot 251: transforms a channel of the channel list, the Quick Mask's
+   * included, by request.matrix (image pixels, forward, as for
+   * layer_transform_matrix_captured), only if its channel_bounds still
+   * equal request.expected_bounds. The channel keeps the canvas size:
+   * coverage moved past the canvas is lost. One undo step named
+   * "Transform Channel". A stale box or an empty channel is FAILED with
+   * an explanation; a non-finite matrix, one that flattens the box or
+   * crosses a perspective horizon over it, an unknown interpolation, a
+   * short request, a box without area, or a canvas-sized result over
+   * 512 MiB (GLIMS_MAX_PIXEL_BUFFER_BYTES) is INVALID_ARGUMENT; ids are
+   * resolved as by channel_bounds; a component layout is UNSUPPORTED;
+   * BUSY during a stroke, preview or plug-in. Every refusal changes
+   * nothing. No request memory is retained. */
+  GlimsStatus (*channel_transform_matrix_captured) (GlimsEngine *engine, GlimsImageID image,
+                                                    GlimsItemID channel,
+                                                    const GlimsLayerTransformRequest *request,
+                                                    char **error);
+  /* Slot 252: the Crop tool's Fixed Target Size. Crops to `rect` exactly
+   * as image_crop, then resamples to `width` x `height` with
+   * `interpolation` (a GlimsInterpolation; DEFAULT uses the engine's
+   * preference) when that differs from the rect's size, and sets the
+   * resolution when it differs (GIMP's 1e-5 comparison), all as ONE undo
+   * step named "Crop Image". A call that crops nothing out, keeps the
+   * size and keeps the resolution adds no undo step. `rect` must meet
+   * the image bounds with positive size, `width` and `height` must be
+   * 1 ... GIMP_MAX_IMAGE_SIZE, the resolutions finite and within
+   * GLIMS_MIN_RESOLUTION ... GLIMS_MAX_RESOLUTION and the interpolation
+   * known, else INVALID_ARGUMENT; an unknown image is NOT_FOUND; a
+   * component layout is UNSUPPORTED; a busy engine is BUSY; a floating
+   * selection is treated as by image_crop. Every refusal changes
+   * nothing. */
+  GlimsStatus (*image_crop_resize) (GlimsEngine *engine, GlimsImageID image, GlimsRect rect,
+                                    int32_t width, int32_t height,
+                                    double x_resolution, double y_resolution,
+                                    uint32_t interpolation, char **error);
+  /* Slot 253: Layer > Matting. Defringe, Remove Black Matte and Remove
+   * White Matte on one layer, as ONE undo step named after the
+   * operation. The command is layer-wide and ignores the selection: the
+   * halo is an edge property of the whole layer. Coordinates are the
+   * layer's own buffer coordinates; pixels outside the layer do not
+   * exist. `operation` is a GlimsMatting; `width` is
+   * 1 ... GLIMS_MATTING_MAX_WIDTH for Defringe and 0 for the matte
+   * commands. Every refusal changes nothing. An unknown image or layer,
+   * or an id that is a channel or mask, is NOT_FOUND; a group,
+   * unrasterized text, link or vector layer, an indexed image or a
+   * pixel-locked layer is refused as the one-click adjustments refuse
+   * them; a layer without alpha, a bad operation or width, or a matte
+   * width other than 0 is INVALID_ARGUMENT; a busy engine, disabled undo
+   * or an open undo group is BUSY; no partially transparent pixel is
+   * FAILED with "The layer has no partially transparent edge pixels.",
+   * and Defringe without a fully opaque pixel is FAILED with "The layer
+   * has no fully opaque pixels to take colors from.". A run that finds
+   * partial pixels but changes no value succeeds with no undo step. */
+  GlimsStatus (*layer_matting) (GlimsEngine *engine, GlimsImageID image, GlimsItemID layer,
+                                uint32_t operation, uint32_t width, char **error);
+  /* Slot 254: Edit > Purge. Frees memory without changing pixels and is
+   * itself not undoable. `targets` is a GlimsPurgeTarget bitmask; 0 or an
+   * unknown bit is INVALID_ARGUMENT. UNDO takes `image`, which must name a
+   * known open image (0 or an unknown id is NOT_FOUND) and clears that
+   * image's undo and redo history. Without UNDO, `image` must be 0 (else
+   * INVALID_ARGUMENT). CLIPBOARD clears the engine's clipboard image,
+   * clipboard buffer and named buffers. HISTORIES clears the undo and redo
+   * history of every open image. A target image whose history is already
+   * empty succeeds and changes nothing. Every affected image is preflighted
+   * before anything is freed: an open undo group, disabled undo, a running
+   * stroke, filter, plug-in or progress, or a busy engine refuses BUSY and
+   * leaves every history intact, so a purge is never partial. A successful
+   * undo free reaches the app as GLIMS_EVENT_UNDO_CHANGED, as undo and redo
+   * do; the dirty state follows upstream gimp_image_undo_free. */
+  GlimsStatus (*edit_purge) (GlimsEngine *engine, GlimsImageID image, uint32_t targets,
+                             char **error);
+  /* Slot 255: Image > Adjust > Variations. Applies the accumulated
+   * Color Balance ranges and the master lightness/saturation to one
+   * layer as ONE undo step named "Variations": gimp:color-balance with
+   * Preserve Luminosity on, then gimp:hue-saturation with the master
+   * range, skipping either when its part of `settings` is all zero.
+   * `settings` needs struct_size >= sizeof and every value finite inside
+   * -1...1, else INVALID_ARGUMENT; identity settings are INVALID_ARGUMENT
+   * with "Variations has no change to apply.". An unknown image or
+   * layer, or an id that is not an attached layer of that image, is
+   * NOT_FOUND; a group, unrasterized text, link or vector layer, or a
+   * non-RGB base type is UNSUPPORTED; pixel locks are LOCKED; a selection
+   * that does not overlap the layer, a floating selection, disabled
+   * undo, an open undo group or a busy engine is BUSY. The selection
+   * bounds the edit, as gimp_drawable_apply_operation honors it. Every
+   * refusal changes nothing. */
+  GlimsStatus (*image_variations_apply) (GlimsEngine *engine, GlimsImageID image, GlimsItemID layer,
+                                         const GlimsVariationsSettings *settings, char **error);
+  /* Slot 256: Image > Adjust > Variations' thumbnails. Renders the
+   * layer's own thumbnail exactly as drawable_thumbnail does (at most
+   * `max_size`, 1...256, on the long side, never upscaled), then applies
+   * the same two operations in the same order as image_variations_apply
+   * on a float copy, quantizing to 8 bits between them so the preview
+   * matches the destructive result on an 8-bit layer; on a deeper layer
+   * it is that 8-bit approximation. The preview ignores the selection
+   * and allows identity settings (the Original thumbnail).
+   * Output is straight-alpha sRGB RGBA 8-bit. `pixels` NULL queries the
+   * size only (`clipping` is ignored); otherwise `byte_count` must
+   * hold the whole thumbnail and `clipping` is either NULL or
+   * `clipping_byte_count` wide, one byte per pixel, 255 where a visible
+   * pixel (alpha above 0) has a color channel that the corrections drove
+   * to 0 or 255 when the plain thumbnail's channel was not already there
+   * (both operations clamp, so nothing leaves 0...1; reaching a new limit
+   * is the clipping). Wrong buffer sizes are INVALID_ARGUMENT. The layer
+   * admission is image_variations_apply's, size queries included: an
+   * unknown image or layer, or an id that is not an attached layer of
+   * that image, is NOT_FOUND, and a group, unrasterized text, link or
+   * vector layer, or a non-RGB base type is UNSUPPORTED. Read-only: no
+   * locks, no undo step. */
+  GlimsStatus (*image_variations_preview) (GlimsEngine *engine, GlimsImageID image, GlimsItemID layer,
+                                           const GlimsVariationsSettings *settings,
+                                           int32_t max_size, uint8_t *pixels, size_t byte_count,
+                                           uint8_t *clipping, size_t clipping_byte_count,
+                                           int32_t *width, int32_t *height, char **error);
+  /* Slot 257: Select > Color Range. Replaces the selection with every
+   * projection pixel whose weight is near one or more sampled colors (the
+   * merged visible image in straight nonlinear sRGB), or inside a fixed hue
+   * or luma band, as ONE undo step named "Color Range". The weight ramp,
+   * the transparency rule, Invert and the current-selection limit follow
+   * the math in Engine/color-range-math.h. Every setting refusal is
+   * INVALID_ARGUMENT and changes nothing; indexed images are UNSUPPORTED;
+   * component documents are refused by policy. A range whose every final
+   * weight is below 0.5/255 is FAILED with "No pixels match the color
+   * range.". An unknown image is NOT_FOUND and a busy engine BUSY. */
+  GlimsStatus (*selection_color_range) (GlimsEngine *engine, GlimsImageID image,
+                                        const GlimsColorRangeSettings *settings, char **error);
+  /* Slot 258: Select > Color Range's preview. The same weights, including
+   * the current-selection limit, on a projection read scaled so its long
+   * side is at most `max_size` (1...512) and never larger than the
+   * image, one byte per pixel, 0...255, rows packed. `mask` NULL queries
+   * the size only and ignores `byte_count`; otherwise `byte_count` is the
+   * mask's capacity, at least width * height. Wrong buffer sizes are
+   * INVALID_ARGUMENT; an unknown image is NOT_FOUND; an indexed image is
+   * UNSUPPORTED. Read-only: no history change and no locks. */
+  GlimsStatus (*color_range_preview) (GlimsEngine *engine, GlimsImageID image,
+                                      const GlimsColorRangeSettings *settings,
+                                      int32_t max_size, uint8_t *mask, size_t byte_count,
+                                      int32_t *width, int32_t *height, char **error);
+  /* Slot 259: the clipping-group role of every layer, in the same order
+   * image_layers reports (all depths, top of the stack first,
+   * depth-first). A clipping group is a layer group in normal mode whose
+   * bottom child is a non-group layer with a composite mode other than
+   * CLIP_TO_BACKDROP and at least one other child has composite mode
+   * CLIP_TO_BACKDROP; it is reported as GLIMS_CLIPPING_GROUP with its
+   * base, the base child as GLIMS_CLIPPING_BASE with its group, and each
+   * clipped child as GLIMS_CLIPPING_CLIPPED with its base and group.
+   * Every other layer is GLIMS_CLIPPING_NONE with base and group 0. The
+   * raw gimp_layer_get_composite_mode decides, not the resolved mode.
+   * `rows` NULL with `capacity` 0 counts only. Callers set struct_size in
+   * each row they pass. A NULL count or a negative capacity is
+   * INVALID_ARGUMENT; an unknown image is NOT_FOUND. Read-only. */
+  GlimsStatus (*image_layer_clipping) (GlimsEngine *engine, GlimsImageID image,
+                                       GlimsLayerClipping *rows, int32_t capacity,
+                                       int32_t *count);
+  /* Slot 260: Layer > Group with Previous, Ungroup and Merge Group.
+   * `command` is a GlimsClippingCommand naming the layer `layer` (0: the
+   * selected layer). Each call is ONE undo step named "Group with
+   * Previous", "Ungroup" or "Merge Clipping Group", or a refusal that
+   * changes nothing. `result` (may be NULL) receives the clipping group
+   * for Group with Previous and the merged layer for Merge Group, and 0
+   * for Ungroup. Group with Previous joins a clipping group directly
+   * below the layer, above that group's top clipped layer; otherwise it
+   * refuses when there is no sibling below, when either layer is a group
+   * or a genuine editable text, link or vector layer, when the layer is
+   * already clipped, or when its blend mode cannot change composite
+   * mode; position locks on either layer refuse LOCKED. Ungroup on the
+   * group or its base releases every clipped child, and on a clipped
+   * layer releases it and those above it; released layers move above the
+   * group with composite mode AUTO. The group dissolves when no clipped
+   * child remains, and Ungroup refuses rather than dissolve a group that
+   * also holds a layer that is not clipped. Merge
+   * Group merges the group with gimp_image_merge_group_layer, names the
+   * result after the base and selects it; any member locked against
+   * pixel or position changes refuses LOCKED. An unknown command is
+   * INVALID_ARGUMENT; an unknown image or layer is NOT_FOUND; a Lab,
+   * CMYK or multichannel document, an indexed image, a busy engine, a
+   * floating selection or an open undo group refuses BUSY or UNSUPPORTED
+   * as the existing layer-structure commands do. Every refusal changes
+   * nothing. */
+  GlimsStatus (*layer_clipping_edit) (GlimsEngine *engine, GlimsImageID image,
+                                      GlimsItemID layer, uint32_t command,
+                                      GlimsItemID *result, char **error);
+  /* Slot 261: Image > Blend With Image. Blends one channel (or the composite)
+   * of an open image into `target` of `image`: a raster layer, or a saved
+   * channel of that image. The source and mask images must be open and
+   * have exactly the same width and height as `image`, else FAILED with
+   * "Blend With Image needs images of the same pixel size.". The target is
+   * changed only inside the current selection; outside it, and where the
+   * selection value is zero, pixels are unchanged. A non-empty optional
+   * mask multiplies the weight per pixel after its own Invert. The blend
+   * follows Engine/apply-image-math.h on straight nonlinear sRGB floats:
+   * w = opacity * mask * source alpha, out = cb + w * (B(cb, cs) - cb),
+   * target alpha unchanged. One undo step named "Blend With Image" covers the
+   * changed bounds; a result identical to the input succeeds and adds no
+   * step. Refusals change nothing: malformed settings, an unknown mode,
+   * an opacity outside (0,1], scale outside [1,2], offset outside
+   * [-1,1], non-finite values, NONE as a source, COMPOSITE in Blend Channels
+   * and a short struct are INVALID_ARGUMENT; an unknown image, layer or
+   * saved channel is NOT_FOUND; indexed images and component documents
+   * are UNSUPPORTED; a group target, or a genuine editable text, link or
+   * vector target, is UNSUPPORTED; pixel locks are LOCKED; a busy engine,
+   * a running stroke or filter session, a floating selection or an open
+   * undo group is BUSY. */
+  GlimsStatus (*image_apply_image) (GlimsEngine *engine, GlimsImageID image,
+                                    GlimsItemID target,
+                                    const GlimsApplyImageSettings *settings,
+                                    char **error);
+  /* Slot 262: Image > Blend With Image's preview. Renders the target's blended
+   * result for display at most `max_side` (1...GLIMS_APPLY_IMAGE_PREVIEW_MAX)
+   * on the long side, never upscaled, as straight-alpha sRGB RGBA 8-bit.
+   * A saved-channel target is returned as gray replicated to RGB with
+   * alpha 255. The preview reads the target's raw pixels (existing layer
+   * effects are not part of the blended input), ignores the selection and
+   * changes no history. `rgba` NULL queries the size only; otherwise
+   * `capacity` must hold `width * height * 4` bytes. Wrong buffer sizes,
+   * a bad `max_side`, malformed settings, an unknown image, layer or
+   * channel, an indexed or component document and mismatched image sizes
+   * refuse with the same statuses as slot 261. Read-only. */
+  GlimsStatus (*image_apply_image_preview) (GlimsEngine *engine, GlimsImageID image,
+                                            GlimsItemID target,
+                                            const GlimsApplyImageSettings *settings,
+                                            int32_t max_side, uint8_t *rgba,
+                                            int32_t capacity,
+                                            int32_t *width, int32_t *height,
+                                            char **error);
+  /* Slot 263: Image > Blend Channels. Blends two single channels, `first`
+   * as the backdrop (cb) and `second` as the source (cs), with the mode,
+   * opacity, scale, offset and optional mask of the shared kernel. Every
+   * referenced image, including NEW_CHANNEL's and NEW_SELECTION's
+   * `destination_image`, must be open and the same pixel size, else FAILED
+   * with "Blend Channels needs images of the same pixel size.". NEW_CHANNEL
+   * adds a saved channel named `channel_name` ("Blend Channels" when NULL
+   * or empty) to `destination_image` and returns its id in `result_item`;
+   * NEW_SELECTION replaces that image's selection; NEW_IMAGE creates a new
+   * clean grayscale 8-bit image with one opaque layer holding the result,
+   * with no undo history and no dirty state, and returns its id in
+   * `result_image`. Each destination is ONE undo step named
+   * "Blend Channels"; a NEW_SELECTION whose result equals the current
+   * selection adds no step. `result_image` and `result_item` are zeroed
+   * first and on every failure. Refusals follow slot 261: malformed
+   * settings, COMPOSITE or NONE inputs, an unknown destination, non-finite
+   * numbers and short structs are INVALID_ARGUMENT; unknown images,
+   * layers or saved channels are NOT_FOUND; indexed images and component
+   * documents are UNSUPPORTED; a busy engine, a running stroke or filter
+   * session, a floating selection or an open undo group is BUSY. */
+  GlimsStatus (*image_calculations) (GlimsEngine *engine,
+                                    const GlimsCalculationsSettings *settings,
+                                    GlimsImageID *result_image,
+                                    GlimsItemID *result_item, char **error);
+  /* Slot 264: Image > Blend Channels' preview. The same blend as slot 263 at
+   * at most `max_side` (1...GLIMS_APPLY_IMAGE_PREVIEW_MAX) on the long
+   * side, as one byte per pixel, 0...255. It ignores the destination
+   * fields and changes no history. `gray` NULL queries the size only;
+   * otherwise `capacity` must hold `width * height` bytes. Malformed
+   * channel references, non-finite values, short structs, unknown
+   * images, indexed or component documents and mismatched sizes refuse
+   * like slot 263. Read-only. */
+  GlimsStatus (*image_calculations_preview) (GlimsEngine *engine,
+                                             const GlimsCalculationsSettings *settings,
+                                             int32_t max_side, uint8_t *gray,
+                                             int32_t capacity,
+                                             int32_t *width, int32_t *height,
+                                             char **error);
+  /* Slot 265: creates a separate, fully constructed unsaved pixel-only image.
+   * Opaque standard-sRGB/linear-sRGB U8/U16/FLOAT RGB -> native CMYK planes at
+   * the requested U8/U16/FLOAT ink precision, through the supplied CMYK ICC
+   * profile; validated native CMYK -> one opaque RGB layer at the requested
+   * precision through the document's own source ICC. Both directions use a
+   * private relative-colorimetric transform with black-point compensation.
+   * FLOAT RGB output keeps linear sRGB; U8/U16 RGB output stores standard
+   * sRGB through babl encoding. Custom RGB profiles, linked-layer objects
+   * (including frozen ones), grayscale, indexed, same-mode copies and
+   * transparency refuse. A missing profile for CMYK or a non-NULL profile
+   * for RGB is INVALID_ARGUMENT; damaged CMYK storage or profile refuses.
+   * Full canvas regardless of selection; RGB merges visible layers. Copies
+   * only dimensions, resolution and pixels, with fresh identities, empty
+   * history and selection. No source pixel/metadata/history/file-state
+   * mutation. Global activity/strokes/filter previews, open Undo groups or
+   * disabled Undo refuse BUSY. Floating selection and Quick Mask refuse
+   * UNSUPPORTED. Cancellation or any failure leaves *result zero; no
+   * partial image is adopted. Clears *result and *error on entry; caller
+   * owns returned error via free_string. */
+  GlimsStatus (*image_convert_cmyk_copy) (GlimsEngine *engine, GlimsImageID image,
+                                          const GlimsCmykCopySettings *settings,
+                                          GlimsImageID *result, char **error);
+  /* Slot 266: spreads the lighter cyan, magenta and yellow coverages of a
+   * native CMYK document under darker neighbours within a disk of width
+   * whole pixels (1 ... 16), hiding small plate misregistration. Darkness
+   * orders yellow lighter than cyan, cyan lighter than magenta and every
+   * color lighter than black; K is read for darkness but never changes.
+   * The current selection blends each affected scalar once; neighbours
+   * are read selected or not. Integer output rounds half up; finite
+   * extended float is retained. A nonfinite sample Trap reads (the
+   * processed pixels and their width margin) refuses atomically before
+   * publication. A changed result makes one Undo step
+   * named "Trap"; a byte-identical result makes none. Other planes,
+   * profile, names, visibility, precision and file identity remain
+   * unchanged. Settings require struct_size >= sizeof(GlimsTrapSettings)
+   * and width 1 ... 16, else INVALID_ARGUMENT. Non-CMYK documents refuse
+   * UNSUPPORTED; locked C, M or Y pixels refuse LOCKED; busy
+   * engine/strokes/filters refuse. Clears *error. */
+  GlimsStatus (*image_trap) (GlimsEngine *engine, GlimsImageID image,
+                             const GlimsTrapSettings *settings, char **error);
 } GlimsEngineAPI;
+
+/* Slot 253's operation codes and Defringe width limit. */
+typedef enum {
+  GLIMS_MATTING_DEFRINGE = 1,
+  GLIMS_MATTING_REMOVE_BLACK_MATTE = 2,
+  GLIMS_MATTING_REMOVE_WHITE_MATTE = 3
+} GlimsMatting;
+
+#define GLIMS_MATTING_MAX_WIDTH 200
+
+/* A layer's place in a clipping group (slot 259). */
+typedef enum {
+  GLIMS_CLIPPING_NONE = 0,
+  GLIMS_CLIPPING_BASE = 1,
+  GLIMS_CLIPPING_CLIPPED = 2,
+  GLIMS_CLIPPING_GROUP = 3
+} GlimsClippingRole;
+
+/* Layer > Group with Previous, Ungroup and Merge Group (slot 260). */
+typedef enum {
+  GLIMS_CLIPPING_GROUP_WITH_PREVIOUS = 1,
+  GLIMS_CLIPPING_UNGROUP = 2,
+  GLIMS_CLIPPING_MERGE_GROUP = 3
+} GlimsClippingCommand;
 
 /* Returns NULL when the library cannot serve `api_version`. */
 const GlimsEngineAPI *glims_engine_get_api (uint32_t api_version);

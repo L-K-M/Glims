@@ -75,8 +75,8 @@ script_fu_gimprc_query (GimpProcedure *procedure, Gimp *gimp, GimpContext *conte
 
   GimpValueArray *result = gimp_procedure_execute (fix->original, gimp, context, progress,
                                                     (GimpValueArray *) args, error);
-  if (!result || g_value_get_enum (gimp_value_array_index (result, 0)) != GIMP_PDB_SUCCESS ||
-      gimp_value_array_length (result) < 2)
+  if (!result || gimp_value_array_length (result) < 2 ||
+      g_value_get_enum (gimp_value_array_index (result, 0)) != GIMP_PDB_SUCCESS)
     return result;
 
   GValue *value = gimp_value_array_index (result, 1);

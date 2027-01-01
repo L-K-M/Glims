@@ -27,23 +27,93 @@ enum SemanticImageCommand {
     private struct MissingLayerBinding: LocalizedError {
         var errorDescription: String? { "This recorded edit has no explicit layer binding." }
     }
+    private struct MissingPaintTargetBinding: LocalizedError {
+        var errorDescription: String? { "This recorded edit needs a captured paint target, not an explicit layer binding." }
+    }
+
+    /// Replay refuses a producing command whose new layer the engine did
+    /// not report, as recording does, so the row that lost it fails
+    /// instead of a later row bound to it.
+    private struct MissingProducedLayer: LocalizedError {
+        var errorDescription: String? { "The engine did not report the layer this command created." }
+    }
 
     private struct MissingChannelBinding: LocalizedError {
         var errorDescription: String? { "This recorded edit has no explicit channel binding." }
+    }
+
+    private struct HalfCropResolution: LocalizedError {
+        var errorDescription: String? { "A crop to a target size needs both resolutions or neither." }
     }
 
     case labSelection(RecorderLabSelectionCommand)
     case selectionShape(EngineSession.SelectShape, options: EngineSession.SelectOptions)
     case selectColor(CGPoint, options: EngineSession.SelectOptions)
     case selectCommand(EngineSession.SelectCommand, radius: Double)
+    case smoothSelection(radius: Int)
+    /// Image > Adjust's one-click command: which adjustment and the exact
+    /// sRGB background Remove Alpha composites on. The target is the
+    /// record's captured paint target, never an active-layer fallback.
+    case adjustment(EngineSession.Adjustment, background: RecorderColor)
     /// Channel ▸ To Selection: the explicit source channel lives in the
     /// document's runtime binding, never in this command, and may differ
     /// from the active paint target.
     case channelToSelection(EngineSession.SelectOperation)
     case transformImage(EngineSession.Transform)
+    case rotateCanvas(degrees: Double, fill: RecorderColor)
     case scale(width: Int, height: Int)
+    /// Image Size with an explicitly chosen resampling method.
+    case scaleWithInterpolation(width: Int, height: Int, interpolation: EngineSession.Interpolation)
+    /// Image Size with Resample off: a new resolution, the pixels fixed.
+    case setResolution(x: Double, y: Double)
+    /// Image Size with Resample on: a new resolution and pixel size as one
+    /// undo step.
+    case resize(width: Int, height: Int, xResolution: Double, yResolution: Double,
+                interpolation: EngineSession.Interpolation)
     case resizeCanvas(width: Int, height: Int, offset: CGPoint, fill: RecorderColor)
     case crop(CGRect)
+    /// The Crop tool's Fixed Target Size: a crop rectangle, the pixel
+    /// size to resample to and the resolution, as one undo step. Nil
+    /// resolutions (always both) keep the image's own, read when the
+    /// command runs, so a replay keeps the receiving image's resolution
+    /// as the live command kept its own.
+    case cropResize(rect: CGRect, width: Int, height: Int, xResolution: Double?, yResolution: Double?,
+                    interpolation: EngineSession.Interpolation)
+    /// The Move tool's offset move of the active layer, in image pixels.
+    /// The explicit layer lives in the document's runtime binding.
+    case moveLayer(offset: CGSize)
+    /// Layer ▸ Duplicate Layers with exactly one selected layer. The
+    /// explicit layer lives in the document's runtime binding.
+    case duplicateLayers
+    /// Layer ▸ Delete Layers with exactly one selected layer. The explicit
+    /// layer lives in the document's runtime binding.
+    case deleteLayers
+    /// Layer ▸ Merge Visible: image-wide, with no target binding.
+    case mergeVisible
+    /// Layer ▸ Mask ▸ Add: the source and whether the new mask starts as
+    /// the edit target. The explicit layer lives in the document's
+    /// runtime binding.
+    case addLayerMask(source: EngineSession.MaskSource, edit: Bool)
+    /// Layer > Matting: the operation and the Defringe width. The
+    /// explicit layer lives in the document's runtime binding; the
+    /// command is layer-wide and ignores the selection.
+    case matting(EngineSession.Matting, width: Int)
+    /// Layer > Group with Previous, Ungroup and Merge Group. The
+    /// explicit layer lives in the document's runtime binding; Merge
+    /// Group returns the merged layer as its produced symbol.
+    case clipping(EngineSession.ClippingCommand)
+    /// Image > Adjust > Variations: the accumulated Color Balance ranges
+    /// and master lightness/saturation. The explicit layer lives in the
+    /// document's runtime binding; the command honors the selection.
+    case applyVariations(EngineSession.VariationsSettings)
+    /// Select ▸ Similar: threshold, antialiasing and sample-merged. The
+    /// sample-merged form needs no target; the drawable form binds the
+    /// captured paint target context.
+    case selectSimilar(threshold: Double, antialias: Bool, sampleMerged: Bool)
+    /// Select ▸ Color Range: mode, fuzziness, Invert and sampled colors,
+    /// evaluated on the merged projection. Target-independent like the
+    /// whole-image selection commands.
+    case colorRange(EngineSession.ColorRangeSettings)
     case layerProperties(LayerProperties)
     /// A committed Transform-tool affine in absolute image pixels, y down.
     /// The explicit layer lives in the document's runtime binding, never in
@@ -73,6 +143,16 @@ enum SemanticImageCommand {
     /// accepted native settings. The explicit layer lives in the document's
     /// runtime binding, never in this command; there is no active-layer fallback.
     case applyBrightnessContrast(EngineSession.BrightnessContrastSettings)
+    /// A newly applied Gaussian Blur with its whole accepted native
+    /// settings. The explicit layer lives in the document's runtime binding.
+    case applyGaussianBlur(EngineSession.GaussianBlurSettings)
+    /// A newly applied Unsharp Mask with its whole accepted native settings.
+    /// The explicit layer lives in the document's runtime binding.
+    case applyUnsharpMask(EngineSession.UnsharpMaskSettings)
+    /// A newly applied Replace Color adjustment with its whole accepted
+    /// native settings. The explicit layer lives in the document's runtime
+    /// binding; the operation carries no config object.
+    case applyReplaceColor(EngineSession.ReplaceColorSettings)
     /// A committed ink-channel edit with its whole accepted native settings.
     /// The explicit channel binding stays outside the command.
     case editInk(EngineSession.InkEdit)
@@ -89,11 +169,22 @@ enum SemanticImageCommand {
     case applyLabLevels(EngineSession.LabLevelsSettings)
     case applyLabCurves(EngineSession.LabCurvesSettings)
     case completeLabStroke(RecorderLabStrokeCommand)
+    case completeLabLayerStroke(RecorderLabLayerStrokeCommand)
+    case fillLabLayer(RecorderLabLayerFillValue)
     case completeStroke(RecorderStrokeCommand)
+    case completeTabletStroke(RecorderTabletStrokeCommand)
+
+    var isOrdinaryRecordedStroke: Bool {
+        switch self {
+        case .completeStroke, .completeTabletStroke: return true
+        default: return false
+        }
+    }
 
     var isLayerAdjustment: Bool {
         switch self {
-        case .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast: return true
+        case .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast,
+             .applyGaussianBlur, .applyUnsharpMask, .applyReplaceColor, .applyVariations: return true
         default: return false
         }
     }
@@ -101,8 +192,9 @@ enum SemanticImageCommand {
     /// The same resolve-first policy used by these live image services.
     var requiresResolvedFloatingSelection: Bool {
         switch self {
-        case .transformImage, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .editInk, .applyInkLevels, .applyInkCurves, .completeInkStroke, .fillLab, .applyLabLevels, .applyLabCurves, .completeLabStroke, .scale, .resizeCanvas, .crop, .completeStroke: return true
-        case .labSelection, .selectionShape, .selectColor, .selectCommand, .channelToSelection, .layerProperties: return false
+        case .transformImage, .rotateCanvas, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .applyGaussianBlur, .applyUnsharpMask, .applyReplaceColor, .editInk, .applyInkLevels, .applyInkCurves, .completeInkStroke, .fillLab, .applyLabLevels, .applyLabCurves, .completeLabStroke, .completeLabLayerStroke, .fillLabLayer, .scale, .scaleWithInterpolation, .setResolution, .resize, .resizeCanvas, .crop, .cropResize, .moveLayer, .duplicateLayers, .deleteLayers, .mergeVisible, .addLayerMask, .matting, .applyVariations, .completeStroke, .completeTabletStroke, .clipping: return true
+        case .labSelection, .selectionShape, .selectColor, .selectCommand, .smoothSelection, .channelToSelection, .layerProperties, .selectSimilar, .colorRange: return false
+        case .adjustment: return true
         }
     }
 
@@ -128,6 +220,8 @@ enum SemanticImageCommand {
             case .sharpen: return "Sharpen Selection"
             case .fromAlpha: return "Select Alpha"
             }
+        case .smoothSelection: return "Smooth Selection"
+        case .adjustment(let adjustment, _): return adjustment.title
         case .channelToSelection: return "Channel to Selection"
         case .transformImage(let transform):
             switch transform {
@@ -137,9 +231,21 @@ enum SemanticImageCommand {
             case .flipHorizontal: return "Flip Image Horizontally"
             case .flipVertical: return "Flip Image Vertically"
             }
-        case .scale: return "Scale Image"
+        case .scale, .scaleWithInterpolation, .resize: return "Scale Image"
+        case .setResolution: return "Change Image Resolution"
+        case .rotateCanvas: return "Rotate Canvas"
         case .resizeCanvas: return "Resize Canvas"
-        case .crop: return "Crop Image"
+        case .crop, .cropResize: return "Crop Image"
+        case .moveLayer: return "Move Layer"
+        case .duplicateLayers: return "Duplicate Layers"
+        case .deleteLayers: return "Delete Layers"
+        case .mergeVisible: return "Merge Visible"
+        case .addLayerMask: return "Add Layer Mask"
+        case .matting(let operation, _): return operation.title
+        case .clipping(let command): return command.title
+        case .applyVariations: return "Variations"
+        case .selectSimilar: return "Select Similar"
+        case .colorRange: return "Color Range"
         case .layerProperties: return "Layer Properties"
         case .transformLayer: return "Transform Layer"
         case .transformProjectiveLayer: return "Transform Layer Perspective"
@@ -148,6 +254,9 @@ enum SemanticImageCommand {
         case .applyColorBalance: return "Color Balance"
         case .applyHueSaturation: return "Hue/Saturation"
         case .applyBrightnessContrast: return "Brightness/Contrast"
+        case .applyGaussianBlur: return "Gaussian Blur"
+        case .applyUnsharpMask: return "Unsharp Mask"
+        case .applyReplaceColor: return "Replace Color"
         case .editInk(let settings): return settings.operation.title
         case .applyInkLevels: return "Ink Levels"
         case .applyInkCurves: return "Ink Curves"
@@ -156,13 +265,22 @@ enum SemanticImageCommand {
         case .applyLabLevels: return "Lab Levels"
         case .applyLabCurves: return "Lab Curves"
         case .completeLabStroke(let stroke): return stroke.title
+        case .completeLabLayerStroke(let stroke): return stroke.title
+        case .fillLabLayer: return "Lab Layer Fill"
         case .completeStroke(let stroke): return stroke.title
+        case .completeTabletStroke(let stroke): return stroke.title
         }
     }
 
     /// Execute only on the document's engine queue. The image handle is supplied
     /// for this execution and is never retained in the semantic command.
     func apply(session: EngineSession, image: Int32) throws {
+        _ = try applyCreating(session: session, image: image)
+    }
+
+    /// `apply`, returning the runtime id of the layer a layer-creating
+    /// command made (Merge Visible) and nil for every other command.
+    func applyCreating(session: EngineSession, image: Int32) throws -> Int32? {
         switch self {
         case .labSelection(let command): try command.apply(session: session, image: image)
         case .selectionShape(let shape, let options):
@@ -171,25 +289,87 @@ enum SemanticImageCommand {
             try session.selectColor(at: point, image: image, options: options)
         case .selectCommand(let command, let radius):
             try session.select(command, image: image, radius: radius)
+        case .smoothSelection(let radius):
+            try session.smoothSelection(image, radius: radius)
+        case .adjustment(let adjustment, let background):
+            try session.applyAdjustment(image, adjustment, background: background)
         case .transformImage(let transform):
             try session.transformImage(image, transform)
         case .scale(let width, let height):
             try session.scaleImage(image, width: width, height: height)
+        case .scaleWithInterpolation(let width, let height, let interpolation):
+            try session.scaleImage(image, width: width, height: height, interpolation: interpolation)
+        case .setResolution(let x, let y):
+            try session.setResolution(image, x: x, y: y, edit: .undoable)
+        case .resize(let width, let height, let xResolution, let yResolution, let interpolation):
+            try session.resizeImage(image, width: width, height: height,
+                                   resolution: .init(x: xResolution, y: yResolution),
+                                   interpolation: interpolation)
+        case .rotateCanvas(let degrees, let fill):
+            try session.rotateImageArbitrary(image, degrees: degrees, fill: fill)
         case .resizeCanvas(let width, let height, let offset, let fill):
             try session.resizeCanvas(image, width: width, height: height, offset: offset, fill: fill)
         case .crop(let rect):
             try session.crop(image: image, to: rect)
-        case .layerProperties, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .completeStroke:
+        case .cropResize(let rect, let width, let height, let xResolution, let yResolution, let interpolation):
+            let resolution: EngineSession.ImageResolution
+            switch (xResolution, yResolution) {
+            case let (x?, y?):
+                resolution = .init(x: x, y: y)
+            case (nil, nil):
+                resolution = try session.imageResolution(image)
+            default:
+                throw HalfCropResolution()
+            }
+            try session.cropResize(image, rect: rect, width: width, height: height,
+                                   resolution: resolution, interpolation: interpolation)
+        case .mergeVisible:
+            guard let merged = try session.mergeVisible(image), merged > 0 else { throw MissingProducedLayer() }
+            return merged
+        case .selectSimilar(let threshold, let antialias, let sampleMerged):
+            var options = EngineSession.SelectOptions()
+            options.threshold = threshold
+            options.antialias = antialias
+            options.sampleMerged = sampleMerged
+            try session.selectSimilar(image, options: options)
+        case .colorRange(let settings):
+            try session.selectColorRange(image, settings: settings)
+        case .layerProperties, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .applyGaussianBlur, .applyUnsharpMask, .applyReplaceColor, .completeStroke, .completeTabletStroke, .completeLabLayerStroke, .fillLabLayer, .moveLayer, .duplicateLayers, .deleteLayers, .addLayerMask, .matting, .applyVariations, .clipping:
             throw MissingLayerBinding()
         case .channelToSelection, .editInk, .applyInkLevels, .applyInkCurves, .completeInkStroke, .fillLab, .applyLabLevels, .applyLabCurves, .completeLabStroke:
             throw MissingChannelBinding()
         }
+        return nil
+    }
+
+    var isMaskAdjustment: Bool {
+        switch self {
+        case .applyLevels, .applyCurves, .applyBrightnessContrast: return true
+        default: return false
+        }
+    }
+
+    /// A mask is admitted only through its separately verified target context.
+    func applyMaskAdjustment(session: EngineSession, image: Int32, drawable: Int32) throws {
+        guard isMaskAdjustment else { throw MissingLayerBinding() }
+        try apply(session: session, image: image, layer: drawable)
     }
 
     /// The caller freshly confirms this runtime layer against the owning image.
     /// It is never stored in the command and never falls back to selection.
     func apply(session: EngineSession, image: Int32, layer: Int32) throws {
+        _ = try applyCreating(session: session, image: image, layer: layer)
+    }
+
+    /// `apply`, returning the runtime id of the layer a layer-creating
+    /// command made (Duplicate Layers, Merge Visible) and nil otherwise.
+    func applyCreating(session: EngineSession, image: Int32, layer: Int32) throws -> Int32? {
         switch self {
+        case .completeLabLayerStroke, .fillLabLayer, .adjustment:
+            // A logical Lab layer needs its captured UUID, not just a
+            // session-local layer number. An adjustment binds the record's
+            // paint target, never an explicit layer fallback.
+            throw MissingLayerBinding()
         case .layerProperties(let properties):
             guard layer > 0 else { throw MissingLayerBinding() }
             try session.changeLayer(layer, image: image, properties.change)
@@ -252,12 +432,85 @@ enum SemanticImageCommand {
                 try? session.abortFilter(filter)
                 throw error
             }
+        case .applyGaussianBlur(let settings):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            let filter = try session.beginFilter(image: image, drawable: layer, operation: EngineSession.gaussianBlurOperation)
+            do {
+                try session.setGaussianBlurSettings(filter, to: settings)
+                try session.commitFilter(filter)
+            } catch {
+                try? session.abortFilter(filter)
+                throw error
+            }
+        case .applyUnsharpMask(let settings):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            let filter = try session.beginFilter(image: image, drawable: layer, operation: EngineSession.unsharpMaskOperation)
+            do {
+                try session.setUnsharpMaskSettings(filter, to: settings)
+                try session.commitFilter(filter)
+            } catch {
+                try? session.abortFilter(filter)
+                throw error
+            }
+        case .applyReplaceColor(let settings):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            let filter = try session.beginFilter(image: image, drawable: layer, operation: ReplaceColorPanel.operation)
+            do {
+                try session.setReplaceColorSettings(filter, to: settings)
+                try session.commitFilter(filter)
+            } catch {
+                try? session.abortFilter(filter)
+                throw error
+            }
         case .completeStroke(let stroke):
             guard layer > 0 else { throw MissingLayerBinding() }
             try stroke.apply(session: session, image: image, layer: layer)
+        case .completeTabletStroke(let stroke):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            try stroke.apply(session: session, image: image, layer: layer)
+        case .moveLayer(let offset):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            try session.moveLayer(layer, image: image, by: offset)
+        case .matting(let operation, let width):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            try session.applyMatting(image, layer: layer, operation: operation, width: width)
+        case .clipping(let command):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            let created = try session.clippingEdit(image, layer: layer, command: command)
+            return command == .mergeGroup ? created : nil
+        case .applyVariations(let settings):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            try session.applyVariations(image, layer: layer, settings: settings)
+        case .duplicateLayers:
+            guard layer > 0 else { throw MissingLayerBinding() }
+            let copies = try session.duplicateLayers(image, layers: [layer])
+            guard let copy = copies.first, copy > 0 else { throw MissingProducedLayer() }
+            return copy
+        case .deleteLayers:
+            guard layer > 0 else { throw MissingLayerBinding() }
+            try session.deleteLayers(image, layers: [layer])
+        case .addLayerMask(let source, let edit):
+            guard layer > 0 else { throw MissingLayerBinding() }
+            if edit {
+                // addLayerMask sets the mask's EDITING flag but does not
+                // select the layer; without selecting it first the new
+                // target could land on a layer the engine selected last.
+                try session.channelCommand(.select, channel: 0, image: image)
+                try session.selectLayer(layer, image: image)
+            }
+            // The new mask re-resolves at replay through its owner layer's
+            // symbol (masks are described by owner, not by channel id), so
+            // the returned mask id needs no produced-symbol remapping.
+            _ = try session.addLayerMask(layer, image: image, source: source, edit: edit)
+        case .selectSimilar(_, _, let sampleMerged) where !sampleMerged:
+            // The image-only path samples the active drawable; without
+            // Sample Merged the record must bind a paint target, whose
+            // replay route keeps that target active, not a bare layer.
+            throw MissingPaintTargetBinding()
         default:
-            try apply(session: session, image: image)
+            return try applyCreating(session: session, image: image)
         }
+        return nil
     }
 
     /// Both v4 affine and v6 projective replay use the captured native API:
@@ -279,6 +532,21 @@ enum SemanticImageCommand {
         }
         try session.transformLayer(layer, image: image, matrix: matrix,
                                    expectedBounds: bounds, interpolation: interpolation)
+    }
+
+    /// The document supplies the UUID captured at recording or explicit
+    /// installation. Each native operation validates it before editing;
+    /// Brush and Fill also enforce their empty-selection rule.
+    func apply(session: EngineSession, image: Int32, labLayerTarget: EngineSession.LabLayerFillTarget) throws {
+        switch self {
+        case .completeLabLayerStroke(let stroke):
+            try stroke.apply(session: session, image: image, target: labLayerTarget)
+        case .fillLabLayer(let fill):
+            try fill.apply(session: session, image: image, target: labLayerTarget)
+        case .layerProperties(let properties):
+            try session.changeLabLayer(image, target: labLayerTarget, change: properties.change)
+        default: throw MissingLayerBinding()
+        }
     }
 
     /// The document confirms the explicit axis identity and precision on its

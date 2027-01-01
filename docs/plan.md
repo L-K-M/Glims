@@ -1,5 +1,22 @@
 # Glims plan
 
+## Implementation handoff (2026-11-15)
+
+The editor has a bundled GIMP engine and extensive native editing, file,
+layer, selection, color and Recorder functionality. The current integrated
+work is **not yet evidence of complete Photoshop 4 parity**, universal
+five-second startup, accessibility qualification, or a final installed build.
+See [implementation-handoff.md](implementation-handoff.md) for the exact
+tested candidates, unfinished checks, review gates, dependencies and a
+continuation prompt. The user explicitly excludes notarization.
+
+As of this checkpoint, main is `4a56b5ef`; Duotone export (#354), the Info
+palette (#367) and layered Lab to RGB copy (#368) are awaiting exact-head
+hosted reviews. Composite-open errors (#355), Sponge and tablet Recorder
+capture, and Recorder removal help have further local work and qualifications
+described in the handoff. User-requested stop interrupted the composite
+bundle's editor smoke and the master tablet engine matrix; neither is a pass.
+
 Status as of 2026-11-08: phase 0 finished with a go verdict
 ([`phase0-report.md`](phase0-report.md)); the first implementation of all
 five phase 1 items is complete. Rendering follow-up below restores the
@@ -637,14 +654,20 @@ In this order (reasons in `phase0-report.md`):
   invisible layers (`6a33e2998e`), and the rest of the list.
 - 2026-11-06: item 4, painting off the main thread, measured
   (`build-adapter.sh --perf GIMP_3_2_8`, 24 MP, 20 layers, Mac16,9). While
-  another thread paints a 500-sample stroke at pointer rate (8 ms apart),
+  another thread paints 500 synchronous samples with an 8 ms pause after each,
   back-to-back 1440 × 900 renders at 100 % take 3.6 ms on average and
   12.5 ms at p95 (1.2 ms idle), within the 60 fps budget, with one
   180 ms outlier. The engine runs one call at a time, so the stroke
-  falls behind instead: its 4 s of input took 6.9 s under that
-  continuous rendering. The canvas renders only damaged tiles at most
-  once a frame, so real use sits between the two; a stroke that lags
-  its pointer under heavy redraws is the cost to watch.
+  took 6.9 s under that continuous rendering, including 4 s of nominal
+  pauses. This does not simulate a pointer queue building up. The canvas
+  renders only damaged tiles at most once a frame; actual input-to-display
+  behavior needs a separate measurement.
+- 2026-11-15: the performance runner now rejects failed engine calls
+  instead of treating them as fast samples, waits for the long stroke to
+  begin before measuring contention, and excludes reporting overhead from
+  the stroke completion timings. Fault-injection and delayed-start checks
+  cover those cases. These measurements do not establish app-level
+  input-to-display latency or overall editor speed.
 - 2026-11-06: item 4, paths. Engine: seven additive facade calls list
   paths, read and replace their Bézier subpaths (each anchor with its two
   handles, GIMP's control, anchor, control), rename, show, select and
@@ -3327,6 +3350,16 @@ in a rotated view, event routing from the surround, phase boundaries, two
 document capture and engine/stroke/close guards. These synthetic events do
 not certify physical mouse or trackpad hardware.
 
+### Repeating a zoom (candidate)
+
+Selecting the current zoom keeps cached canvas tiles instead of discarding
+and rendering them again. A changed zoom or a previously failed tile still
+clears the cache; in-flight results are invalidated and layout and rendering
+requests remain in place. A real-canvas regression reproduced the discarded
+tiles before the change. Real-canvas tests pass with each of the four supported
+engine versions, and the full Swift suite passes. This avoids unnecessary
+repeated-zoom work; it does not reduce fractional sampling cost.
+
 
 ### Preferences save during engine teardown (2026-11-09)
 
@@ -4443,8 +4476,9 @@ layer, with the final native settings for all five channels, the transfer
 curve and both clamp flags. Saved format version 5 retains versions 1
 through 4. Preview updates, Cancel and pre-admission refusals add no row;
 an admitted Apply still settles after Stop. Native failures retain the
-preview for retry. Applying Levels to a mask/channel or editing an existing
-effect remains usable but produces an explicit unsupported recording row.
+preview for retry. At this stage applying Levels to a mask/channel or editing
+an existing effect produced an explicit unsupported recording row; the later
+mask Levels candidate below extends that coverage.
 
 The focused native workflow passes 33 checks on each of GIMP 3.2.8, 3.2.0,
 3.0.8 and master. It verifies queued final settings, selection changes after
@@ -4462,6 +4496,37 @@ The existing Recorder epoch tests cover stale completions after a new
 recording; this native case does not repeat them. Other adjustment families,
 existing-effect identity replay and text recording remain open. These
 checks establish this Levels slice, not complete action/batch coverage.
+
+### Recorded Levels on a layer mask (candidate)
+
+Levels on an editing layer mask can now capture its settings and the mask
+owner's role in recording format version 23. Rebinding needs a layer with a
+mask; replay rechecks the current target and makes one destructive Undo step.
+If the target changes before Apply, the live edit remains usable but the
+unconfirmed binding cannot be saved for replay. Channel adjustments and edits
+to an existing effect remain outside this slice.
+
+The saved replay, Undo and stale-role refusal pass real-engine tests on all
+four supported engines. The preview-retarget refusal also passes on each
+engine. After integration with opaque Eraser recording, the Levels, Curves and
+projective-integration window checks pass on all four engines, the full Swift
+suite passes 1,828 tests, and the isolated signed bundle passes 2,268 native
+and 3,375 editor checks. Hosted review and merge remain open.
+
+### Recorded Curves on a layer mask (candidate)
+
+Curves can capture the complete native settings against an editing layer
+mask in recording format version 24. It uses the same mask-owner binding,
+fresh target checks and one-step Undo as mask Levels. A saved action can
+contain both mask Levels and Curves while older versions reject the new
+Curves binding.
+
+The real-engine save, explicit rebind, Undo and stale-target refusal pass on
+all four supported engines. After integration with mask Levels and opaque
+Eraser recording, the Curves (27 checks), Levels and projective-integration
+window checks pass on all four engines, the full Swift suite passes 1,829
+tests, and the isolated signed bundle passes 2,268 native and 3,375 editor
+checks. Hosted review and merge remain open.
 
 
 ### Transform composite pixel preview (2026-11-11 work in progress)
@@ -4542,9 +4607,10 @@ queued preview edits, retaining its begin-time layer if selection changes.
 Each channel stores kind, identity, points and all 256 actual samples,
 including inactive points and noncanonical Smooth tables. Format version 7
 uses owned named tags and shares the existing point/resource budgets; versions
-1 through 6 retain their existing meaning. Cancel records nothing, failed
-commits settle failure and retain retry metadata, and mask/channel targets or
-existing-effect edits remain explicit unsupported rows.
+1 through 6 retain their existing meaning. Cancel records nothing and failed
+commits settle failure and retain retry metadata. At this stage mask/channel
+targets and existing-effect edits produced explicit unsupported rows; the
+later mask Curves candidate above extends that coverage.
 
 Additive facade slot 177 installs an independent whole native Curves value.
 Validation precedes cloning, raw table/identity restoration happens only in
@@ -5892,6 +5958,26 @@ not improve the cached 24 MP viewport: nine-read means were 16.18 ms versus
 prototype was not adopted; pursue a faster color-correct path and measure it
 with interactive panning and alpha/profile regressions before claiming a fix.
 
+### Measuring startup through the first edit
+
+Run `scripts/measure-first-edit.swift dist/Glims.app` in a macOS GUI session
+with Accessibility access. It launches the packaged app through Launch
+Services, waits for the clean Untitled document, chooses Layer > Duplicate
+Layer and times the change to the edited window title. It verifies that Undo
+restores the clean title before quitting. Both reported times start at the
+launch request and include Accessibility polling.
+
+The first launch uses a disposable profile. The second reuses its registry
+and caches. System disk caches can be warm in both runs. To reproduce an
+explicit locale override, run
+`LC_TIME=C scripts/measure-first-edit.swift --shell-locale dist/Glims.app`.
+By default the probe clears its own LANG, LANGUAGE and LC_* variables before
+launching Glims. Launch Services can otherwise inherit them even when the
+launch configuration omits them. The option preserves and passes those values
+so the override run exercises the same locale as the shell. Both modes clear
+the development adapter override, `GLIMS_ENGINE_LIBRARY`, to measure the
+packaged engine. Other shell settings can still affect the launch.
+
 ### Missing command-cache recovery (experimental)
 
 When the default per-user command cache is missing and the language matches,
@@ -5996,6 +6082,26 @@ in 1.51 seconds on this Mac. Other packaged engine versions and independent
 review remain in progress. This does not qualify language changes or complete
 the application.
 
+### Python plug-in query time
+
+The packager uses the bundled Python to import the GIMP binding once, then
+compiles the Python sources loaded by that import. Each bytecode file carries
+a checked source hash and a bundle-relative filename. This saves parsing work
+across the separate Python processes GIMP starts during plug-in discovery.
+The signed app ships the original sources alongside these caches. The bundle
+check loads the binding with development trees blocked and validates its cache
+header and recorded filename.
+
+On an M4 Max with GIMP 3.2.8, two runs with a fresh profile and an unmatched
+locale spent 3.85 and 4.23 seconds querying 13 Python plug-ins. The same
+bundle with the compiled imports spent 2.02 and 2.41 seconds. Both variants
+listed the same commands, labels and fonts. The 107 caches added 2.54 MB.
+
+The packager omits upstream Script-Fu test data. GIMP master installs
+`PDB.scm` and `pdb.scm` into the same test directory. A copy of that signed
+bundle lost one file on a case-insensitive Mac volume. Runtime scripts stay
+in the bundle.
+
 ### Localized startup registries (candidate)
 
 The bundle can carry registries for several exact macOS language identities,
@@ -6030,12 +6136,1444 @@ ordinary application-launch measurements. Full editor compatibility, hosted
 review, CI and integration remain open, and the five-second target is not
 established for first-time overrides or incompatible seeds.
 
-### Photoshop Bitmap PSD export (foundation)
+### Layered Lab Fill validation and color sampling (candidates)
 
-A private bounded serializer can write opaque binary black-and-white pixels
-as a flat, one-bit Photoshop Bitmap PSD. Its literal bytes, odd-width rows,
-chunking and failure paths pass optimized and sanitized tests; macOS ImageIO
-independently decoded a small fixture. It now has atomic file publication, but is not wired to an engine operation or
-user interface yet. Color conversion, alpha, metadata,
-non-binary input and preserved editable document mode remain separate work.
-See [bitmap-psd.md](bitmap-psd.md).
+The Fill sheet keeps the chosen color and invalid opacity text visible when
+validation fails, explains the error inline and returns focus to the field.
+Correcting the value allows the captured Fill to proceed; Undo and Cancel are
+covered by a real-window test. Spoken VoiceOver behavior still needs a manual
+accessibility check.
+
+A capable engine can sample the composited layered Lab image as an sRGB
+foreground color, both with the Eyedropper and with Option while using the
+Brush. Sampling leaves pixels and history untouched. The app checks the
+optional engine capability, so older adapters keep these controls unavailable.
+The four engine conformance suites and real-window sampling checks pass;
+review, CI and integrated application qualification remain in progress. Other
+layered Lab tools and full Photoshop 4 parity are not yet established.
+
+A separate fractional-zoom experiment batched contiguous rows into one Babl
+conversion. Its alpha regression matched padded-row output, but alternating
+runs on the 24 MP fixture did not show a reliable speedup: the two 50% median
+read times were 15.64 and 15.69 ms before, versus 15.35 and 16.23 ms with
+the experiment. The change was not adopted. These are native viewport reads,
+not end-to-end interaction timings.
+
+### Guarded layered Lab Fill for Recorder (native candidate)
+
+A separately advertised engine entry fills the captured logical Lab root only
+when the image selection is empty. It checks that condition on the engine
+thread before work and again before publishing the staged result. A nonempty
+selection at admission or publication, stale root and cancellation refuse
+without publishing pixels or adding an Undo step. The existing selection-aware
+Fill is unchanged.
+The four-engine conformance and public tests cover those refusals, cancellation,
+unaligned input and Undo. Review and CI remain pending.
+
+The Swift transport detects the optional guarded Fill entry by its complete
+API prefix and refuses guarded requests on older engines without invoking the
+ordinary Fill entry. Transport tests include a protected old-prefix boundary,
+request values and native error ownership. Real-window tests cover the new
+engine's selection refusal, empty-selection Fill and Undo, and the old-engine
+fallback.
+
+A version 19 recording can own a layered Lab Fill's sRGB color and opacity,
+with a separately bound logical layer. The file decoder validates the values,
+version and layer kind; replay resolves the target afresh and uses the guarded
+engine entry. Real-window checks cover file installation, a different selected
+layer, an uncaptured selection, replay and Undo, and refusal on older engines.
+Review and CI remain pending.
+
+The live Fill sheet now records the accepted color and opacity against the
+captured logical layer, using the guarded entry whenever recording is active.
+Real-window tests on all four engines cover capture, save, replay and Undo,
+as well as cancellation and refusal with an active selection; an older engine
+refuses recording without changing the image. These changes are candidates:
+review, CI and integrated bundle qualification remain open.
+
+### Layered Lab selection recording (candidate)
+
+The typed Lab selection commands can also capture edits to the root mask of a
+layered Lab image. Select All and canvas rectangle selection record in order;
+the saved version 15 commands have no layer binding and replay against the
+destination Lab image's root mask. The native operation still validates the
+document on execution. A real-window test covers capture, Save, loaded-file
+replay and Undo. Wider engine checks, CI and release qualification remain open.
+
+### Guarded layered Lab properties (native candidate)
+
+An optional engine entry validates a captured logical layer UUID before
+changing that root's visibility, opacity or name. It refuses while Undo is
+disabled or another Undo group is open; unchanged valid values preserve Undo,
+Redo and dirty state. This entry is a prerequisite for recording those
+property changes; Recorder capture and replay are not yet enabled. Native
+matrix checks and review remain in progress.
+
+The Swift bridge checks the complete optional API prefix and the identity
+entry before using the guarded operation. It can obtain a property target
+without requiring color Fill support, and it never falls back to the
+unguarded layer-change entry. Transport tests cover older protected prefixes,
+missing entries, request values and native error ownership.
+
+Loaded layer-property recordings can bind a supported name, visibility or
+opacity change to an explicit layered Lab root and its UUID. Replay keeps
+that target even when another layer is selected; a removed or changed target
+refuses without editing a different layer. Older engines and incompatible
+mixed property packets refuse installation without replacing the current
+recording. Existing file versions and ordinary RGB layer-property behavior
+remain unchanged. Live capture is still separate work; review, CI and bundle
+qualification are pending.
+
+An additional native candidate reads each displayed logical Lab layer and its
+UUID together on the engine thread. This is a prerequisite for retaining a
+row's identity while the palette defers reloads; it does not itself enable
+live recording. Cross-engine checks, review and integration remain pending.
+The candidate Swift bridge reads the bounded snapshot in one call and rejects
+incomplete counts, duplicate or zero identities and invalid layer IDs. Older
+engine API prefixes refuse this capability without reading past their bounds.
+
+Live layered Lab property recording now carries the snapshot identity with the
+displayed row or opacity target and uses the guarded native operation. The
+recorded layer remains explicit even when it is not selected. Unsupported
+engines keep these controls disabled during recording; structural operations
+and Undo remain gated while recording. Real-window tests on all four engines
+cover visibility, name, opacity, Save, replay, Undo and reentrant Stop, and an
+older adapter refuses capture. The full Swift suite passes 1,787 tests.
+Hosted CI builds a shell-only app and does not run this focused native case;
+the four-engine real-window checks above were local. Set
+`GLIMS_REQUIRE_LAB_LIVE_PROPERTIES=1` in the native fixture run to make a
+missing selection or identity fail instead of skipping this coverage. Hosted
+review, integration and bundle qualification remain open.
+
+### Photoshop Bitmap PSD export (candidate)
+
+An explicit one-bit Bitmap PSD export accepts opaque binary grayscale or
+indexed canvases, flattens the visible appearance, and refuses intermediate
+gray, transparency or linked layers instead of silently converting it. The source image and
+history remain untouched; metadata and layers are omitted. The real export
+sheet and Repeat Export pass a focused window test, with older adapters
+refusing safely. Literal codec and atomic file tests pass under sanitizers,
+and all four engines pass native round-trip and refusal tests. Full editor
+compatibility, review and integration remain open. Conversion, dithering,
+metadata and preserved editable Bitmap mode are separate work. See
+[bitmap-psd.md](bitmap-psd.md).
+
+### Explicit grayscale threshold for Bitmap PSD (candidate)
+
+The Bitmap PSD export sheet adds an explicit threshold method for opaque
+grayscale canvases, retaining strict existing black and white as the default.
+A chosen 0–255 cutoff maps its value and darker samples to black, after
+rounding the document-encoded grayscale to eight bits. The output is flat;
+transparency, out-of-range/nonfinite pixels and linked layers are refused.
+The source stays unchanged and Repeat Export and Batch retain the choice.
+Native ramp, boundary, destination and cancellation checks and focused Swift
+checks pass on the pinned engine. Four-engine, real-window, full editor,
+review and integration checks remain open; dithering remains separate work.
+
+### Diffusion dithering for Bitmap PSD (candidate)
+
+The export sheet offers an explicit diffusion method for opaque grayscale,
+using left-to-right Floyd–Steinberg error diffusion in the document's Y-prime
+encoding. The default remains strict black and white. Two bounded error rows
+carry across streaming chunks; input, history and identity remain untouched.
+Transparency, out-of-range/nonfinite values and linked layers refuse.
+Optimized and sanitized core tests include independent rational patterns,
+one-pixel rows and the 4096-pixel chunk boundary; pinned native output,
+cancellation and focused Swift transport tests pass. Four-engine, actual
+window, Batch, full editor, hosted review and integration remain open.
+
+### Opaque Duotone metadata across XCF (candidate)
+
+A synthetic Duotone PSD reproduced loss of the opaque color-mode block on XCF
+save. The candidate promotes GIMP's grayscale import tag to a persistent tag
+before adoption, retaining exact bytes without an Undo step; an oversized new
+block is refused. A synthetic envelope and a Photoshop CC 2018 Duotone fixture
+pass PSD import, XCF save, reopen and resave with exact block bytes on the
+four supported engines. This is metadata preservation only, not Duotone ink
+editing, a color preview or Duotone PSD export. A focused real-window Save
+check passes with the updated adapter. Full editor qualification and review
+remain open. See
+[duotone-preservation.md](duotone-preservation.md).
+
+### Duotone PSD export with retained settings (candidate)
+
+An explicit export choice writes opaque 8-bit grayscale and the exact retained
+Duotone settings through a streaming, atomic PSD writer. It refuses missing
+settings, transparency, linked layers and unsupported precision. Layers and
+other metadata are omitted; inks, curves and color preview are not implemented.
+The three pinned engines pass native Photoshop-fixture export, pixel round
+trip, XCF reopen, and real-window Export and Repeat Export checks. Batch
+passes with the Photoshop fixture. The development engine passes the same
+native and real-window workflows with the independent flat fixture. Bundle,
+full editor and hosted review remain in qualification. Development
+GIMP's layered fixture import loses a Gradient Fill; it is refused as
+transparent, while an independent flat fixture exercises its exporter. See
+[duotone-psd.md](duotone-psd.md).
+
+### Explicit Photoshop composite import (candidate)
+
+The File menu offers a separate, explicitly flattened import using the PSD or
+PSB file's stored merged appearance. This gives access to the visible result
+when the development engine cannot reconstruct an adjustment layer; it does
+not restore individual layers and the stored composite may be stale. The
+imported copy cannot overwrite its source, and Revert uses the same loader.
+Native checks against a Photoshop Gradient Fill fixture pass on four engines;
+the development engine's complete composite matches ImageIO within two 8-bit
+levels. Real-window, bundle, full editor and review qualification remain open.
+See [psd-composite-import.md](psd-composite-import.md).
+
+### Duotone settings structure (private candidate)
+
+A bounded codec reads the documented 524-byte Photoshop `.ADO` settings
+structure and makes byte-preserving ink name, color and curve changes. It
+rejects malformed active fields and leaves unrelated fields intact. The
+Photoshop CC 2018 PSD fixture's 524-byte block matches the documented layout
+for its plate count, names and curves. Adobe does not document PSD Duotone
+color-mode data, so this is not yet an image editor or an interoperability
+claim. Encoding choices, color semantics, overprint updates and color preview
+remain required before exposing edits. Optimized and sanitizer tests pass 551
+checks each. See [duotone-options.md](duotone-options.md).
+
+### Duotone alternate-color table (private candidate)
+
+A bounded parser reads the documented version-1 PSD resource 1066 with up to
+four alternate ink colors and 256 encoded Lab samples. It declines other
+layouts without altering output. The Photoshop CC 2018 fixture contains a
+matching resource; optimized and sanitizer tests pass 814 checks each. The
+resource is now retained on import (see the follow-up below), but is not used
+for preview; its validity after changing inks or curves still needs a defined policy. See
+[duotone-preview-table.md](duotone-preview-table.md).
+### Half-scale sRGB fallback sampling (candidate)
+
+The legacy sRGB fallback uses the sampler's validated projection footprint at
+exactly 50% instead of eagerly validating the same footprint twice. Other
+scales and the normal color-managed canvas path are unchanged. The legacy alpha
+fixture now also compares full and single-pixel half-scale reads across both
+renderer chunk seams, including a partial-alpha sample and padded rows. After
+a fresh seam edit it compares the optimized read with a subsequent read after
+explicit eager projection validation, including all pixels and row padding.
+
+On one 24 MP, 20-layer fixture, six alternating baseline/candidate runs gave
+mean 50% cold, post-edit and post-Undo reads of 612/567, 667/587 and 682/563 ms;
+cached reads were about 15 ms in both. These native timings are not an app
+interaction guarantee. Two pairs had different pixel hashes at multiple scales,
+including unchanged 100% reads. Saved outputs differed by at most seven bytes
+per sampled image and one value per byte; the same variation occurred between
+baseline runs and between candidate runs. The initial cause was unclear.
+In a follow-up, two recorded babl conversion caches reproduced the two
+different baseline outputs. With the same cache and conversion paths, the
+baseline and candidate matched across 48 frames at four scales, including
+cold, pan, edit and Undo reads. This explains the observed fixture variation
+but does not establish general pixel equivalence. Those runs shared the Mac
+with other work, so a quiet timing comparison remains outstanding.
+
+All four engines pass their conformance, display-sampling, legacy-alpha and
+component-editor checks; the extended legacy fixture passes 620 checks per
+engine. Full editor checks pass 3,355 / 3,329 / 3,355 / 3,355 on 3.2.8,
+3.0.8, 3.2.0 and master. The separate pinned bundle passes its 2,268 native,
+14 Duotone preservation, 20 Duotone export, 13 composite import and 3,355
+editor checks with development trees denied. A focused independent source
+review found no concrete defect; it did not run tests or audit all upstream
+validation internals. Latest-head hosted CI and review remain in progress.
+
+### Layered Lab to linear RGB copy (candidate)
+
+A new size-guarded facade operation stages a separate float linear-RGB RGBA
+copy of the visible layered Lab canvas. It preserves composited transparency,
+ignores the selection, copies resolution, and leaves the source and its
+history unchanged. The existing Image > Create Linear RGB Copy confirmation
+and app-owned copy lifecycle now admit capable layered Lab engines; older
+engines continue to disable the command. Editable layers and metadata remain
+in the original. The RGB copy can use the ordinary Export command.
+
+This candidate is not installed or merged. Its pinned native copy fixture
+checks white/transparency, layer order and opacity against an independent LCMS
+oracle across 256-pixel boundaries, plus source preservation and cancellation.
+Four-engine, real-window, bundle and review qualification remain in progress;
+it does not claim native layered Lab export or complete Photoshop parity.
+
+### Preserving alternate Duotone colors (candidate)
+
+The PSD loader carries image resource 1066 as transient metadata. For imported
+Duotone grayscale images, Glims promotes either supported resource signature
+to persistent metadata alongside the existing opaque color-mode block. The
+bytes and other flags are retained; empty or oversized transient data refuses.
+A real Photoshop fixture loses the alternate-color bytes on the baseline, and
+retains them across XCF save, reopen and resave with this change. Its source,
+grayscale pixels, clean state and Undo history remain unchanged.
+
+All four engines pass conformance plus 17 public and 26 direct metadata checks,
+including both signatures, exact flags and bytes after reopening XCF. Focused
+real-window Save/Reopen checks pass on all four engines, as do the full editor
+suites (3,355 / 3,329 / 3,355 / 3,355 checks). The development engine reports
+upstream cache-file cleanup warnings despite passing. A focused source review
+found no concrete defect and did not execute tests or inspect upstream GIMP
+ownership internals. Hosted CI remains in progress. This retains data for a
+future color preview; it does not display or recalculate it. The standalone
+pinned bundle passes 2,268 engine, 17 preservation, 20 export, 13 composite
+import and 3,355 editor checks with development trees inaccessible.
+
+### Retaining alternate Duotone colors on PSD export (candidate)
+
+Duotone PSD export now carries a retained resource 1066 body and its 8BIM or
+MeSa signature into the flat output. It refuses conflicting, empty or
+oversized retained resources rather than silently discarding them. The source
+image and Undo history remain unchanged. Resources absent from a source remain
+absent, and other image resources are still not exported.
+
+The previous adapter reproduced loss of the Photoshop fixture's alternate
+colors; all four updated adapters preserve the exact resource across export
+and XCF reopen/export, and still export sources without it. Each passes nine
+direct admission checks for conflicting, empty and oversized resources and
+MeSa serialization. Codec tests pass 25 checks each in optimized and sanitizer
+builds, covering both signatures, odd/even padding, streaming and failure
+paths. Real-window export and Repeat Export pass on all four engines, as do
+the full editor suites (3,355 / 3,329 / 3,355 / 3,355 checks). The development
+engine emits upstream cache cleanup warnings; 3.0 also emitted LibGimp EOF
+warnings in the focused window test. The Swift suite passes 1,799 tests.
+The standalone pinned bundle passes 2,268 engine, 17 preservation, 24 export,
+13 composite-import and 3,355 editor checks with development trees inaccessible.
+Hosted qualification remains in progress. Retaining this data does not enable
+a color preview or establish Photoshop printing fidelity.
+
+### Photoshop composite file errors (candidate)
+
+Opening a Photoshop composite now reports the operating system's reason when
+the file cannot be opened, inspected or read. Invalid signatures and nonregular
+files still receive the format refusal; named pipes remain nonblocking. A
+missing-file regression reproduced the former misleading format message, and
+the FIFO check has a watchdog. All four engines pass the native and focused
+window regressions, plus full editor suites of 3,355 / 3,329 / 3,355 / 3,355
+checks. The Swift suite passes 1,799 tests. The standalone pinned bundle passes
+2,268 engine, 17 preservation, 24 Duotone export, 14 composite-import and
+3,355 editor checks with development trees inaccessible. The development
+engine reports upstream cache cleanup warnings. Hosted qualification remains
+in progress.
+
+### Canvas accessibility identity (candidate)
+
+Canvas accessibility labels include the document name, refresh after a native
+save changes it, and post an accessibility notification only when the label
+changes. An unnamed image has a localizable fallback label.
+Real-window, save, VoiceOver and full keyboard-access qualification remain open.
+
+### Info palette (candidate)
+
+Window ▸ Info shows image-pixel coordinates and the committed composite's
+straight sRGB and alpha under the pointer. Sampling is asynchronous and
+bounded to one in-flight read, with the latest position retained; stale
+results are discarded on movement, document change, hide, or image change.
+The readout follows drags and refreshes a stationary pointer after scrolling
+or an image change; a sample delayed by exclusive engine work resumes when it
+becomes available. The palette does not change the foreground color or image
+history. A focused real-window test covers event dispatch, drag, scroll, zoom,
+rotation, alpha, document changes and deferred reads. Whole-editor integration,
+accessibility and review remain in qualification. Native CMYK/Lab readouts
+and sampling of temporary previews are not yet provided.
+
+Info also shows the sample's HSB, computed from the encoded sRGB values as
+Photoshop does (hue in whole degrees, 0 for neutrals), and the selection's
+bounding-box width and height in pixels. The size follows the document's
+committed selection: each selection re-read posts a document-scoped
+notification. Photoshop's live marquee and crop size while dragging is not
+shown.
+
+### Photoshop import Revert admission (candidate)
+
+Reverting a composite or ink-preserving CMYK import reserves its source until
+the replacement is adopted or the operation fails. A second matching import
+or Revert receives a busy error; closing windows are excluded from duplicate
+lookup so an import after Revert finds the replacement. Focused real-window
+checks cover both routes on four engine versions, including failed-Revert retry
+and source preservation. Full editor, bundle and review checks remain open.
+
+### Navigator palette (candidate)
+
+Window ▸ Navigator, new in Photoshop 4, shows the front image's composite
+as a thumbnail with the window's visible area boxed in red; a rotated view
+gives a rotated box. A click or drag centers the window on that point. A
+zoom field, Zoom Out and Zoom In buttons and a logarithmic slider set the
+window's zoom within the zoom ladder's range. The thumbnail renders off the
+main thread at up to 480 pixels on its long edge, one render at a time,
+coalescing pixel changes during a stroke, and only while the palette is
+visible. It is a plain sRGB render: the window's display profile and soft
+proof are not applied to it. Navigating changes neither the image nor its
+history. A focused test covers the thumbnail, the box under zoom and
+scroll, click and drag, the controls, refresh after an edit, document
+scoping and an empty palette. Photoshop's palette menu (Palette Options for
+the box color) is not provided, and the layout was not checked on screen.
+
+### Remove a recorded step (candidate)
+
+The Recorder palette can remove a selected step from a stopped recording.
+Remaining steps retain their target bindings, including after saving and
+reopening a recording. Removing the final saved step marks the recording as
+changed; the saved file is updated only when explicitly saved. Stale
+selections and recordings with work in flight are refused. Native palette
+and file workflows pass on all four supported engines, and the full Swift
+suite passes. Bundle qualification and hosted review remain open.
+
+The Remove Step control explains why it is disabled: it reports pending
+recording, replay or image work first, then asks for a current selection.
+Its normal action help returns when the selected step can be removed.
+
+### Swatches palette (candidate)
+
+Photoshop 4's Swatches palette: Window ▸ Swatches, a tab of the right
+palette group. Click a swatch for the foreground color and Option-click
+for the background; click the empty space after the last swatch to add
+the foreground color, Shift-click to replace a swatch with it and
+Command-click to delete one, as in Photoshop. The palette menu adds the
+foreground color and resets the 47 default swatches (twelve hues at
+full strength, lighter and darker, and eleven grays). The swatches are
+app-wide opaque sRGB colors, kept as JSON in the user defaults (at most
+1,000; a corrupt preference falls back to the defaults). Each swatch is
+an accessibility button that chooses the foreground color. No facade
+change; the engine's palette resources are not used. Loading and saving
+Photoshop .aco swatch files is not implemented yet.
+
+### Color palette (candidate)
+
+Photoshop 4's Color palette: Window ▸ Color, a tab of the right palette
+group. A Foreground/Background selector (and the overlapped color
+squares) chooses which tool color the sliders edit; the palette menu
+offers RGB (0 to 255), HSB (degrees and percent) and Grayscale (K
+percent, from Rec. 601 luma) sliders and remembers the choice. Each
+slider has a field; an entry that is not a number in range beeps and
+changes nothing. HSB keeps the hue of a gray and the hue and saturation
+of black, so dragging Saturation or Brightness to zero and back restores
+the color. The color bar runs through the hues from white at the top to
+black at the bottom; a click picks for the active color and an
+Option-click for the other, as in Photoshop. Double-clicking a square
+opens the existing numeric color editor. CMYK and Lab sliders are not
+offered: the tool colors are sRGB and there is no color-managed
+conversion for them. No facade change.
+
+### Lock Guides (candidate)
+
+View ▸ Lock Guides (Option-Command-semicolon), as in Photoshop 4, is a
+cached per-window Boolean like Show Guides. While it is on, the Move tool
+does not grab a guide and moves the layer as usual; new guides still come
+out of the rulers, and the Guides sheet still edits guides. Toggling it
+cancels a guide drag in progress and touches no pixels, history or
+settings. The guide-dragging case covers the shortcut, the checkmark, a
+refused grab, a ruler drag while locked and the unlocked grab.
+
+### Clear Guides and ruler units (candidate)
+
+View ▸ Clear Guides is facade slot 249, `image_clear_guides` (ORDINARY):
+every ordinary guide leaves in one "Clear Guides" undo group, and custom
+tool-owned guides stay. GIMP has no bulk call, and an empty undo group
+stays on the stack, so an image without ordinary guides returns before
+the group opens. The menu item needs a guide and no Lock Guides.
+
+View ▸ Ruler Units and either ruler's context menu choose pixels, inches,
+centimeters, millimeters, points, picas or percent. The choice is one
+preference for every window. Ticks stay in image pixels, so guide drags
+are unchanged; only the steps and labels follow the unit. A horizontal
+ruler measures at the X resolution and a vertical one at Y. In a turned
+view both measure the turned image's bounds and blend the two resolutions
+by the angle, as GIMP's dot-for-dot rulers do. Percent is of the extent
+the ruler spans. A length on an image without a usable resolution reads
+in pixels.
+
+Engine-version cost: none. The four qualified sets have the same guide
+and undo-group functions.
+
+`RulerUnitTests`, the native `scripts/test-guides-clear.py` (custom guide
+survival, run by `build-adapter.sh --test`) and the `guides-ruler-units`
+smoke case cover it.
+
+### Reopen after Revert (candidate)
+
+An ordinary Open no longer brings a discarded window back while its document
+is closing after Revert. The existing replacement is selected instead. A
+native-window regression checks the close-drain interval and the source image
+cleanup. The same rule also avoids selecting other closing ordinary documents.
+
+### Guarded capture for V2 tablet strokes (candidate)
+
+Facade slot 232, `stroke_begin_v2_with_capture_facts`, begins a V2-sample
+stroke and atomically captures the brush and supported paint configuration,
+as slot 171 does for V1 samples. It keeps slot 172's packet, timestamp and
+axis rules. An unsupported live capture can still paint without a
+fingerprint; guarded replay refuses before the first dab unless the facts
+match. The Recorder uses it for ordinary tablet stroke recording, below.
+Native capture fixtures (34 checks) and the V2 coordinate
+fixture (152 checks) pass on all four engine sets. Physical tablets are not
+qualified.
+
+### Ordinary tablet stroke recording (candidate)
+
+The appended capture entry point can associate a V2 tablet stroke with the
+actual brush and guarded paint configuration before the first dab. Ordinary
+pixel-layer recordings preserve rotation, tangential pressure, timestamp wrap
+and accepted batch boundaries in recording version 21. Older engines keep
+live painting but refuse incomplete tablet recordings; guarded replay cannot
+fall back to V1 samples. Existing V1, Lab and ink recording formats are
+unchanged. Native fixtures compare capture and replay against independent
+painted pixels, Undo/Redo and explicit Core coordinate delivery on all four
+engine sets. The application transport tests check old table prefixes,
+resource identity, failure cleanup and V2 replay batches. Synthetic document
+qualification and physical tablet checks are separate; do not treat this
+candidate as merged or universally hardware-qualified.
+
+
+### Opaque Pencil and Paintbrush recording (candidate)
+
+Ordinary RGB Pencil and Paintbrush capture now includes opaque Background
+layers. A new fingerprint domain distinguishes opaque from alpha-bearing
+targets, so guarded replay cannot cross that boundary; existing alpha-bearing
+and ink fingerprints are unchanged. Opaque Eraser capture needs the background
+color and is described under Opaque Eraser recording, below.
+The native candidate tests mouse and V2 tablet capture against independently
+painted pixels, guarded cross-alpha refusal and Undo/Redo. Full app, older
+engine and release qualification remain separate.
+
+### Eraser background color (candidate)
+
+The Eraser snapshots the chosen background at the start of a gesture. On a
+layer without alpha, native paint uses that color even if the shared color
+changes before the gesture ends. Layers with alpha continue to erase normally.
+Adapters without the optional color capability refuse the requested Eraser
+gesture explicitly. Opaque Eraser recording, below, adds that color
+to the recording format. Four-engine native checks,
+legacy-prefix memory protection and targeted canvas checks cover this candidate;
+full application and release qualification remain separate.
+
+### Opaque Eraser recording (candidate)
+
+Opaque RGB Eraser strokes can capture the explicitly selected background.
+The native fingerprint binds all three components and the target's alpha
+state, so replay rejects a changed color or target before painting. An
+inherited background remains ineligible for capture. Callers must opt in to
+preserving the color, so an older app can paint without receiving incomplete
+recording facts. Recording version 22 stores the color for mouse and tablet
+Eraser strokes; earlier recording
+versions continue to decode. Full editor, bundle and hosted qualification
+remain pending.
+
+### Recorder Brightness/Contrast on layer masks (local candidate)
+
+A newly applied Brightness/Contrast adjustment can record its captured mask
+owner, editing role and complete settings. Version 25 files preserve the
+binding; replay revalidates the native mask and commits one destructive Undo
+step. Cancel records nothing, and channel and existing-effect edits retain their
+explicit unsupported behavior. Saved and rebound replay, missing-mask refusal,
+Undo and changed-role refusal pass the real-editor checks on all four supported
+engines. The full Swift suite and isolated app bundle checks pass. Hosted review
+and integration of the prerequisite branches remain pending.
+
+### Recorder Gaussian Blur and Unsharp Mask (candidate)
+
+A newly applied Gaussian Blur (from its panel or the generic filter form) or
+Unsharp Mask records its explicitly bound layer and whole settings: both
+sizes, kernel, edge policy and clipping for Gaussian Blur; radius, amount and
+threshold for Unsharp Mask. The settings are read through the generic property
+facade with a closed per-operation schema, so no adapter change is needed.
+Version 26 files store owned choice names, never native enum ordinals. Replay
+begins a fresh preview on the rebound layer and commits one effect and one
+Undo step; the existing layer-adjustment admission refuses locked pixels,
+editing masks, channels and Quick Mask. Mask and channel targets record an
+explicit unsupported row.
+
+### Explicit rows for unrecorded filters (candidate)
+
+Applying any other filter while recording, or editing an existing effect of any
+kind, used to add no Recorder row, so a replay silently skipped the step. Every
+admitted filter Apply now reserves a row: unsupported operations keep the live
+edit and settle as a failure naming the filter, so replay refuses the
+incomplete recording. Plug-in commands and other unrecorded edits outside the
+filter preview path are unchanged.
+
+### Canvas Size anchor (candidate)
+
+Canvas Size offers Photoshop's 3 × 3 anchor grid as radio buttons with
+spoken position labels. The image keeps its place at the chosen anchor while
+the canvas grows or shrinks; Center remains the default and keeps the earlier
+integer offsets exactly. The offset is the existing native and Recorder
+`resizeCanvas` offset, so no engine or file-format change is needed.
+
+### Image Size resampling (candidate)
+
+Image Size offers Photoshop's Nearest Neighbor, Bilinear and Bicubic plus the
+engine's NoHalo and LoHalo, with Bicubic (the engine's default preference)
+selected. Additive facade slot 234, `image_scale_with_interpolation`, takes an
+owned `GlimsInterpolation`; `image_scale` now delegates to it with DEFAULT. An
+older adapter keeps the previous sheet and refuses an explicit method. A chosen
+method records as `scaleWithInterpolation` in version 27 files; a default scale
+keeps its version 1 command.
+
+### Merge Visible (candidate)
+
+Layer ▸ Merge Visible merges every visible top-level layer (a visible group
+whole) into one selected layer as one undo step and keeps hidden layers, as
+GIMP's Merge Visible Layers does with Expand as Necessary. Additive facade
+slot 235, `image_merge_visible`, refuses fewer than two visible layers before
+any change and non-ordinary component layouts. The menu item is disabled on
+older adapters, in layered Lab and flat component documents, while a floating
+selection is active, and with fewer than two visible top-level layers. It has
+no shortcut because Shift-Command-E is Export. Like Merge Down, it is outside
+the Recorder's capture scope.
+
+### Layer via Copy and Layer via Cut (candidate)
+
+Layer ▸ Layer via Copy and Layer via Cut turn the selected pixels of the
+selected layer into a new layer directly above it, named after the command,
+and clear the selection, as one undo step. Cut leaves a transparent hole in
+the source. Additive facade slot 236, `selection_to_new_layer`, runs GIMP's
+own Float followed by To New Layer inside one undo group, with Float's
+admission (selection, locks, groups, editable text/link/vector layers) plus a
+layer target: masks and channels are refused before any change. Layer via
+Cut has Photoshop's Shift-Command-J; Layer via Copy has no shortcut because
+Command-J is Duplicate Layer. Older adapters keep both items disabled. Like
+the other layer commands, they are outside the Recorder's capture scope.
+
+### Image Histogram (candidate)
+
+Image ▸ Histogram… opens a read-only sheet like Photoshop 4's: a channel
+popup (Luminance, Red, Green, Blue, Value, Alpha, as present), the curve,
+Mean, Std Dev, Median and Pixels, and Level, Count and Percentile for the
+level under the pointer. Additive facade slot 237, `drawable_histogram`,
+reads the active layer, mask or channel the way GIMP's Histogram dockable
+does (`gimp_drawable_calculate_histogram` with visible filters, in the
+drawable's own TRC, weighted by the selection and alpha) and returns the
+slot 161 snapshot. It never adds history or dirties the image. Statistics
+use GIMP's mean, standard deviation and median formulas rescaled to 0–255
+levels; Pixels is the weighted total. Like GIMP, the histogram describes one
+drawable, not the merged composite; several selected layers, Lab and
+component layouts, and older adapters keep the item disabled.
+
+### Select Smooth (candidate)
+
+Select ▸ Smooth… is Photoshop's Select ▸ Modify ▸ Smooth: a sample radius
+of 1 to 100 whole pixels, after which a pixel stays selected only when
+most of the square of that radius around it is selected. Additive facade
+slot 238, `selection_smooth`, runs GEGL's `gegl:median-blur` (square
+neighborhood, clamped edges) on a copy of the selection mask and puts the
+result back with `gimp_channel_select_buffer` (REPLACE) as one "Smooth
+Selection" undo step. Clamping keeps a selection that reaches the canvas
+edge in place there. An empty selection, a radius outside 1–100, Lab and
+component layouts, and older adapters are refused before any change. The
+Recorder saves the radius and applies it to the destination selection as
+one undo step on replay.
+
+### Select Similar (candidate)
+
+Select ▸ Similar is Photoshop's Select ▸ Similar: every pixel whose color
+lies within the Magic Wand tolerance of the colors already selected joins
+the selection, wherever it is. Additive facade slot 239,
+`selection_similar`, takes the `GlimsSelectOptions` the wand uses and
+reads only its threshold, antialias and sample-merged fields. It spans
+the premultiplied R'G'B'A range of the pixels whose mask value is at least
+one half, then marks each pixel of the source whose channels all lie
+within the threshold of that range, ramping the edge like GIMP's Fuzzy
+Select when antialiasing is on. The result is added with
+`gimp_channel_select_buffer` (ADD) as one "Select Similar" undo step.
+Photoshop does not document its exact color metric; this per-channel
+range is an approximation. An empty selection, one that misses the
+source, Lab and component layouts, and older adapters are refused before
+any change. The Recorder does not record Similar.
+
+### Filter Fade (candidate)
+
+Filter ▸ Fade… (Shift-Command-F) is Photoshop's blend of the last filter's
+result with the layer as it was. GIMP 3 has no Fade command; Glims builds
+it on the fact that a new filter applied to a layer commits as the top
+non-destructive effect of its stack, so the fade is that effect's opacity,
+set with `effect_change` as one undo step. Fade is offered only while that
+Apply is still the newest undo step and its effect is still on the layer;
+undoing a Fade offers it again. The sheet captures its target when it
+opens and a changed history refuses rather than redirects it. While
+recording, Fade adds an explicit unsupported Recorder row.
+
+Not provided: Photoshop's Fade mode (the facade has no effect blend-mode
+setter yet), a live preview, and Fade after plug-in filters, plug-in
+repeats, or adjustments merged into masks or channels.
+
+### Filter Maximum and Minimum (candidate)
+
+Filter ▸ Other ▸ Maximum… and Minimum… are Photoshop's rank filters. A
+dedicated panel, like Gaussian Blur's, starts a preview of GEGL's
+`gegl:median-blur` with fixed settings: square neighborhood (Photoshop 4
+had no roundness option), color and alpha percentile 100 or 0, clamped
+edges and high precision so high-bit values are not binned. Only the
+radius, 1 to 100 whole pixels, is editable. No facade change: the panel
+uses the existing filter preview session and commits as one undo step
+like every other filter. The static "Other" submenu takes the catalog's
+and plug-ins' "Other" entries below the two dedicated items. Each apply
+adds an explicit unsupported Recorder row; Last Filter repeats them.
+
+### Polygon Lasso (candidate)
+
+Photoshop 4 added a Polygon Lasso beside the freehand Lasso; it now
+shares the L tool group (tag 29 in View ▸ Tools). Each click places a
+corner and a rubber-band edge follows the pointer. A double-click, a
+click within 6 view points of the first corner (three corners or more)
+or Return closes the polygon; Delete removes the last corner; Escape, a
+tool change or another tool's press drops it. The first click's
+modifiers choose the operation as a drag's press does; Shift on later
+clicks keeps the edge at a multiple of 45 degrees. No facade change: the
+closed polygon commits through the existing polygon selection command,
+so it is one undo step and records like a Lasso selection. It is offered
+in Lab documents wherever Lasso is and commits through the same Lab
+selection route; that route was not exercised with this tool. With a floating selection the polygon
+commits through the floating-shape route only while the float is
+unchanged since the first click; unlike Lasso, a click on the float
+never moves it. Option-drag freehand segments are not implemented.
+
+### New Image contents (candidate)
+
+File ▸ New offers Photoshop's Contents choice for RGB images: White,
+Background Color or Transparent. Additive facade slot 240,
+`image_new_filled`, makes the same 8-bit RGB image as `image_new` but
+fills its one layer white, with a given sRGB color (alpha ignored, so the
+layer stays opaque) through a private context, or with transparency on a
+layer with an alpha channel named "Layer 1", as Photoshop names it. The
+image has an empty history and is clean. `image_new` now forwards to it
+with White. The panel captures the tool background color at Create.
+Multichannel, CMYK and Lab keep their own creation paths and show no
+Contents row, nor does an older adapter without the slot. The Recorder
+does not record New.
+
+### Image Duplicate (candidate)
+
+Image ▸ Duplicate… is Photoshop's Duplicate Image dialog: an "As" name
+(default "<name> copy"; a blank name falls back to it) and Merged
+Layers Only. Without the option it is New Snapshot under the chosen
+name. With it, additive facade slot 241, `image_duplicate_merged`,
+reuses the merged-export copy (the visible projection clipped to the
+canvas on one layer with alpha and the source profile; Flatten would
+fill the alpha with a background), names the layer "Merged Layers" and
+re-enables undo, which frees the frozen steps, so the copy's history is
+empty. Channels and paths come along as in image_duplicate. The option
+is offered only for ordinary layered images on an adapter with the
+slot and is dimmed for a single layer, as in Photoshop; Lab documents
+cannot duplicate, as with New Snapshot. The Recorder does not record
+Duplicate.
+
+### Arbitrary canvas rotation (candidate)
+
+Image ▸ Rotate ▸ Arbitrary… is Photoshop's Rotate Canvas Arbitrary
+dialog: an angle up to 359.99° and Clockwise or Counter-Clockwise.
+Additive facade slot 242, `image_rotate_arbitrary`, rotates around the
+canvas center with GIMP's `gimp_image_transform` (every layer, mask,
+channel, path, the selection, guides and sample points) using the
+engine's interpolation preference, with the canvas adjusted to the
+rotated bounds as GIMP's Arbitrary Rotation does. Layers without alpha
+come back from the transform with alpha added; they are flattened onto
+the fill color (the tool background color) inside the same undo group,
+so a background stays opaque with the background color in its new
+corners, as in Photoshop. Component layouts (CMYK, duotone, Lab) and
+older adapters keep the command disabled. The Recorder captures the signed
+angle and resolved sRGB fill. Replay uses the destination engine's
+interpolation preference, just as a live arbitrary rotation does.
+
+### Align and Distribute layers (candidate)
+
+Layer ▸ Align and Layer ▸ Distribute carry Photoshop's six items each
+(Top Edges, Vertical Centers, Bottom Edges, Left Edges, Horizontal
+Centers, Right Edges) for the selected layers, the multi-selection
+standing in for Photoshop 4's linked layers. Align uses the selection
+bounds as the reference when there is a selection (Photoshop's Align
+Layers to Selection) and the active layer otherwise; Distribute needs
+three layers and keeps the outermost two. Additive facade slot 243,
+`image_align_layers`, measures each layer by the bounding box of its
+nonzero alpha (its bounds when it has no alpha or no visible pixel), as
+Photoshop measures layer content, and translates in one undo group;
+nothing moves and no step is added when everything already lines up.
+It does not call `gimp_image_arrange_objects`: read in
+`gimpimage-arrange.c`, with `align_contents` it would add the selection
+mask's offset twice (the mask's item bounds are already the selection
+bounds, and the auto-shrink offset is added on top), and its content
+test shrinks by border color rather than alpha. Nested layers
+of a listed group move with the group. Align refuses a selected group
+containing the reference layer before moving any layers or adding an undo
+step. Position locks also refuse before any move. The Recorder does not record it.
+
+### Line tool (candidate)
+
+Photoshop 4's Line tool (shortcut N, its own Tools palette cell, tag 30
+in View ▸ Tools) drags a straight line in the foreground color on the
+selected layer, inside the selection; Shift keeps it at a multiple of 45
+degrees and a click without a drag draws nothing. Tool Options offer
+Photoshop's Line Options: weight (1 to 1000 px), opacity, antialiasing,
+and arrowheads at the start, the end or both, with width (10 to 1000% of
+the weight), length (10 to 5000%) and concavity (-50 to 50% of the
+arrowhead length). The options are not persisted between launches.
+
+Additive facade slot 244, `layer_draw_line`, builds the line and its
+arrowheads as one closed outline and fills it once: GIMP's scan
+converter fills with the even-odd rule, so separate overlapping shapes
+would cancel where they cross. An arrowhead narrower than the line is
+drawn as wide as the line, and arrowheads longer together than the line
+are shortened in proportion until they meet. The fill follows
+`gimp_drawable_fill_scan_convert` (the same in all four engine sets) but
+is limited to the outline's bounds within the selection, so a short line
+on a large layer composites and stores for undo only the pixels it can
+touch; it is one undo step named "Line", and a line that misses the
+layer or the selection adds none. `gimp_item_stroke` was not used: it
+requires an attached path, which would add path undo steps. Groups,
+pixel-locked layers, component layouts and older adapters refuse; the
+interface also refuses masks and channels, since the engine draws on
+layer pixels. While recording, each line adds an explicit unsupported
+Recorder row.
+
+### Aligned Clone and Heal (candidate)
+
+2026-11-22: the adapter starts every Clone and Heal stroke at the source
+it is given and left alignment between strokes to the app, which never
+applied it, so each stroke restarted at the source point. Tool Options
+now has Aligned, on by default: the first accepted stroke after a source
+is set fixes the distance in whole pixels, as in GIMP's
+`app/paint/gimpsourcecore.c`. The canvas regression failed on main at
+80cc28e2 and passes with the change on GIMP 3.2.8. No facade change.
+
+### Recorder silent gaps (2026-11-22)
+
+Every public editing command on `ImageDocument` that changes pixels,
+structure, selection, channels, paths, image settings or history now either
+records a semantic command or, while recording, reserves one explicit failed
+row naming the command, so a recording cannot look complete while omitting
+an edit. A command refused before admission, a preview or its Cancel, a
+target pick, a view change, a save, an export and a read add no row, and
+replay's own commands add none. The helper is `recordUnsupportedCommand`, called
+only at admission: inside `run`, at exclusive admission, or just before an
+enqueue that refuses only a closing document. Channel Attributes applied
+unchanged sends nothing. A cancelled Open as Layers or Place withdraws
+the row it reserved, because the adapter inserts only after a complete
+load. So does a guide move or Grid change that left both the engine's
+history revision and the guides or grid read back on the worker alone.
+Cached state proves nothing, because it can be older than the engine's,
+and the revision alone proves nothing, because an image whose undo a
+plug-in left frozen changes without an undo step. A cancelled plug-in
+keeps its row: Cancel kills it without rolling back what it changed.
+Only the newest row can be withdrawn.
+
+Known limit: the row is reserved at admission, so any other command that
+finds nothing to change keeps it and replay refuses that recording.
+Examples are identical metadata, the current color profile, an alignment
+that moves nothing, Layer to Image Size at the image's bounds and a
+saved set that already matches. A plug-in dialog closed with Cancel
+keeps its row too, even when the plug-in changed nothing, because
+nothing tells the app what a killed plug-in did. The row errs toward
+refusing replay: a missing one would replay a different image without
+saying so.
+`EngineSmokeTestRecorderGaps` (`GLIMS_SMOKE_CASE=recorder-gaps`) drives the
+commands through one recording and checks the ordered failed rows, the
+replay refusal, the refused and read-only commands, and one row for a whole
+Move drag.
+
+Verified: the `recorder-gaps` smoke case on GIMP 3.2.8, which failed before
+the change, and `RecorderLogTests` for withdrawal. The focused case also
+installs a fixture plug-in that leaves undo frozen, and one that changes
+the image and is then cancelled. A cancelled loader is not driven by the
+smoke. Counts and the full editor smoke per engine set are in the PR.
+
+### Last Filter repeats native filters (candidate)
+
+2026-11-22: Filter ▸ Last Filter, Last Filter Settings and Recently Used
+tracked only plug-ins, so Command-F repeated an older plug-in or nothing
+after a native apply. A new app-wide FilterCommands history now records
+every native Filter-menu apply and every completed plug-in command,
+whichever menu ran it, newest first, deduplicated
+per filter and capped at eight; Image ▸ Adjust entries, effect edits,
+Lab and ink paths never record. A native apply snapshots its committed
+settings inside finishFilter's queued job, whole typed settings for the
+closed-schema editors and editable properties by name for the rest.
+Command-F begins a preview with them as a preset and commits at once,
+with no panel, as one undo step through the usual begin and finish path;
+Fade and the Recorder treat it as a normal Apply. Option-Command-F
+reopens the filter's own editor seeded with the preset; a refused preset
+write aborts the session it began. Applies that chose a source drawable
+of the document through a source chooser stay recorded and named, with
+Last Filter disabled rather than replayed or replaced. No facade change.
+
+### Default palette groups (2026-11-22)
+
+The first-launch layout put nine palettes in one 330 pt group, which cut
+every tab to 32 pt, about two letters. It is now one column of two
+groups: Layers, Channels, Paths, History and Recorder, with Color,
+Swatches, Navigator and Info docked under them. Navigator opens 330 pt
+wide like the Recorder, because Rigi aligns docked groups on their left
+edges. `PaletteLayoutTests` computes the real tab rectangles and the
+column's width and height; `palette-keyboard-focus` checks the front tabs
+and that the groups do not cover each other. An arrangement saved by an
+earlier build keeps its groups until Window > Reset Palettes.
+
+### Paint modes, spacing and fade (2026-11-23)
+
+The paint tools inherited GIMP's paint defaults: Normal mode, the
+brush's spacing and no fade. `GlimsBrushSettings` gains one optional
+tail (`GLIMS_BRUSH_FEATURE_PAINT_OPTIONS`), read whole or not at all:
+a paint mode nick from a fixed allowlist (the 34 non-legacy layer modes
+the app lists, plus Behind and Color Erase), spacing as a fraction of
+the brush size (0.01 to 10), a fade over 1 to 9999 dabs to transparent
+or to a given background, and a pattern source for Clone, aligned
+(GIMP's Registered alignment, one tiling of the drawable) or not
+(None from 0,0, the pattern's center under each stroke's first point).
+The fade uses a private copy of the stroke's dynamics with one output
+listening to the fade alone: opacity through `fade-reverse`, or color
+through the FG to BG (RGB) gradient with the background pinned on the
+stroke's own context, so the shared user context never changes. GIMP's
+cores honor the paint mode only in the Paintbrush family and Clone, so
+the engine refuses a mode elsewhere, a fade outside Paintbrush, Pencil
+and Airbrush, any option on CMYK and multichannel documents, and any
+option in Stroke Selection. The Recorder now admits them for the Pencil,
+Paintbrush and Eraser (Recording paint options, below); Sponge, Ink and
+pattern Clone strokes still return no capture facts, and presets do not
+keep them yet.
+
+The fade's output switches off every input its class has and then
+turns on the fade: GIMP 3.0.8 and 3.2.0 have no `use-rotation`, and
+`g_object_set` stops at the first name a class lacks, which left the
+fade off there in the first draft (found in review). "Default spacing"
+is GIMP's paint default of 10%: GIMP links spacing to the brush only
+for its interface's tool options (`gimp_paint_options_brush_notify`),
+and linking it here would change existing strokes and their recorded
+fingerprints.
+
+Tool Options gain Mode, Spacing (with Default spacing) and Fade
+rows.
+`test_paint_options` in the conformance tests checks each mode where it
+differs exactly from Normal, spacing gaps, both fades, aligned and
+unaligned pattern clones against a tiled oracle, every refusal with no
+undo or pixel change, partial tails and the capture facts;
+`GLIMS_SMOKE_CASE=paint-options` paints them through the canvas.
+
+### Clone from a pattern (2026-11-23)
+
+Clone's Tool Options gain Source (Image or Pattern) and, for Pattern,
+a button that opens the Fill sheet's pattern picker in a small panel.
+The pattern is the one current pattern Edit > Fill already persists
+(`PatternFillStore`), as an editor's defined pattern serves both its
+fill and its pattern stamp, and as GIMP's context pattern serves both
+Bucket Fill and Clone. Aligned keeps its meaning: on, the pattern stays
+one tiling of the layer across strokes (the engine's aligned pattern
+source); off, each stroke starts it again. A pattern stroke needs no
+Option-click; with no pattern chosen the press is refused before any
+paint. Heal still copies from the image. The source choice lasts for
+the session, like the source point and Aligned. No facade change.
+`GLIMS_SMOKE_CASE=clone-pattern` drives the menu, the chooser and
+strokes through the canvas.
+
+### Recording paint options (2026-11-23)
+
+Recorder admits the paint options above for the tools whose fingerprints
+can bind them: Pencil and Paintbrush strokes may carry the mode, spacing
+and fade; the Eraser spacing alone; Sponge, Ink, Lab strokes and pattern
+Clone strokes still return no capture facts. The stroke fingerprint
+gains a `glims-stroke-paint-options-v1` domain, appended only when the
+brush has options: it hashes the effective paint mode's enum nick, the
+fade steps and, for a real fade, the fade length, unit, direction,
+repeat, target and, for a background fade, the captured background color
+with the gradient's reverse flag, blend space and name. Spacing needs no
+new bytes; the existing settings digest already covers it. A fade
+stroke's private dynamics fingerprint under
+`glims-stroke-fade-dynamics-v1` replaces the ordinary pressure-size one,
+admitting exactly the fade-enabled output contract the adapter writes.
+Every earlier fingerprint keeps its bytes; an optionless stroke hashes
+exactly as before.
+
+On disk these strokes use version 39 (`paintOptionsStrokeVersion`):
+optional `paintMode`, `spacing` and `fade` fields on `completeStroke`
+and `completeTabletStroke` settings, refused by older versions and by
+ink and Lab settings. A version 39 file requires at least one successful
+option-carrying stroke, and the writer raises the version only when one
+exists. Guarded replay recomputes the same tail and refuses a changed
+mode, spacing, fade or dropped options before paint or Undo.
+`test_paint_options` covers capture, digest differences, Normal
+canonicalization, pixel-equal replay and pre-paint refusal on all four
+engines; `RecorderPaintOptionsStrokeTests` covers the admission matrix
+and version rules; `GLIMS_SMOKE_CASE=paint-options` records a Multiply
+fade and replays it on a new identical image.
+
+### Presets keep paint options (2026-11-23)
+
+Paint tool presets now keep the paint mode, spacing and fade, in schema
+version 2 of the preset document (`docs/paint-tool-presets.md`). The
+store reads versions 1 and 2 and writes the lowest one its presets
+need, so a document without paint options stays version 1 and older
+Glims versions keep reading it; they refuse a version 2 document and
+leave its bytes alone, as they refuse any document they cannot read.
+Each version rejects the fields it does not know: the store reads the
+version first and hands it to the nested decoders. A mode is kept only
+for the tools whose engine core honors one and a fade only for
+Paintbrush, Pencil and Airbrush, as in Tool Options. Applying a preset
+without them returns the tool to Normal at the default spacing without
+a fade. Clone's Image or Pattern source and the pattern stay tool state
+shared with Edit > Fill, and the fade background is the background at
+each press, so neither is a preset setting.
+`GLIMS_SMOKE_CASE=tool-presets` checks Update and Apply through the
+panel.
+
+### Gradient and Eyedropper modifiers (2026-11-22)
+
+Gradient ignored Shift, and the Eyedropper ignored Option. Shift now
+holds the drag and the applied gradient to a multiple of 45 degrees with
+the Line tool's geometry. Option at the Eyedropper's press sets the
+background color for that whole drag. Option sampling from a paint tool
+still sets the foreground color. `GLIMS_SMOKE_CASE=tool-modifiers` drives
+both through real canvas events. No facade change.
+
+### Return between an Undo and its reload (2026-11-22)
+
+The editor smoke's stale-transform check failed now and then on main. It
+settled with one turn of the run loop, but Undo's reload can wait for the
+transform preview's render, so its baseline was the box from before the
+Undo. A forced-order run showed that the app left the layer and the undo
+count alone. The check now presses Return both before and after the reload,
+waits for counted work with a deadline, and reads the engine as well as the
+document. It fails without the canvas's stale check, and without that
+check's test of the paint target, which a pending Undo clears.
+`GLIMS_SMOKE_CASE=palette-controls` runs it alone. No product change.
+
+The tool-modifiers smoke's Option-click check started the background at
+green, whose red component is as low as the sampled black's, so it passed
+when nothing was sampled. It starts at white now and fails with Option
+sampling disabled.
+
+### Stored-sample checks in Bitmap and Duotone export (2026-11-22)
+
+About one loaded run in 70 refused valid 16-bit pixels in the Bitmap
+threshold export. The exports judged floats from a babl conversion, and
+babl may take any path within its error tolerance, chooses one by timing
+and caches the choice under the user's home, where GIMP shares it. The
+legal path Y'A u16 to Y'A u32 to Y'A float reads opaque white as
+0.9999998 and reproduces the refusal exactly; once cached, it would
+refuse every later export. Both exports now read the projection in its
+own format and check the stored samples (`Engine/stored-pixels.c`).
+GIMP composites in single-precision float, so an image stored above 16
+bits per sample holds white a float step from 1 (u32 4294966784, double
+1 + 2^-23). The endpoint checks allow four float steps, the margin
+Selective Color uses; no u8 or u16 sample lies that close to an endpoint.
+Gray stored in another encoding still converts to Y' for the threshold,
+clamped to [0,1] after the stored check.
+
+`build-adapter.sh --test` reruns the Bitmap and Duotone export tests
+against a babl cache seeded with such paths
+(`Engine/tests/babl-path-seed.c`, which first checks that babl takes
+them). Before the fix those runs failed 10 of 44 Bitmap and 7 of 23
+Duotone checks. New cases cover u32, half, float, double, linear float
+and perceptual 16-bit storage; main's adapter fails four of them (both
+double cases and the linear-float and perceptual thresholds). A check
+that a millionth of transparency still refuses fails when the allowance
+is widened to 1e-5. Lab Copy also requires exactly opaque floats from an
+RGB read; in babl 0.1.124 no three-step path from R'G'B'A u8 or u16 to
+RGBA float passes through u32, and it is unchanged. Other kinds of lossy
+paths were not searched.
+
+### Edits while undo is frozen (2026-11-22)
+
+A plug-in can leave an image's undo disabled; GIMP's cleanup for that is
+compiled out. Later edits then pushed no undo event, so the history
+revision stood still: recovery kept its older copy, and History accepted
+a stale click. The adapter now also moves the revision, and reports
+changed history, when the image is dirtied while undo is frozen. With
+undo enabled nothing changes.
+
+Verified: the engine tests install a plug-in that disables undo. Their
+revision, stale-click and event checks failed before the change. Counts
+per engine set are in the PR.
+
+### Native PSD test limits (2026-11-23)
+
+`build-adapter.sh --test` gave the Bitmap, Duotone preservation, Duotone
+export and PSD composite runners 180 seconds each. Each starts the engine
+cold with a fresh home, so GIMP queries every plug-in first. On the same
+engine set the Duotone preservation runner took from 12 seconds to more
+than 180 while other builds ran, and the limit failed qualification runs
+on GIMP 3.2.0 and master. A timed run on master spent 53 seconds starting
+and 3 on its 17 checks. The four runners now get 600 seconds, like the
+two alternate Duotone runners. No engine or app change.
+
+### Everyday one-click adjustments (2026-11-22)
+
+Image > Adjust's Auto Levels (Shift-Command-L), Desaturate
+(Shift-Command-U) and Equalize, plus Layer > Add Transparency and
+Remove Transparency, are now dedicated menu commands backed by one
+additive facade slot, 245 `adjustment_apply` (one enum-driven
+`GlimsAdjustment`), implemented in `Engine/adjust-command.c`. The
+command acts on the active paint target resolved through
+`gimp_image_get_selected_drawables`, exactly as the upstream GTK
+actions do, and calls the unmodified core functions
+(`gimp_drawable_levels_stretch`, `gimp_drawable_equalize`,
+`gimp:desaturate` in lightness mode, `gimp_layer_add_alpha`,
+`gimp_layer_remove_alpha` with a pinned background context). Each
+success is one undo step; groups, unrasterized text/link/vector
+layers, pixel locks, Lab and ink storage, non-RGB targets for the
+RGB-only commands, missing or present alpha, and a non-overlapping
+selection refuse with an actionable message and no history change.
+The menu items carry the adjustment in their tag so the native
+catalog and plug-in merges leave them in place across rebuilds.
+GIMP 3.0.8 equalizes in linear light and 3.2 in non-linear values
+(upstream #14486), so Equalize gives different pixels on 3.0.8; the
+conformance test expects each engine's own values.
+
+### PCX, EPS and PDF export (2026-11-22)
+
+File > Export writes PCX, EPS and single-page PDF through the existing
+configured-export slot: `GlimsExportFormat` gains the values 8-10. Each is
+written from a private merged copy, composited on white in a context of
+its own. The writer arguments are bound by name. This matters for EPS:
+file-ps.c defaults to a 287 x 200 mm box at a 5 mm offset, so the page is
+set to the image's print size at the origin. PDF is sized by its writer
+from the resolution. PCX is refused above 65534 x 65536 pixels, because
+file-pcx.c wraps the bytes per line at 65535, and EPS and PDF above
+14400 points a side, before the destination is touched.
+
+`scripts/test-bitmap-export.py` decodes PCX and renders PDF with Core
+Graphics to compare pixels, and checks the EPS bounding box. EPS pixels
+are not decoded: macOS has no PostScript interpreter.
+
+### Image resolution and print size (2026-11-22)
+
+Additive facade slots 246-248: `image_resolution` reads the ppi pair,
+`image_set_resolution` sets it (UNDOABLE pushes GIMP's own "Change Image
+Resolution" step, CLEAN is the File > New path and refuses an image that
+already has undo or redo history; component documents accept CLEAN only,
+so every mode of File > New takes a resolution), and `image_resize` sets the resolution and resamples
+to new pixel dimensions inside one "Scale Image" undo group, following
+GIMP's `image_scale_callback` in app/actions/image-commands.c. The bounds
+GIMP_MIN_RESOLUTION..GIMP_MAX_RESOLUTION are owned at the facade as
+GLIMS_MIN_RESOLUTION/GLIMS_MAX_RESOLUTION; no-op changes add no undo step.
+The sheet (ImageSizeForm over the pure ImageSizeModel) covers pixels, print
+width/height in five units, resolution in two units, Constrain proportions
+and Resample; File > New takes a resolution unit and a size unit at a 72 ppi
+default; Image Information shows resolution and print size. The Recorder
+captures both commands at format version 31. Verified on the four engine
+sets by `scripts/build-adapter.sh --test` (resolution read/set, one-undo
+grouping, undo/redo of size and resolution, refusals, XCF round trip, PNG
+export and import within the pixels-per-metre rounding) and by `swift test`
+on the ImageSizeModel and recorder codec suites. The `image-resolution`
+smoke case exercises the menu validation and document commands.
+
+### Transform on Quick Mask and saved selections (2026-11-22)
+
+Classic editors transform a selection's shape through a quick mask: turn
+it on, transform the mask, turn it off. The Transform tool now works on
+the one active channel, the Quick Mask's or a saved selection, with its
+handles, modes, numeric fields, Apply and Cancel unchanged. Its box is the
+area the channel covers. Two facade slots serve it: `channel_bounds` reads
+that box and `channel_transform_matrix_captured` transforms the channel
+with GIMP's own channel commit (`gimp_item_transform`, clipped to the
+canvas as `gimp_channel_get_clip` requires), as one undo step named
+"Transform Channel", refusing a box that changed since the session began.
+The canvas shows the handles over the mask's overlay; there is no pixel
+preview for channels. Layer transforms, their Recorder commands and
+`requireLayerTransformTarget` are unchanged. The Recorder keeps a failed
+row for a channel transform.
+
+Engine tests cover both slots on all four engine sets: a saved channel,
+the Quick Mask round trip, canvas clipping, scale, a stale box, an empty
+channel and every refusal. The `channel-transform` editor smoke case
+(`GLIMS_SMOKE_CASE=channel-transform`) drives the whole route with canvas
+events; its runs are recorded in the PR.
+
+### Crop to a target size (2026-11-23)
+
+The Crop tool's Fixed Target Size, as in 1996-era editors: Tool Options
+takes a target width and height in pixels, inches, centimeters or
+millimeters, an optional resolution in pixels/inch or pixels/cm (empty
+keeps the image's own) and a resampling method. The dragged rectangle
+keeps the target's proportions; Return crops to it and resamples to the
+target's pixel size and resolution as ONE undo step named "Crop Image"
+and one Recorder row. Facade slot 252 `image_crop_resize` does the whole
+thing in the engine: it validates first, then wraps GIMP's own
+`gimp_image_crop` and `gimp_image_scale` calls inside one outer
+GIMP_UNDO_GROUP_IMAGE_CROP group, sets the resolution with GIMP's 1e-5
+change test and adds no undo step when nothing changes. The pure model
+`CropTargetSettings`/`CropTarget` owns the unit conversions, the
+proportion constraint and the Front Image fill (a non-square image
+resolution leaves the single resolution field empty, so the crop keeps
+it); the settings persist through `CropTargetStore` like the gradient
+tool's preferences. The
+Recorder writes `cropResize` at format version 32 (the number moves if
+another branch takes it first), with the usual anchor rule: a version 32
+file must hold one and older versions refuse the tag. `swift test` covers
+the model and the codec rules; the `crop-target` smoke case
+(`GLIMS_SMOKE_CASE=crop-target`) drives the real canvas gesture, the one
+undo step, the recorded row and the plain-crop fallback.
+
+### Recording layer edits (2026-11-23)
+
+The Recorder saves six more layer edits at format version 33 (the number
+moves if another branch takes it first), with the usual anchor rule: a
+version 33 file holds at least one and older versions refuse the tags. The
+Move tool's offset move and arrow-key nudges record `moveLayer` with a
+whole-pixel offset and the active layer's `layer` binding; one nudge is one
+row, as live undo has one step per nudge. Duplicate Layers and Delete
+Layers record only with exactly one selected layer and that layer's
+`layer` binding; a multi-selection keeps the failed row "Recorder saves
+Duplicate and Delete for one selected layer only." The reparenting
+`moveLayer(_:toParent:atIndex:)` stays a failed row named Reorder Layer.
+Merge Visible records image-wide with the `none` binding. Add Layer Mask
+records an owned source tag and the edit flag, and replay selects the
+layer before adding an editing mask exactly as live. Select Similar
+records threshold, antialias and sample-merged, binding `none` when
+sample-merged and the captured context otherwise. `swift test` covers the
+codec round trip, the version anchor, strict fields and binding pairing;
+the `recorder-layer-edits` smoke case records all six on one document,
+checks every row, replays into a second identical document and compares
+pixels and the layer tree, including the multi-selection failed row.
+
+### Layer > Matting (2026-11-23)
+
+Layer > Matting adds Defringe..., Remove Black Matte and Remove White
+Matte to the Layer menu. The command is layer-wide and ignores the
+selection, because the halo is an edge property of the whole layer; the
+engine works in the layer's own buffer coordinates. Facade slot 253
+`layer_matting` does the pixel work in a new `Engine/matting.c`: the
+layer is read and written in its own format changed to float components
+(`gimp_babl_format_change_component_type` with `GIMP_COMPONENT_TYPE_FLOAT`),
+so its TRC is kept and grayscale and RGB layers both work. Black matte
+calculates `clamp(C/A, 0, 1)` and white matte
+`clamp((C-(1-A))/A, 0, 1)` for `0 < A < 1`; alpha is never written.
+Defringe copies the nearest fully opaque pixel's color within the width
+using a capped two-pass chamfer feature transform over the
+8-neighborhood, run in 64-row bands with a width-sized halo, which is
+exact for the Chebyshev distance; a strict `<` keeps the earlier
+candidate on a tie. The adapter refuses unknown image or layer ids,
+channels and masks with NOT_FOUND; bad operations, widths and a layer
+without alpha with INVALID_ARGUMENT; groups, unrasterized text, link and
+vector layers and indexed images as the one-click adjustments refuse
+ them; pixel locks with LOCKED; and a busy engine, disabled undo or an
+open undo group with BUSY. No partial pixel is FAILED, as is Defringe
+without a fully opaque pixel. A run that changes no value succeeds with
+no undo step; a change is one GIMP_UNDO_GROUP_DRAWABLE_MOD group pushed
+over the damage rectangle. The Recorder writes `matting` at format
+version 34 with an owned operation tag and a Defringe-only width, bound
+to the explicit layer. `swift test` covers the codec round trip, the
+version anchor, width rules and binding pairing; the `matting` smoke
+case (`GLIMS_SMOKE_CASE=matting`) drives the menu action, the real
+Defringe sheet, the group refusal and a save/load/replay comparison.
+
+### Edit > Purge (2026-11-23)
+
+Edit > Purge frees memory and cannot be undone: Undo clears the active
+document's history, Clipboard clears the engine's clipboard and named
+buffers, Histories clears every open document's history, and All does all
+three. Each item confirms first with "This cannot be undone." Facade slot
+254 `edit_purge` takes a `GlimsPurgeTarget` bitmask and preflights every
+affected image before freeing anything, so a stroke, filter, plug-in or
+open undo group refuses BUSY and leaves every history intact. Upstream
+`gimp_image_undo_free` emits the UNDO_FREE event that image.c already
+turns into UNDO_CHANGED, so the History palette and Fade follow without
+extra adapter work. The system pasteboard is Swift's clipboard, and
+clearing it would destroy another application's copy, so
+`ClipboardImage` records the change count after each write and Purge >
+Clipboard clears the pasteboard only while it still holds Glims's own
+copy; otherwise it leaves the pasteboard and says so. The engine is always
+asked to purge its clipboard state. Purge changes no pixels and adds no
+Recorder row, and purging undo history does not clear or alter a
+recording. `swift test` covers the target bits, the ownership rule and the
+menu wiring; the `purge` smoke case (`GLIMS_SMOKE_CASE=purge`) drives two
+documents' histories, the confirmation's Cancel, both clipboard cases and
+a recording.
+
+### Image > Adjust > Variations (2026-11-23)
+
+Image > Adjust > Variations… accumulates Color Balance corrections for
+one tonal range plus master lightness and saturation, shows every click as
+a thumbnail and applies the set as one undo step named "Variations".
+The mapping lives in the pure `VariationsModel` (six color directions,
+Lighter/Darker on the whole tonal range, a Saturation mode, and a
+seven-position Fine-to-Coarse step table). Facade slots 255/256 carry the
+command: `Engine/variations.c` runs gimp:color-balance with Preserve
+Luminosity on and then gimp:hue-saturation through
+`gimp_drawable_apply_operation` inside one undo group, so the selection
+bounds both operations; identity settings, bad targets, locks, a missing
+selection overlap, a floating selection and a busy engine refuse before
+any mutation. The preview slot renders the layer's own thumbnail exactly
+as the Layers palette does and repeats the chain on a float copy with an
+8-bit intermediate, ignoring the selection and allowing identity. The
+sheet requests thumbnails off the main thread with a generation counter,
+and Show Clipping overlays pixels whose final channel leaves the
+representable range by more than half a step. The Recorder writes
+`applyVariations` at format version 35 with the three ranges, lightness
+and saturation, requires a layer binding and refuses the identity.
+`swift test` covers the model and the codec; the `variations` smoke case
+(`GLIMS_SMOKE_CASE=variations`) drives the sheet's clicks, Cancel, OK,
+the twin-pixel oracle, undo/redo, the grayscale refusal and a
+save/load/replay comparison.
+
+### Select > Color Range (2026-11-23)
+
+Select > Color Range… selects every pixel of the merged projection near one
+or more sampled colors, or inside a fixed hue sector or luma band. Facade
+slots 257/258 append the command: `Engine/color-range.c` reads the same
+straight nonlinear sRGB projection as `glims_image_sample_color`, evaluates
+the pure `Engine/color-range-math` kernel (the by-color antialias ramp, hue
+sectors with their saturation gate, luma bands, transparency, Invert and the
+current-selection limit) and replaces the root mask through
+`gimp_channel_select_buffer` as one undo step named "Color Range", applying
+`select.c`'s cached-mask workaround afterwards. The preview slot returns a
+scaled one-byte-per-pixel mask and changes no history. An empty range is
+FAILED; indexed documents are UNSUPPORTED; malformed settings are
+INVALID_ARGUMENT.
+
+The utility panel keeps the canvas clickable through a new
+`CanvasToolController.canvasSampler` hook, which wins over every tool but
+Hand and Zoom, and marks `filterPreviewIsOpen` while it runs so other edits
+refuse. Its three eyedroppers map Shift to add and Option to subtract, and
+its preview renders off the main thread behind a generation counter. The
+Recorder writes `colorRange` at format version 36 with the mode,
+fuzziness, Invert and samples, target-independent and bound to `none`.
+`scripts/test-color-range-math.py` compiles the kernel standalone, optimized
+and under the sanitizers, `swift test` covers the settings rules and the
+codec, and the `color-range` smoke case (`GLIMS_SMOKE_CASE=color-range`)
+opens the panel, samples, checks the mask, applies, cancels, proves a
+canvas press samples instead of painting and replays a saved recording
+onto a twin.
+
+### Clipping groups (2026-11-23)
+
+Layer > Group with Previous, Ungroup and Merge Group add the classic clip-to-
+the-layer-below workflow. A clipping group is a normal-mode layer group whose
+bottom child is the base and whose other children carry
+GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP, the model GIMP's own PSD loader builds;
+XCF stores it and the conformance test round-trips it. Facade slots 259/260
+append the feature: `image_layer_clipping` reports every layer's role in one
+read-only call, and `layer_clipping_edit` runs each command as one undo step
+through `Engine/clipping.c`. The clip composite keeps the base's alpha while
+the clipped layer's opacity and blend mode apply, so the engine test pins the
+exact pixels for half opacity, Difference and a half-opaque base. The Layers
+palette keeps the real tree, marks a clipped row, underlines the base name,
+and Option-clicks a row's lower boundary to toggle the clip; the Layer menu
+adds Command-G, Shift-Command-G and Merge Group beside Merge Down, with the
+cached refusal as the tool tip. The Recorder writes `clipping` at format
+version 37 with an owned command tag, and Merge Group names its merged layer
+as a produced symbol. `swift test` covers the pure structural rules, the
+palette presentation and the codec; the `clipping-groups` smoke case
+(`GLIMS_SMOKE_CASE=clipping-groups`) drives the menu action, the palette
+marker and Option-click toggle, Merge Group, and a save/load/replay
+comparison. Not checked here: a PSD export/import round trip.
+
+### Image > Adjust > Replace Color (2026-11-23)
+
+Image > Adjust > Replace Color... shifts only the colors near one or more
+sampled colors on the active layer. The adapter registers a new owned GEGL
+point filter, `glims:replace-color`, with every setting as an ordinary scalar
+property (`fuzziness`, `sample-count`, eight sample colors and subtract
+flags, then hue, saturation and lightness), so no facade slot is added and
+the app drives it through the existing filter session API. The weight comes
+from the Color Range kernel; the color transform copies GIMP's
+Hue-Saturation master range with overlap 0 and babl's HSLA conversion, cited
+in `Engine/replace-color-math.c`. Alpha stays exact, transparent and
+non-finite pixels pass through, and a filter session's applicator mask
+limits the change to the selection.
+
+`Sources/GlimsKit/Filters/ReplaceColorPanel.swift` subclasses
+`NativeFilterPanel`: Fuzziness, a 160 pt mask preview computed off the main
+thread behind a generation counter, three eyedroppers with Shift/Option, and
+the three correction sliders. It installs the same `canvasSampler` hook the
+Color Range panel uses. The command refuses non-pixel layers and every
+non-RGB document, with the grayscale message "Replace Color is available for
+RGB images only.". The Recorder writes `applyReplaceColor` at format version
+38, bound to the explicit layer. `scripts/test-replace-color-math.py`
+compiles the kernel standalone, optimized and under the sanitizers,
+`swift test` covers the settings rules and the codec, and the `replace-color` smoke case
+(`GLIMS_SMOKE_CASE=replace-color`) opens the panel, samples, sets hue, checks
+the live composite, applies, cancels and replays a saved recording onto a
+twin.
+
+### Blend With Image and Blend Channels, engine half (2026-11-23)
+
+Image > Blend With Image blends one channel (or the composite) of an open image
+into a raster layer or saved channel of another open image, limited by the
+current selection, as one undo step named "Blend With Image". Image >
+Blend Channels blends two single channels into a new saved channel, a new
+selection or a new grayscale image, as one undo step named "Blend Channels".
+The engine half lands in facade slots 261-264 with the append-only structs
+`GlimsChannelRef`, `GlimsApplyImageSettings` and
+`GlimsCalculationsSettings`, plus the shared `GlimsBlendMode` and
+`GlimsChannelKind` enums. `Engine/apply-image-math.{h,c}` owns the pure
+kernel on straight nonlinear sRGB floats; its separable formulas follow the
+W3C Compositing and Blending Level 1 specification, Add and Subtract add
+the scale and offset extensions, and the per-pixel weight is opacity times
+mask times selection times source alpha with the target alpha unchanged.
+`Engine/apply-image.c` resolves every reference to an owned snapshot
+(layers with effects through the filter-input path, merged images through
+the projection, saved channels and selections through the linear mask
+path), writes only inside the selection as one drawable undo over the
+changed bounds, and refuses indexed documents, component documents,
+group or editable targets, locks, busy sessions, malformed settings and
+size mismatches without touching anything. A result identical to the input
+adds no step. Both previews are read-only scaled renders that change no
+history. `scripts/test-apply-image-math.py` compiles the kernel standalone,
+optimized and under the sanitizers, with hand-written oracle values; `test_apply_image`
+and `test_calculations` pin exact bytes for every mode family, Invert, a
+mask, the selection limit, a saved-channel target, all three Blend Channels
+destinations, undo accounting, the refusals and both previews.
+
+### Blend With Image and Blend Channels (2026-11-23)
+
+Image > Blend With Image… blends one channel or the composite color of an
+open image into the active layer or a saved channel of another open image,
+limited by the selection, as one undo step named "Blend With Image". Image
+> Blend Channels… blends two single channels into a new saved channel, a
+new selection or a new grayscale document, as one undo step named "Blend
+Channels". Both names avoid the other product's command names. The panels
+sit in the Image menu beside Adjust: modeless utility panels in the Color
+Range style, listing same-size open documents with the front one first,
+layers including Merged, built-in channels and saved channels by name, the
+twelve modes, opacity, scale/offset for Add and Subtract, an optional mask,
+and off-main-thread previews behind generation counters. `EngineSession`
+mirrors the facade settings and validation and throws the engine's error
+strings; `ImageDocument` queues each edit on the counted input queue like
+Color Range and reserves an explicit unsupported Recorder row because the
+Recorder cannot bind a foreign image id. A New Document result is adopted
+through `AppController.open` as an untitled document. The `blend-image`
+smoke case (`GLIMS_SMOKE_CASE=blend-image`) drives both commands through
+the real menus and panels: Multiply over a second 8x8 document within one
+level, the named undo step, Undo restoring the exact bytes, a red/green
+Normal blend creating the Alpha 1 channel, and a new grayscale document.
+
+### CMYK converted copies (2026-11-23)
+
+Image > Create CMYK Copy… (Create RGB Copy… on a CMYK document) adds the
+same pixel-only converted-copy model slot 197 built for Lab. Facade slot
+265 `image_convert_cmyk_copy` takes a size-checked settings prefix with a
+destination mode, an output precision (U8/U16/FLOAT) and a required CMYK
+profile for CMYK output (must be NULL for RGB output). `Engine/cmyk-copy.c`
+reads the merged visible canvas full-frame regardless of the selection,
+converts linear sRGB through a private relative-colorimetric
+black-point-compensated LittleCMS transform with its own context
+(`glims_cmyk_dest_transform_new`/`_pixels` in `Engine/cmyk-transform.c`),
+and writes four native ink planes through `glims_component_image_prepare`;
+CMYK to RGB reuses `glims_cmyk_transform_new`/`_pixels` on the document's
+stored profile and writes one opaque RGB layer (FLOAT keeps linear sRGB,
+U8/U16 encode to standard sRGB through babl). Ink intensity keeps the
+native convention 0 = full ink, 1 = paper. The RGB-source admission helpers
+moved to `Engine/copy-admission.h` shared with `lab-copy.c`: standard or
+linear sRGB only, opaque canvas, no linked layers. The confirmation sheet
+offers installed CMYK profiles (`PsdCmykProfileCatalog`) and a precision
+popup defaulting to the source class; the window title flips by document
+mode. App adoption mirrors the Lab copy owner path. Verification is in
+`docs/cmyk-converted-copy.md`.
+
+### Image > Trap (2026-11-23)
+
+Image > Trap… spreads lighter cyan, magenta and yellow coverages under
+darker neighbours so small plate misregistration leaves no paper gaps.
+Facade slot 266 `image_trap` takes a size-checked `GlimsTrapSettings`
+prefix with width 1 ... 16 whole pixels. `Engine/trap-math.c` holds the
+pure darkness/disk kernel: D comes from (1-c)(1-k), (1-m)(1-k),
+(1-y)(1-k) with Rec. 709 luma, and only neighbours below D - 1/512 count
+as lighter; each of the C, M and Y planes keeps the greater of its own
+coverage and the greatest among them, K never changes, and an active
+selection blends per pixel while the neighbourhood still reads
+unselected pixels. U8/U16 round half up and FLOAT keeps exact values.
+Non-CMYK documents, pixel-locked C/M/Y planes, a floating selection,
+Quick Mask and a busy engine refuse; a changed result is one native Undo
+group named "Trap" and a byte-identical result adds none.
+`Engine/trap-cmyk.c` stages bounded copy-on-write candidates under the
+busy gate, `scripts/test-trap-cmyk.py` compiles the independent fixture
+against a producer, and the `trap` smoke case (`GLIMS_SMOKE_CASE=trap`)
+drives the real menu sheet on a painted yellow/cyan CMYK document,
+checks the Y-plane spread next to the boundary and its absence five
+pixels away, the single Trap Undo and its restore, and an RGB refusal.
+Checked locally on GIMP 3.2.8 before merging: the conformance suite with
+the native Trap oracle and its seam build, the kernel harness, the Swift
+tests and the smoke case. Not checked: other engine sets for this
+revision and a printed proof.

@@ -17,6 +17,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var textSourceAlert: NSAlert?
     private var batchRasterizeAlert: NSAlert?
     private var batchRestoreAlert: NSAlert?
+    private var trapWidthGate: IntegerFieldGate?
     private(set) var softProofController: SoftProofController?
     private var savedSoftProof: CanvasSoftProof?
     private let preferences: EditorPreferences
@@ -104,6 +105,19 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// open, so Create and the phase-2 editor act on that document, never
     /// on the front one. nil while none is open.
     private(set) var adjustmentSheet: AdjustmentLayerSheetController?
+    /// Image ▸ Adjust ▸ Variations…'s sheet content, retained while the
+    /// sheet is open so validation and the smoke test can read its model.
+    private(set) var variationsForm: VariationsForm?
+    /// Select ▸ Color Range…'s utility panel, retained while it is open so
+    /// validation and the smoke test can reach its state. The panel owns
+    /// the canvas sampler hook and clears it when it closes.
+    private(set) var colorRangePanel: ColorRangePanel?
+    /// Image ▸ Blend With Image…'s utility panel, retained while it is open
+    /// so validation and the smoke test can reach its state.
+    private(set) var blendImagePanel: BlendImagePanel?
+    /// Image ▸ Blend Channels…'s utility panel, retained while it is open so
+    /// validation and the smoke test can reach its state.
+    private(set) var blendChannelsPanel: BlendChannelsPanel?
     /// View ▸ Show Grid's cached per-window state, defaulting to off.
     private(set) var gridViewState = GridViewState()
 
@@ -137,7 +151,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     private var filterSourceChooser: FilterSourceChooserController?
     private var filterSourceRequest = 0
     /// An open panel or a start still queued on the input queue.
-    private var previewBusy: Bool { previewPanel != nil || inkLevelsPanel != nil || inkCurvesPanel != nil || labCurvesPanel != nil || labLevelsPanel != nil || previewStartIsPending }
+    private var previewBusy: Bool { previewPanel != nil || inkLevelsPanel != nil || inkCurvesPanel != nil || labCurvesPanel != nil || labLevelsPanel != nil || previewStartIsPending || repeatIsCommitting }
+    /// A Last Filter repeat between its begin and the end of its commit,
+    /// when it has neither a panel nor a pending start.
+    private var repeatIsCommitting = false
     /// A print job anywhere between Print… and the end of the run: a
     /// second Print is refused, and a close asked for during the engine
     /// render drops the snapshot instead of attaching a sheet.
@@ -178,6 +195,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                    backing: .buffered, defer: false)
         window.minSize = NSSize(width: 360, height: 240)
+        window.acceptsMouseMovedEvents = true
         super.init(window: window)
         window.delegate = self
         window.representedURL = imageDocument.fileState.nativeURL
@@ -187,7 +205,11 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         NotificationCenter.default.addObserver(self, selector: #selector(applyPreferences),
                                                name: EditorPreferences.didChange, object: self.preferences)
         applyPreferences()
-        imageDocument.onProjectionChange = { [weak self] rect in self?.canvas.imageDidChange(in: rect) }
+        imageDocument.onProjectionChange = { [weak self] rect in
+            guard let self else { return }
+            self.canvas.imageDidChange(in: rect)
+            NotificationCenter.default.post(name: .glimsNavigatorImageChanged, object: self.imageDocument)
+        }
         imageDocument.onStateChange = { [weak self] in self?.stateDidChange() }
         imageDocument.onError = { [weak self] message in
             self?.showStatusError(message)
@@ -274,6 +296,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         canvas.surroundColor = color
         rotationView.surroundColor = color
         scrollView.backgroundColor = color
+        horizontalRuler.unit = preferences.rulerUnit
+        verticalRuler.unit = preferences.rulerUnit
     }
 
     /// How far each new document window steps from the previous one.
@@ -337,9 +361,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     @objc private func viewportChanged() {
         canvas.setNeedsRender()
+        // Scrolling can move the image under a pointer without a mouse event.
+        canvas.refreshInfoPointer()
         // Scrolling moves the rulers with the content; the scroll view also
         // relayouts its native ruler slots here.
         invalidateRulers()
+        postNavigatorViewportChange()
+    }
+
+    /// The Navigator palette follows this window's viewport: scrolling,
+    /// zoom, view rotation and window size.
+    private func postNavigatorViewportChange() {
+        NotificationCenter.default.post(name: .glimsNavigatorViewportChanged, object: imageDocument)
     }
 
     /// Watches the geometry the rulers depend on besides the scroll offset:
@@ -355,11 +388,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         rulerObserversActive = true
     }
 
-    @objc private func canvasFrameChanged() { invalidateRulers() }
+    @objc private func canvasFrameChanged() {
+        invalidateRulers()
+        postNavigatorViewportChange()
+    }
 
     @objc private func windowBackingChanged(_ note: Notification) {
         guard let window = note.object as? NSWindow, window === self.window else { return }
         invalidateRulers()
+        postNavigatorViewportChange()
     }
 
     private func removeRulerObservers() {
@@ -402,6 +439,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         center(on: imageCenter)
         statusBar.setZoom(percent: percent)
         stateDidChange()
+        postNavigatorViewportChange()
     }
 
     @discardableResult
@@ -419,6 +457,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         canvas.setNeedsRender()
         invalidateRulers()
         stateDidChange()
+        postNavigatorViewportChange()
         return true
     }
 
@@ -560,9 +599,11 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func windowDidResize(_ notification: Notification) {
         refreshStatusInformationVisibility()
+        postNavigatorViewportChange()
     }
 
     private func stateDidChange() {
+        canvas.refreshAccessibilityLabel()
         window?.title = Self.title(name: imageDocument.name, zoomPercent: canvas.zoomPercent,
                                    isDirty: imageDocument.hasUnsavedChanges,
                                    mode: imageDocument.colorInfo.mode,
@@ -576,6 +617,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         (PaletteCenter.shared.registeredPalette(for: ChannelsPaletteController.definition.kind))?.retarget()
         (PaletteCenter.shared.registeredPalette(for: PathsPaletteController.definition.kind))?.retarget()
         (PaletteCenter.shared.registeredPalette(for: HistoryPaletteController.definition.kind))?.retarget()
+        (PaletteCenter.shared.registeredPalette(for: InfoPaletteController.definition.kind))?.retarget()
+        (PaletteCenter.shared.registeredPalette(for: NavigatorPaletteController.definition.kind))?.retarget()
         (PaletteCenter.shared.registeredPalette(for: RecorderPaletteController.definition.kind))?.retarget()
         // Path shapes arrive with the state; the canvas draws them, and
         // the cached guide list arrives with it too (reloadGuides fires
@@ -612,7 +655,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     @objc override func deleteBackward(_ sender: Any?) { clearPixels(sender) }
     @objc override func cancelOperation(_ sender: Any?) {
-        if let previewPanel { previewPanel.cancel() }
+        if let blendImagePanel { blendImagePanel.cancel() }
+        else if let blendChannelsPanel { blendChannelsPanel.cancel() }
+        else if let colorRangePanel { colorRangePanel.cancel() }
+        else if let previewPanel { previewPanel.cancel() }
         else if let inkLevelsPanel { inkLevelsPanel.cancel() }
         else if let inkCurvesPanel { inkCurvesPanel.cancel() }
         else if let labCurvesPanel { labCurvesPanel.cancel() }
@@ -694,9 +740,12 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     private func startFilterPreview(title: String, operation: String,
                                     properties: [EngineSession.FilterProperty] = [],
+                                    preset: CommittedFilterSettings? = nil,
+                                    lastFilter: LastFilterSpec? = nil,
                                     buildPanel: @escaping @MainActor (Int32, [String: EngineSession.FilterValue]) -> FilterPreviewPanel?) {
         startPreview(title: title, begin: { [imageDocument] completion in
             imageDocument.beginFilterPreview(operation: operation, properties: properties,
+                                             preset: preset, lastFilter: lastFilter,
                                              completion: completion)
         }, buildPanel: { buildPanel($0.filter, $0.values) })
     }
@@ -792,7 +841,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             self.startEffectPreview(title: operation.title, effect: effect, drawable: drawable,
                                     properties: properties) { [imageDocument] filter, values in
                 NativeFilterPanel.parameterPanel(document: imageDocument, operation: operation,
-                                                 properties: properties, filter: filter, initialValues: values)
+                                                 properties: properties, filter: filter,
+                                                 initialValues: values, tools: self.canvas.tools)
             }
         }
     }
@@ -849,17 +899,61 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         center(on: CGPoint(x: Double(imageDocument.info.width) / 2, y: Double(imageDocument.info.height) / 2))
     }
 
-    @objc func gaussianBlur(_ sender: Any?) {
+    @objc func gaussianBlur(_ sender: Any?) { openGaussianBlur() }
+
+    private func openGaussianBlur(initialDeviation: Double? = nil, preset: CommittedFilterSettings? = nil) {
         guard !previewBusy, !imageDocument.isClosing, !PlugInCommands.isRunning, !EngineActivity.shared.isBusy,
               !imageDocument.isSavingForClose, !imageDocument.isTransferringClipboard else { return }
         endPendingEdits()
-        startFilterPreview(title: "Gaussian Blur", operation: GaussianBlurPanel.operation) { [imageDocument] filter, _ in
-            GaussianBlurPanel(document: imageDocument, filter: filter)
+        let spec = LastFilterSpec(title: "Gaussian Blur", variant: nil, isRepeatable: true, capture: .whole)
+        startFilterPreview(title: "Gaussian Blur", operation: GaussianBlurPanel.operation,
+                           preset: preset, lastFilter: spec) { [imageDocument] filter, _ in
+            GaussianBlurPanel(document: imageDocument, filter: filter, initialDeviation: initialDeviation)
+        }
+    }
+
+    /// Filter ▸ Other ▸ Maximum…: each channel takes the largest value
+    /// around it, spreading light areas.
+    @objc func maximumFilter(_ sender: Any?) { openRankFilter(.maximum) }
+
+    /// Filter ▸ Other ▸ Minimum…: each channel takes the smallest value
+    /// around it, spreading dark areas.
+    @objc func minimumFilter(_ sender: Any?) { openRankFilter(.minimum) }
+
+    private func openRankFilter(_ rank: RankFilterPanel.Rank,
+                                initialRadius: Int? = nil, preset: CommittedFilterSettings? = nil) {
+        guard !previewBusy, !imageDocument.isClosing, !PlugInCommands.isRunning, !EngineActivity.shared.isBusy,
+              !imageDocument.isSavingForClose, !imageDocument.isTransferringClipboard else { return }
+        endPendingEdits()
+        let spec = LastFilterSpec(title: rank.title, variant: rank.variantTitle, isRepeatable: true,
+                                  capture: .names(RankFilterPanel.captureNames))
+        startFilterPreview(title: rank.title, operation: RankFilterPanel.operation,
+                           preset: preset, lastFilter: spec) { [imageDocument] filter, _ in
+            RankFilterPanel(document: imageDocument, filter: filter, rank: rank, initialRadius: initialRadius)
         }
     }
 
     /// Image ▸ New Snapshot: an independent copy opened as a new document.
     @objc func newSnapshot(_ sender: Any?) { imageDocument.newSnapshot() }
+
+    /// Image ▸ Duplicate…: Photoshop's Duplicate Image dialog. The copy
+    /// opens as a new unsaved document under the chosen name.
+    @objc func duplicateImage(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy else { return }
+        let form = DuplicateImageForm(name: imageDocument.duplicateName,
+                                      offersMerged: imageDocument.canDuplicateMergedLayers,
+                                      layerCount: imageDocument.info.layerCount)
+        let alert = NSAlert()
+        alert.messageText = "Duplicate Image"
+        alert.accessoryView = form.view
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = form.name
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            self.imageDocument.duplicate(as: form.name.stringValue, mergedLayersOnly: form.mergedLayersOnly)
+        }
+    }
 
     @objc func createConvertedLabCopy(_ sender: Any?) {
         guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy,
@@ -870,13 +964,168 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         alert.messageText = destination == .lab ? "Create Lab Copy" : "Create Linear RGB Copy"
         alert.informativeText = destination == .lab
             ? "Creates a separate 32-bit Lab document from the full visible canvas. The original keeps its layers and edits. The canvas must be opaque and use sRGB; replace linked layers with ordinary pixel layers first. Other metadata is not copied."
-            : "Creates a separate, opaque 32-bit linear RGB document from all three Lab channels. The full canvas is copied, regardless of the selection or channel preview. The original remains open; other metadata is not copied."
+            : imageDocument.storage.layout == .layeredLab
+                ? "Creates a separate 32-bit linear RGB document from the visible Lab layers, preserving transparency. The full canvas is copied regardless of the selection. The original keeps its layers and edits; other metadata is not copied."
+                : "Creates a separate, opaque 32-bit linear RGB document from all three Lab channels. The full canvas is copied, regardless of the selection or channel preview. The original remains open; other metadata is not copied."
         alert.addButton(withTitle: "Create Copy")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn,
                   !self.closeStarted, !self.previewBusy, !self.imageDocument.isClosing else { return }
             self.imageDocument.newLabCopy(destination)
+        }
+    }
+
+    /// True while Create CMYK Copy… is reading installed profiles off the
+    /// main thread; a second invocation during that window does nothing.
+    private var cmykCopyProfilesLoading = false
+
+    /// Image ▸ Create CMYK Copy… (Create RGB Copy… on a CMYK document): an
+    /// NSAlert confirmation carrying a profile popup for the CMYK direction
+    /// and a precision popup for both, mirroring the Lab copy sheet. The
+    /// CMYK direction reads installed profiles through the catalog loader,
+    /// off the main thread as New Image and Export do.
+    @objc func createConvertedCmykCopy(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy,
+              imageDocument.cmykCopyHandler != nil, !cmykCopyProfilesLoading else { return }
+        let destination: EngineSession.CmykCopyDestination = imageDocument.colorInfo.mode == .cmyk ? .rgb : .cmyk
+        if let reason = imageDocument.cmykCopyRefusal(destination) { showStatusError(reason); return }
+        guard destination == .cmyk else {
+            presentConvertedCmykCopyConfirmation(for: destination, profiles: [])
+            return
+        }
+
+        cmykCopyProfilesLoading = true
+        let loader = LivePsdCmykProfileCatalogLoader()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try loader.loadCatalog() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.cmykCopyProfilesLoading = false
+                // Recheck on the main actor: the window may have closed or
+                // the document stopped accepting the command meanwhile, and
+                // then nothing is presented at all.
+                guard let window = self.window, window.attachedSheet == nil,
+                      !self.closeStarted, !self.previewBusy,
+                      self.imageDocument.cmykCopyHandler != nil,
+                      !self.imageDocument.isClosing else { return }
+                guard self.imageDocument.cmykCopyRefusal(destination) == nil else { return }
+                switch result {
+                case .success(let profiles):
+                    if profiles.isEmpty {
+                        self.showStatusError(PsdCmykProfileCatalog.emptyMessage)
+                        return
+                    }
+                    self.presentConvertedCmykCopyConfirmation(for: destination, profiles: profiles)
+                case .failure:
+                    self.showStatusError("\(PsdCmykProfileCatalog.failedPrefix) \(PsdCmykProfileCatalog.installMessage)")
+                }
+            }
+        }
+    }
+
+    /// The converted-copy sheet's accessory: an installed-profile popup
+    /// for CMYK output (`profileNames` non-nil) plus a precision popup
+    /// defaulting to the source's precision class. Internal for the
+    /// layout tests.
+    static func convertedCopyAccessory(profileNames: [String]?,
+                                       precision: EngineSession.ColorComponent)
+        -> (view: NSView, profilePopup: NSPopUpButton?, precisionPopup: NSPopUpButton) {
+        let accessory = NSStackView()
+        accessory.orientation = .vertical
+        accessory.alignment = .leading
+        accessory.spacing = 8
+        accessory.edgeInsets = NSEdgeInsets(top: 8, left: 0, bottom: 0, right: 0)
+        var profilePopup: NSPopUpButton?
+        if let profileNames {
+            let popup = NSPopUpButton()
+            popup.addItems(withTitles: profileNames)
+            let row = NSStackView(views: [NSTextField(labelWithString: "CMYK profile"), popup])
+            row.spacing = 8
+            accessory.addArrangedSubview(row)
+            profilePopup = popup
+        }
+        let precisionPopup = NSPopUpButton()
+        precisionPopup.addItems(withTitles: ["8-bit", "16-bit", "32-bit float"])
+        precisionPopup.selectItem(at: precision == .u8 ? 0 : precision == .u16 ? 1 : 2)
+        let precisionRow = NSStackView(views: [NSTextField(labelWithString: "Precision"), precisionPopup])
+        precisionRow.spacing = 8
+        accessory.addArrangedSubview(precisionRow)
+        // NSAlert keeps the accessory at its own frame size, so without
+        // this the popups lay out zero-sized and the sheet shows none.
+        accessory.setFrameSize(accessory.fittingSize)
+        return (accessory, profilePopup, precisionPopup)
+    }
+
+    /// Builds and shows the converted-copy confirmation for a destination,
+    /// carrying the loaded CMYK profiles for the CMYK direction.
+    private func presentConvertedCmykCopyConfirmation(for destination: EngineSession.CmykCopyDestination,
+                                                     profiles: [PsdCmykProfileCatalogEntry]) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy else { return }
+        let alert = NSAlert()
+        alert.messageText = destination == .cmyk ? "Create CMYK Copy" : "Create RGB Copy"
+        alert.informativeText = destination == .cmyk
+            ? "Creates a separate CMYK document from the full visible canvas using the chosen profile, relative colorimetric with black-point compensation. The original keeps its layers and edits. The canvas must be opaque and use sRGB; other metadata is not copied."
+            : "Creates a separate, opaque RGB document from all four ink channels using the document's profile, relative colorimetric with black-point compensation. The full canvas is copied regardless of the selection. The original remains open; other metadata is not copied."
+
+        let form = Self.convertedCopyAccessory(profileNames: destination == .cmyk
+                                                   ? profiles.map { $0.profile.displayName } : nil,
+                                               precision: imageDocument.colorInfo.component)
+        let profilePopup = form.profilePopup
+        let precisionPopup = form.precisionPopup
+        alert.accessoryView = form.view
+
+        alert.addButton(withTitle: "Create Copy")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn,
+                  !self.closeStarted, !self.previewBusy, !self.imageDocument.isClosing else { return }
+            let component: EngineSession.ColorComponent = precisionPopup.indexOfSelectedItem == 0
+                ? .u8 : precisionPopup.indexOfSelectedItem == 1 ? .u16 : .float
+            let index = profilePopup?.indexOfSelectedItem ?? -1
+            let profile = index >= 0 && index < profiles.count ? profiles[index].profile.iccData : nil
+            self.imageDocument.newCmykCopy(destination, component: component, profile: profile)
+        }
+    }
+
+    /// The Trap sheet's accessory: the width field and its unit label.
+    /// Internal for the layout tests.
+    static func trapWidthAccessory() -> (view: NSView, field: NSTextField) {
+        let field = NSTextField(string: "1")
+        field.setAccessibilityLabel("Width")
+        // A stack view sizes its views from constraints, and NSAlert keeps
+        // the accessory at its own frame size: without both, the field
+        // lays out zero-wide and the sheet shows no field.
+        field.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        let row = NSStackView(views: [field, NSTextField(labelWithString: "pixels")])
+        row.spacing = 6
+        row.setFrameSize(row.fittingSize)
+        return (row, field)
+    }
+
+    /// Image ▸ Trap…: asks for the trap width (1 ... 16 whole pixels),
+    /// then runs the CMYK trap as one undo step. OK is enabled only while
+    /// the field holds a whole number inside the range.
+    @objc func trap(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy else { return }
+        if let reason = imageDocument.trapRefusal() { showStatusError(reason); return }
+        let alert = NSAlert()
+        alert.messageText = "Trap"
+        alert.informativeText = "Spreads the lighter cyan, magenta and yellow inks under darker neighboring ink to hide small plate misregistration. Black never changes."
+        let (row, field) = Self.trapWidthAccessory()
+        alert.accessoryView = row
+        alert.addButton(withTitle: "Trap")
+        alert.addButton(withTitle: "Cancel")
+        let gate = IntegerFieldGate(field: field, button: alert.buttons[0], range: 1...16)
+        trapWidthGate = gate
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            self.trapWidthGate = nil
+            guard response == .alertFirstButtonReturn,
+                  !self.closeStarted, !self.imageDocument.isClosing,
+                  let width = Int32(field.stringValue), (1...16).contains(width) else { return }
+            self.imageDocument.trap(width: width)
         }
     }
 
@@ -907,6 +1156,26 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         canvas.showsGuides = guidesViewState.showsGuides
         canvas.needsDisplay = true
         if let item = sender as? NSMenuItem { item.state = guidesViewState.menuState }
+    }
+
+    /// View ▸ Lock Guides: flips this window's cached lock. Pure view
+    /// state; a locked guide is simply not grabbed by the Move tool, which
+    /// then moves the layer as usual.
+    @objc func toggleLockGuides(_ sender: Any?) {
+        guard !imageDocument.isClosing else { return }
+        canvas.guideDrag.cancel()
+        guidesViewState.toggleLock()
+        canvas.locksGuides = guidesViewState.locksGuides
+        if let item = sender as? NSMenuItem { item.state = guidesViewState.lockMenuState }
+    }
+
+    /// View ▸ Clear Guides: one undoable edit, refused by Lock Guides.
+    @objc func clearGuides(_ sender: Any?) {
+        guard !closeStarted, !previewBusy,
+              GuidesSheetLogic.canClear(guideCount: imageDocument.guides.count,
+                                        locksGuides: guidesViewState.locksGuides) else { return }
+        canvas.guideDrag.cancel()
+        imageDocument.clearGuides()
     }
 
     // MARK: Grid
@@ -985,6 +1254,14 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         scrollView.tile()
         invalidateRulers()
         if let item = sender as? NSMenuItem { item.state = rulerViewState.menuState }
+    }
+
+    /// View ▸ Ruler Units and either ruler's context menu. One preference:
+    /// every open window follows it.
+    @objc func chooseRulerUnit(_ sender: Any?) {
+        guard !imageDocument.isClosing, let item = sender as? NSMenuItem,
+              let unit = RulerUnit(tag: item.tag) else { return }
+        preferences.rulerUnit = unit
 
     }
 
@@ -1070,7 +1347,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// A catalog item in a Filter category: opens its generic form.
     @objc func runNativeFilter(_ sender: Any?) {
         guard let command = (sender as? NSMenuItem)?.representedObject as? NativeFilterCommand else { return }
-        openNativeFilter(command.operation)
+        openNativeFilter(command.operation, asFilter: command.countsAsFilter)
     }
 
     /// Opens the operation's form after committing in-flight edits, so
@@ -1078,7 +1355,14 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// load off the main queue through the catalog; the shared preview
     /// start then queues the session's begin and initial reads behind
     /// pending input, and the panel builds when they land.
-    func openNativeFilter(_ operation: EngineSession.FilterOperation) {
+    ///
+    /// `asFilter` is true only when the apply came from the Filter menu:
+    /// an Image ▸ Adjust apply of the same operation is an adjustment and
+    /// never becomes Last Filter. `preset` writes committed settings into
+    /// the new session before its values are read, so Last Filter
+    /// Settings reopens the editor at what Apply committed.
+    func openNativeFilter(_ operation: EngineSession.FilterOperation,
+                          asFilter: Bool = true, preset: CommittedFilterSettings? = nil) {
         if imageDocument.colorInfo.mode == .lab {
             if operation.name == "gimp:curves" { openLabAdjustment(.curves) }
             else if operation.name == "gimp:levels" { openLabAdjustment(.levels) }
@@ -1095,22 +1379,37 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             performInkEdit(.invert)
             return
         }
+        if operation.name == ReplaceColorPanel.operation {
+            // Replace Color and Color Range both take the canvas eyedropper.
+            guard colorRangePanel == nil else { return }
+            if let reason = imageDocument.replaceColorRefusal() {
+                imageDocument.onError?(reason)
+                return
+            }
+        }
         guard !previewBusy, !imageDocument.isClosing, !PlugInCommands.isRunning, !EngineActivity.shared.isBusy,
               !imageDocument.isSavingForClose, !imageDocument.isTransferringClipboard else { return }
+        /// What an Apply records for Last Filter; nil when the entry was
+        /// an adjustment (Image ▸ Adjust) rather than a Filter-menu apply.
+        let spec: (LastFilterSpec.Capture) -> LastFilterSpec? = { capture in
+            asFilter ? LastFilterSpec(title: NativeFilterMenuLayout.displayTitle(operation),
+                                      variant: nil, isRepeatable: true, capture: capture) : nil
+        }
         if operation.name == SourceFilterOperation.oilify.rawValue {
             guard imageDocument.session.supportsOilifySources, NativeFilterMenuLayout.usesSourceChooser(operation) else {
                 statusBar.message = "Oilify is not available in this image engine."
                 return
             }
-            return openFilterSourceChooser(operation)
+            return openFilterSourceChooser(operation, preset: preset)
         }
         if NativeFilterMenuLayout.usesSourceChooser(operation) {
-            return openFilterSourceChooser(operation)
+            return openFilterSourceChooser(operation, preset: preset)
         }
         if NativeFilterMenuLayout.usesCurvesEditor(operation) {
             endPendingEdits()
             startPreview(title: operation.title, begin: { [imageDocument] reply in
-                imageDocument.beginFilterPreview(operation: operation.name, properties: [], completion: reply)
+                imageDocument.beginFilterPreview(operation: operation.name, properties: [],
+                                                 preset: preset, lastFilter: spec(.whole), completion: reply)
             }) { [imageDocument] start in
                 guard let settings = start.curves else { return nil }
                 return CurvesPanel(document: imageDocument, filter: start.filter, settings: settings)
@@ -1120,7 +1419,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         if NativeFilterMenuLayout.usesLevelsEditor(operation) {
             endPendingEdits()
             startPreview(title: operation.title, begin: { [imageDocument] reply in
-                imageDocument.beginFilterPreview(operation: operation.name, properties: [], completion: reply)
+                imageDocument.beginFilterPreview(operation: operation.name, properties: [],
+                                                 preset: preset, lastFilter: spec(.whole), completion: reply)
             }) { [imageDocument] start in
                 guard let settings = start.levels else { return nil }
                 return LevelsPanel(document: imageDocument, filter: start.filter, settings: settings)
@@ -1130,7 +1430,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         if NativeFilterMenuLayout.usesHueSaturationEditor(operation) {
             endPendingEdits()
             startPreview(title: operation.title, begin: { [imageDocument] reply in
-                imageDocument.beginFilterPreview(operation: operation.name, properties: [], completion: reply)
+                imageDocument.beginFilterPreview(operation: operation.name, properties: [],
+                                                 preset: preset, lastFilter: spec(.whole), completion: reply)
             }) { [imageDocument] start in
                 guard let settings = start.hueSaturation else { return nil }
                 return HueSaturationPanel(document: imageDocument, filter: start.filter, settings: settings)
@@ -1140,7 +1441,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         if NativeFilterMenuLayout.usesColorBalanceEditor(operation) {
             endPendingEdits()
             startPreview(title: operation.title, begin: { [imageDocument] reply in
-                imageDocument.beginFilterPreview(operation: operation.name, properties: [], completion: reply)
+                imageDocument.beginFilterPreview(operation: operation.name, properties: [],
+                                                 preset: preset, lastFilter: spec(.whole), completion: reply)
             }) { [imageDocument] start in
                 guard let settings = start.colorBalance else { return nil }
                 return ColorBalancePanel(document: imageDocument, filter: start.filter, settings: settings)
@@ -1149,7 +1451,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         if NativeFilterMenuLayout.usesBrightnessContrastEditor(operation) {
             endPendingEdits()
-            startFilterPreview(title: operation.title, operation: operation.name) { [imageDocument] filter, values in
+            startFilterPreview(title: operation.title, operation: operation.name,
+                               preset: preset, lastFilter: spec(.whole)) { [imageDocument] filter, values in
                 BrightnessContrastPanel(document: imageDocument, filter: filter, initialValues: values)
             }
             return
@@ -1175,22 +1478,26 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                 self.statusBar.message = "Apply or cancel the current filter first."
                 return
             }
+            let lastFilter = spec(.names(properties.filter { $0.kind.isEditable }.map(\.name)))
             self.startFilterPreview(title: operation.title, operation: operation.name,
-                                    properties: properties) { [imageDocument] filter, values in
+                                    properties: properties, preset: preset,
+                                    lastFilter: lastFilter) { [imageDocument] filter, values in
                 NativeFilterPanel.parameterPanel(document: imageDocument, operation: operation,
-                                                 properties: properties, filter: filter, initialValues: values)
+                                                 properties: properties, filter: filter,
+                                                 initialValues: values, tools: self.canvas.tools)
             }
         }
     }
 
     // MARK: Layer menu
 
-    private func openFilterSourceChooser(_ operation: EngineSession.FilterOperation) {
+    private func openFilterSourceChooser(_ operation: EngineSession.FilterOperation,
+                                         preset: CommittedFilterSettings? = nil) {
         guard let target = imageDocument.activeLayer,
               let sourceOperation = SourceFilterOperation(rawValue: operation.name),
               NativeFilterMenuLayout.usesSourceChooser(operation) else { return }
         if sourceOperation == .displace || sourceOperation == .oilify {
-            return openPairedSourceChooser(operation, sourceOperation: sourceOperation, target: target)
+            return openPairedSourceChooser(operation, sourceOperation: sourceOperation, target: target, preset: preset)
         }
         guard imageDocument.sourceFilterRefusal(target: target) == nil else {
             statusBar.message = imageDocument.sourceFilterRefusal(target: target) ?? "Choose a pixel layer first."
@@ -1235,9 +1542,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                     guard !self.previewBusy, self.imageDocument.sourceFilterRefusal(target: target) == nil else {
                         completion(.failure(ImageDocument.DocumentError.busy)); return
                     }
+                    // A captured source names a drawable of this document,
+                    // so the apply is recorded but Last Filter stays off.
+                    let lastFilter = LastFilterSpec(title: NativeFilterMenuLayout.displayTitle(operation),
+                        variant: nil, isRepeatable: false,
+                        capture: .names(properties.filter { $0.kind.isEditable }.map(\.name)))
                     self.startPreview(title: operation.title, begin: { [imageDocument = self.imageDocument] reply in
                         imageDocument.beginFilterPreview(operation: operation.name, properties: properties,
-                                                         target: target, source: source, completion: reply)
+                                                         target: target, source: source, preset: preset,
+                                                         lastFilter: lastFilter, completion: reply)
                     }, started: completion) { [imageDocument = self.imageDocument] start in
                         NativeFilterPanel(document: imageDocument, operation: operation, properties: properties,
                                           filter: start.filter, initialValues: start.values, mergesPixels: true)
@@ -1264,7 +1577,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Owns its original document, target and explicit map choices. A
     /// parameter-catalog reply never follows the front window or selection.
     private func openPairedSourceChooser(_ operation: EngineSession.FilterOperation,
-                                         sourceOperation: SourceFilterOperation, target: Int32) {
+                                         sourceOperation: SourceFilterOperation, target: Int32,
+                                         preset: CommittedFilterSettings? = nil) {
         guard imageDocument.sourceFilterRefusal(target: target) == nil else {
             statusBar.message = imageDocument.sourceFilterRefusal(target: target) ?? "Choose a pixel layer first."
             return
@@ -1308,13 +1622,20 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                     guard !self.previewBusy, self.imageDocument.sourceFilterRefusal(target: target) == nil else {
                         completion(.failure(ImageDocument.DocumentError.busy)); return
                     }
+                    let lastFilter = LastFilterSpec(title: NativeFilterMenuLayout.displayTitle(operation),
+                        variant: nil, isRepeatable: false,
+                        capture: .names(properties.filter { $0.kind.isEditable }.map(\.name)))
                     self.startPreview(title: operation.title, begin: { [imageDocument = self.imageDocument] reply in
                         if sourceOperation == .oilify {
                             imageDocument.beginOilifyPreview(properties: properties, target: target,
-                                                             radiusSource: first, exponentSource: second, completion: reply)
+                                                             radiusSource: first, exponentSource: second,
+                                                             preset: preset, lastFilter: lastFilter,
+                                                             completion: reply)
                         } else if let first, let second {
                             imageDocument.beginDisplacePreview(properties: properties, target: target,
-                                                               xSource: first, ySource: second, completion: reply)
+                                                               xSource: first, ySource: second,
+                                                               preset: preset, lastFilter: lastFilter,
+                                                               completion: reply)
                         } else {
                             reply(.failure(ImageDocument.DocumentError.busy))
                         }
@@ -1354,8 +1675,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     @objc func sendLayerToBack(_ sender: Any?) { imageDocument.layerCommand(.toBottom) }
     @objc func layerToImageSize(_ sender: Any?) { imageDocument.layerCommand(.fitToImage) }
     @objc func trimLayerToContent(_ sender: Any?) { imageDocument.layerCommand(.trimToContent) }
+    @objc func defringe(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil else { return }
+        DefringeForm.present(in: imageDocument, on: window)
+    }
+    @objc func removeBlackMatte(_ sender: Any?) { imageDocument.applyMatting(.removeBlackMatte, width: 0) }
+    @objc func removeWhiteMatte(_ sender: Any?) { imageDocument.applyMatting(.removeWhiteMatte, width: 0) }
+    @objc func groupWithPrevious(_ sender: Any?) { imageDocument.clippingEdit(.groupWithPrevious) }
+    @objc func ungroup(_ sender: Any?) { imageDocument.clippingEdit(.ungroup) }
+    @objc func mergeGroup(_ sender: Any?) { imageDocument.clippingEdit(.mergeGroup) }
     @objc func mergeDown(_ sender: Any?) { imageDocument.layerCommand(.mergeDown) }
     @objc func flattenImage(_ sender: Any?) { imageDocument.layerCommand(.flatten) }
+    @objc func mergeVisible(_ sender: Any?) { imageDocument.mergeVisible() }
 
     /// Layer ▸ New Layer Group.
     @objc func newLayerGroup(_ sender: Any?) { imageDocument.createGroup() }
@@ -1526,6 +1857,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         // Layer Properties is a single-layer command; under a
         // multi-selection it refuses instead of editing the primary alone.
         guard !imageDocument.refuseSingleLayerCommand("Layer Properties") else { return }
+        let labIdentity = imageDocument.labLayerIdentities[id]
         let name = NSTextField(string: layer.name)
         let mode = NSPopUpButton(frame: .zero, pullsDown: false)
         mode.addItems(withTitles: Self.blendModes)
@@ -1552,7 +1884,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             if name.stringValue != layer.name, !name.stringValue.isEmpty { change.name = name.stringValue }
             if let title = mode.titleOfSelectedItem, title != layer.mode { change.mode = title }
             if (visible.state == .on) != layer.isVisible { change.isVisible = visible.state == .on }
-            if change != EngineSession.LayerChange() { self.imageDocument.changeLayer(id, change) }
+            if change != EngineSession.LayerChange() { self.imageDocument.changeLayer(id, change, labIdentity: labIdentity) }
         }
     }
 
@@ -1628,6 +1960,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         ColorForms.presentInformation(for: imageDocument, on: window)
     }
 
+    /// Image ▸ Histogram…: a read-only sheet of the active layer, mask or
+    /// channel's histogram, weighted by the selection.
+    @objc func showHistogram(_ sender: Any?) {
+        guard let window else { return }
+        if let reason = imageDocument.histogramRefusal {
+            statusBar.message = reason
+            NSSound.beep()
+            return
+        }
+        HistogramSheet.present(for: imageDocument, on: window)
+    }
+
     /// Image ▸ Color Profile ▸ Assign…: the shared profile form in its
     /// assign kind, seeded from the cached color state.
     @objc func assignColorProfile(_ sender: Any?) {
@@ -1652,6 +1996,38 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     @objc func rotateImage180(_ sender: Any?) { imageDocument.transformImage(.rotate180) }
     @objc func flipImageHorizontally(_ sender: Any?) { imageDocument.transformImage(.flipHorizontal) }
     @objc func flipImageVertically(_ sender: Any?) { imageDocument.transformImage(.flipVertical) }
+
+    /// Layer ▸ Align and Layer ▸ Distribute; the item's tag is the
+    /// alignment.
+    @objc func alignLayersFromMenu(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem,
+              let alignment = EngineSession.LayerAlignment(rawValue: UInt32(item.tag)) else { return }
+        imageDocument.alignLayers(alignment)
+    }
+
+    /// Image ▸ Rotate ▸ Arbitrary…: Photoshop's angle and direction sheet.
+    /// The canvas grows to fit; the background's new corners take the
+    /// background color.
+    @objc func rotateImageArbitrary(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy else { return }
+        endPendingEdits()
+        let form = ArbitraryRotationForm()
+        let alert = NSAlert()
+        alert.messageText = "Rotate Canvas"
+        alert.informativeText = "Enter an angle up to 359.99°."
+        alert.accessoryView = form.view
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = form.angle
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            guard let degrees = form.clockwiseDegrees else {
+                self.imageDocument.onError?("Enter a nonzero angle between -359.99° and 359.99°.")
+                return
+            }
+            self.imageDocument.rotateCanvas(degrees: degrees, fill: ToolState.shared.background)
+        }
+    }
     @objc func setTransformModeFromMenu(_ sender: Any?) {
         guard let item = sender as? NSMenuItem,
               item.action == #selector(setTransformModeFromMenu(_:)),
@@ -1667,27 +2043,63 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     @objc func flipLayerHorizontally(_ sender: Any?) { imageDocument.transformActiveLayer(.flipHorizontal) }
     @objc func flipLayerVertically(_ sender: Any?) { imageDocument.transformActiveLayer(.flipVertical) }
 
+    /// Image Size offers Photoshop's resampling choice when the adapter
+    /// can honor it; older adapters keep the engine's preferred method.
+    /// An adapter with the resolution slots gets the full sheet: pixels,
+    /// print size, resolution and the Resample choice.
     @objc func imageSize(_ sender: Any?) {
-        askSize("Image Size", constrain: true) { [weak self] width, height in
-            self?.imageDocument.scale(toWidth: width, height: height)
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy else { return }
+        endPendingEdits()
+        guard imageDocument.session.supportsImageResolution, imageDocument.resolution != nil else {
+            return askSizeFallback()
+        }
+        if let reason = imageDocument.imageSizeRefusal {
+            statusBar.message = reason
+            NSSound.beep()
+            return
+        }
+        ImageSizeForm.present(for: imageDocument, on: window)
+    }
+
+    /// The pixel-only Image Size sheet for adapters without slots 246-248.
+    private func askSizeFallback() {
+        guard imageDocument.session.supportsScaleInterpolation else {
+            return askSize("Image Size", constrain: true) { [weak self] width, height in
+                self?.imageDocument.scale(toWidth: width, height: height)
+            }
+        }
+        let resample = ImageSizeResampling.popUpButton()
+        askSize("Image Size", constrain: true, extra: ("Resample:", resample)) { [weak self] width, height in
+            guard let interpolation = ImageSizeResampling.interpolation(of: resample) else { return }
+            self?.imageDocument.scale(toWidth: width, height: height, interpolation: interpolation)
         }
     }
 
-    /// The canvas grows or shrinks around the image's center; the new area
-    /// takes the background color, as in classic editors.
+    /// The canvas grows or shrinks away from the chosen anchor (the center
+    /// by default); the new area takes the background color, as in classic
+    /// editors.
     @objc func canvasSize(_ sender: Any?) {
-        askSize("Canvas Size", constrain: false) { [weak self] width, height in
-            guard let self else { return }
-            let info = self.imageDocument.info
-            let offset = CGPoint(x: ((width - info.width) / 2), y: ((height - info.height) / 2))
-            self.imageDocument.resizeCanvas(width: width, height: height, offset: offset,
-                                            fill: ToolState.shared.background)
+        let picker = CanvasAnchorPicker()
+        askSize("Canvas Size", constrain: false, extra: ("Anchor:", picker)) { [weak self] width, height in
+            self?.resizeCanvas(width: width, height: height, anchor: picker.anchor)
         }
+    }
+
+    /// Applies an accepted Canvas Size sheet: the image keeps its place at
+    /// `anchor` within the new `width` × `height` canvas.
+    func resizeCanvas(width: Int, height: Int, anchor: CanvasAnchor) {
+        let info = imageDocument.info
+        let offset = anchor.offset(from: (info.width, info.height), to: (width, height))
+        imageDocument.resizeCanvas(width: width, height: height, offset: offset,
+                                   fill: ToolState.shared.background)
     }
 
     /// A sheet asking for a width and height in pixels; with `constrain`
-    /// the proportions stay linked until the box is unchecked.
-    private func askSize(_ title: String, constrain: Bool, _ apply: @escaping (Int, Int) -> Void) {
+    /// the proportions stay linked until the box is unchecked. An `extra`
+    /// labeled control (the Canvas Size anchor or the Image Size resampling
+    /// method) adds its row below the size fields.
+    private func askSize(_ title: String, constrain: Bool, extra: (label: String, view: NSView)? = nil,
+                         _ apply: @escaping (Int, Int) -> Void) {
         guard let window else { return }
         let info = imageDocument.info
         let width = NSTextField(string: String(info.width))
@@ -1695,14 +2107,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         let link = NSButton(checkboxWithTitle: "Constrain proportions", target: nil, action: nil)
         link.state = constrain ? .on : .off
         let linker = ProportionLinker(width: width, height: height, ratio: Double(info.width) / Double(info.height), link: link)
-        let grid = NSGridView(views: [
+        var rows: [[NSView]] = [
             [NSTextField(labelWithString: "Width (px):"), width],
             [NSTextField(labelWithString: "Height (px):"), height],
             [NSGridCell.emptyContentView, link],
-        ])
+        ]
+        if let extra { rows.append([NSTextField(labelWithString: extra.label), extra.view]) }
+        let grid = NSGridView(views: rows)
         grid.column(at: 0).xPlacement = .trailing
+        if extra != nil { grid.row(at: grid.numberOfRows - 1).yPlacement = .top }
         width.widthAnchor.constraint(equalToConstant: 90).isActive = true
-        grid.frame = NSRect(x: 0, y: 0, width: 260, height: 80)
+        let extraHeight = extra.map { max($0.view.fittingSize.height, 22) + 10 } ?? 0
+        grid.frame = NSRect(x: 0, y: 0, width: 260, height: 80 + extraHeight)
 
         let alert = NSAlert()
         alert.messageText = title
@@ -1734,6 +2150,177 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     @objc func shrinkSelection(_ sender: Any?) { askRadius("Shrink Selection", .shrink, default: 1) }
     @objc func borderSelection(_ sender: Any?) { askRadius("Border Selection", .border, default: 5) }
 
+    /// Select ▸ Smooth…: asks for Photoshop's sample radius (1 ... 100
+    /// whole pixels), then smooths the selection as one undo step.
+    @objc func smoothSelection(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil else { return }
+        if let reason = imageDocument.smoothSelectionRefusal {
+            statusBar.message = reason
+            NSSound.beep()
+            return
+        }
+        let maximum = EngineSession.selectionSmoothMaxRadius
+        let alert = NSAlert()
+        alert.messageText = "Smooth Selection"
+        alert.informativeText = "Sample radius in pixels (1 to \(maximum)):"
+        let field = NSTextField(string: "2")
+        field.frame = NSRect(x: 0, y: 0, width: 80, height: 22)
+        field.setAccessibilityLabel("Sample Radius")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            guard let radius = Self.smoothRadius(field.stringValue) else {
+                self.statusBar.message = "Enter a whole number of pixels from 1 to \(maximum)."
+                NSSound.beep()
+                return
+            }
+            self.imageDocument.smoothSelection(radius: radius)
+        }
+    }
+
+    /// Select ▸ Similar: adds every pixel whose color lies within the
+    /// Magic Wand's Threshold of the colors already selected, as
+    /// Photoshop does with its Magic Wand tolerance. Antialiasing and
+    /// Sample merged come from the wand's options too.
+    @objc func selectSimilar(_ sender: Any?) {
+        if let reason = imageDocument.selectSimilarRefusal {
+            statusBar.message = reason
+            NSSound.beep()
+            return
+        }
+        let options = Self.similarOptions(ToolState.shared.selectOptions)
+        let threshold = Int((options.threshold * 255).rounded())
+        imageDocument.selectSimilar(options: options) { [weak self] result in
+            guard let self, case .success = result else { return }
+            self.statusBar.message = "Added similar colors (Magic Wand threshold \(threshold))"
+        }
+    }
+
+    /// The wand settings Similar uses: threshold, antialiasing and sample
+    /// merged; the result always adds to the selection, unfeathered.
+    nonisolated static func similarOptions(_ wand: EngineSession.SelectOptions) -> EngineSession.SelectOptions {
+        var options = EngineSession.SelectOptions()
+        options.operation = .add
+        options.threshold = wand.threshold
+        options.antialias = wand.antialias
+        options.sampleMerged = wand.sampleMerged
+        options.contiguous = false
+        return options
+    }
+
+    static let similarHint = "Uses the Magic Wand's Threshold, Antialiasing and Sample merged options."
+
+    // MARK: Image Adjust
+
+    @objc func autoLevels(_ sender: Any?) { applyAdjustment(.autoLevels) }
+    @objc func desaturate(_ sender: Any?) { applyAdjustment(.desaturate) }
+    @objc func equalize(_ sender: Any?) { applyAdjustment(.equalize) }
+
+    /// Image ▸ Adjust ▸ Variations…: opens the sheet on this document's
+    /// window. The menu validation already read the cached refusal; the
+    /// sheet applies one queued command on OK only.
+    @objc func variations(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy,
+              !imageDocument.isClosing, !imageDocument.isSavingForClose,
+              let layer = imageDocument.activeLayer else { return }
+        if let reason = imageDocument.variationsRefusal() {
+            statusBar.message = reason
+            NSSound.beep()
+            return
+        }
+        endPendingEdits()
+        let form = VariationsForm()
+        form.attach(to: imageDocument, layer: layer)
+        variationsForm = form
+        form.present(on: window) { [weak self] in
+            self?.variationsForm = nil
+        }
+    }
+
+    /// Select ▸ Color Range…: opens this document's utility panel. The
+    /// panel keeps the canvas clickable for its eyedroppers; other edits
+    /// are refused through the same preview gate a filter panel uses. The
+    /// menu validation already read the cached refusal; OK queues one
+    /// command and closes.
+    @objc func colorRange(_ sender: Any?) {
+        // The menu's own checks, plus the preview gate itself: the panel
+        // takes the gate only when nothing else holds it, so its close can
+        // release it.
+        guard let window, !closeStarted, colorRangePanel == nil, !previewBusy,
+              !imageDocument.isClosing, !imageDocument.isSavingForClose,
+              !imageDocument.filterPreviewIsOpen,
+              imageDocument.colorRangeRefusal() == nil else { return }
+        endPendingEdits()
+        let panel = ColorRangePanel(document: imageDocument, tools: canvas.tools)
+        panel.onClose = { [weak self, weak panel] in
+            guard let self, let panel, self.colorRangePanel === panel else { return }
+            self.colorRangePanel = nil
+            self.imageDocument.filterPreviewIsOpen = false
+        }
+        colorRangePanel = panel
+        imageDocument.filterPreviewIsOpen = true
+        panel.showWindow(nil)
+        stateDidChange()
+    }
+    /// Image ▸ Blend With Image…: opens this document's utility panel.
+    /// The panel keeps this document's canvas for other work; edits are
+    /// refused through the same preview gate a filter panel uses, so no
+    /// second blend panel or Color Range panel can open meanwhile. The menu
+    /// validation already read the cached refusal; OK queues one command and
+    /// closes.
+    @objc func blendWithImage(_ sender: Any?) {
+        guard let window, !closeStarted, !previewBusy, colorRangePanel == nil, blendImagePanel == nil,
+              blendChannelsPanel == nil, imageDocument.blendImageRefusal() == nil else { return }
+        endPendingEdits()
+        let panel = BlendImagePanel(document: imageDocument)
+        panel.onClose = { [weak self, weak panel] in
+            guard let self, let panel, self.blendImagePanel === panel else { return }
+            self.blendImagePanel = nil
+            self.imageDocument.filterPreviewIsOpen = false
+        }
+        blendImagePanel = panel
+        imageDocument.filterPreviewIsOpen = true
+        panel.showWindow(nil)
+        stateDidChange()
+    }
+
+    /// Image ▸ Blend Channels…: opens this document's utility panel with
+    /// the same single-panel and preview-gate guards as Blend With Image.
+    @objc func blendChannels(_ sender: Any?) {
+        guard let window, !closeStarted, !previewBusy, colorRangePanel == nil, blendImagePanel == nil,
+              blendChannelsPanel == nil, imageDocument.blendChannelsRefusal() == nil else { return }
+        endPendingEdits()
+        let panel = BlendChannelsPanel(document: imageDocument)
+        panel.onClose = { [weak self, weak panel] in
+            guard let self, let panel, self.blendChannelsPanel === panel else { return }
+            self.blendChannelsPanel = nil
+            self.imageDocument.filterPreviewIsOpen = false
+        }
+        blendChannelsPanel = panel
+        imageDocument.filterPreviewIsOpen = true
+        panel.showWindow(nil)
+        stateDidChange()
+    }
+    @objc func addTransparency(_ sender: Any?) { applyAdjustment(.addAlpha) }
+    @objc func removeTransparency(_ sender: Any?) { applyAdjustment(.removeAlpha) }
+
+    /// Runs a one-click adjustment on the active paint target. Remove
+    /// Transparency composites on the tool background color, passed
+    /// explicitly; the other commands ignore it.
+    private func applyAdjustment(_ adjustment: EngineSession.Adjustment) {
+        imageDocument.applyAdjustment(adjustment, background: ToolState.shared.background) { _ in }
+    }
+
+    /// A Smooth radius typed into the sheet: a whole number 1 ... 100.
+    nonisolated static func smoothRadius(_ text: String) -> Int? {
+        guard let value = Int(text.trimmingCharacters(in: .whitespaces)),
+              (1...EngineSession.selectionSmoothMaxRadius).contains(value) else { return nil }
+        return value
+    }
+
     /// A small sheet asking for a radius in pixels.
     private func askRadius(_ title: String, _ command: EngineSession.SelectCommand, default value: Double) {
         guard let window else { return }
@@ -1760,13 +2347,135 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     @objc func repeatLastFilter(_ sender: Any?) {
-        guard let last = PlugInCommands.last else { return }
-        run(last, mode: .withLastValues)
+        guard let last = FilterCommands.last else { return }
+        switch last {
+        case .plugIn(let procedure): run(procedure, mode: .withLastValues)
+        case .native(let applied): repeatNativeFilter(applied)
+        }
+    }
+
+    /// Filter ▸ Last Filter on a native apply: reruns the operation with
+    /// its committed settings on the current target, with no editor, as
+    /// one undo step through the usual preview begin and commit.
+    private func repeatNativeFilter(_ applied: AppliedNativeFilter) {
+        guard applied.isRepeatable, let settings = applied.settings, !closeStarted,
+              !previewBusy, !imageDocument.isClosing, !imageDocument.filterPreviewIsOpen,
+              !PlugInCommands.isRunning, !EngineActivity.shared.isBusy,
+              !imageDocument.isSavingForClose, !imageDocument.isTransferringClipboard else { return }
+        // Replace Color keeps its own target policy (RGB only) on a repeat,
+        // as its menu item does.
+        if applied.operation == ReplaceColorPanel.operation,
+           let reason = imageDocument.replaceColorRefusal() {
+            statusBar.message = "\(applied.title): \(reason)"
+            return
+        }
+        endPendingEdits()
+        // No panel reads FilterStart.values on a repeat, so the begin
+        // fetches no property list. The pending marks mirror startPreview,
+        // request generation included: other filters and edits refuse
+        // until the commit lands, and Escape or close still unwinds a
+        // begun session instead of committing it.
+        previewRequest += 1
+        let request = previewRequest
+        previewStartIsPending = true
+        imageDocument.filterPreviewIsOpen = true
+        imageDocument.beginFilterPreview(operation: applied.operation, properties: [],
+                                         preset: settings, lastFilter: applied.spec) { [weak self, imageDocument] result in
+            guard let self, self.previewStartIsPending, self.previewRequest == request else {
+                if case .success(let start) = result {
+                    imageDocument.finishFilter(start.filter, commit: false) { _ in }
+                }
+                return
+            }
+            self.previewStartIsPending = false
+            switch result {
+            case .failure(let error):
+                self.imageDocument.filterPreviewIsOpen = false
+                self.statusBar.message = "\(applied.title): \(error)"
+            case .success(let start):
+                self.repeatIsCommitting = true
+                imageDocument.finishFilter(start.filter, commit: true) { [weak self] success in
+                    self?.repeatIsCommitting = false
+                    imageDocument.filterPreviewIsOpen = false
+                    // A refused commit leaves the session open, and a
+                    // repeat has no panel to keep it for: abort it, even
+                    // if the window has gone meanwhile.
+                    if !success {
+                        imageDocument.finishFilter(start.filter, commit: false) { _ in }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Filter ▸ Fade: blends the newest filter Apply with the layer as
+    /// it was, while that Apply is still the newest history step.
+    @objc func fadeLastFilter(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy,
+              let target = imageDocument.fadeTarget else { return }
+        FadeForm.present(in: imageDocument, target: target, on: window)
+    }
+
+    // MARK: Purge
+
+    /// Edit > Purge > Undo: clears this document's undo and redo history.
+    /// The sheet is the only approval; the confirmed work runs off the
+    /// main thread. Cancel changes nothing.
+    @objc func purgeUndo(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, !closeStarted, !previewBusy,
+              !PlugInCommands.isRunning, !EngineActivity.shared.isBusy,
+              !imageDocument.isClosing, !imageDocument.isSavingForClose,
+              !imageDocument.isTransferringClipboard,
+              imageDocument.session.supportsPurge, !imageDocument.recorder.isReplaying,
+              imageDocument.undoInfo.undoCount > 0 || imageDocument.undoInfo.redoCount > 0 else { return }
+        let alert = NSAlert()
+        alert.messageText = "Purge Undo?"
+        alert.informativeText = "This cannot be undone."
+        alert.addButton(withTitle: "Purge")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            self.purgeUndoConfirmed()
+        }
+    }
+
+    /// The confirmed work for Edit > Purge > Undo, without the alert.
+    /// Exposed for the engine smoke test, which checks the menu's Cancel
+    /// separately.
+    func purgeUndoConfirmed() {
+        guard !imageDocument.isClosing else { return }
+        endPendingEdits()
+        runEnginePurge(imageDocument.session, targets: [.undo], image: imageDocument.image) { [weak self] result in
+            if case .failure(let error) = result { self?.showStatusError(error.localizedDescription) }
+        }
     }
 
     @objc func reshowLastFilter(_ sender: Any?) {
-        guard let last = PlugInCommands.last else { return }
-        run(last, mode: .interactive)
+        guard let last = FilterCommands.last else { return }
+        switch last {
+        case .plugIn(let procedure): run(procedure, mode: .interactive)
+        case .native(let applied): reshowNativeFilter(applied)
+        }
+    }
+
+    /// Filter ▸ Last Filter Settings on a native apply: reopens the
+    /// filter's own editor seeded with what Apply committed.
+    private func reshowNativeFilter(_ applied: AppliedNativeFilter) {
+        guard !previewBusy, !imageDocument.isClosing else { return }
+        if applied.operation == GaussianBlurPanel.operation && applied.variant == nil {
+            openGaussianBlur(initialDeviation: applied.gaussianDeviation, preset: applied.settings)
+            return
+        }
+        if applied.operation == RankFilterPanel.operation, let variant = applied.variant,
+           let rank = RankFilterPanel.Rank(variantTitle: variant) {
+            openRankFilter(rank, initialRadius: applied.rankRadius, preset: applied.settings)
+            return
+        }
+        guard let operation = NativeFilterCatalog.shared.operation(named: applied.operation) else {
+            statusBar.message = "\(applied.title) is not available."
+            return
+        }
+        openNativeFilter(operation, preset: applied.settings)
     }
 
     /// Runs a plug-in command on this document, as its menu item does.
@@ -2511,7 +3220,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// The engine independently enforces the same boundary for direct callers.
     private func permitsMultichannelMenu(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(fill(_:)), #selector(deleteBackward(_:)), #selector(clearPixels(_:)):
+        case #selector(fill(_:)), #selector(deleteBackward(_:)), #selector(clearPixels(_:)),
+             #selector(autoLevels(_:)), #selector(desaturate(_:)), #selector(equalize(_:)),
+             #selector(addTransparency(_:)), #selector(removeTransparency(_:)):
             return true
         case #selector(runNativeFilter(_:)):
             let operation = (item.representedObject as? NativeFilterCommand)?.operation.name
@@ -2520,8 +3231,12 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                 (operation == "gimp:curves" && imageDocument.session.supportsInkCurveSnapshots)
         case #selector(exportDocument(_:)), #selector(repeatExport(_:)):
             return supportsNativeCmykPSD
+        case #selector(createConvertedCmykCopy(_:)):
+            return imageDocument.session.supportsCmykCopy
+        case #selector(trap(_:)):
+            return imageDocument.session.supportsTrap
         case #selector(saveDocument(_:)), #selector(saveDocumentAs(_:)), #selector(saveDocumentCopy(_:)),
-             #selector(revertDocument(_:)), #selector(newSnapshot(_:)),
+             #selector(revertDocument(_:)), #selector(newSnapshot(_:)), #selector(duplicateImage(_:)),
              #selector(channelAttributesMenu(_:)), #selector(imageInformation(_:)),
              #selector(selectAll(_:)), #selector(selectNone(_:)), #selector(selectInverse(_:)),
              #selector(sharpenSelection(_:)), #selector(featherSelection(_:)),
@@ -2530,7 +3245,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
              #selector(rotateViewClockwise(_:)), #selector(rotateViewCounterclockwise(_:)),
              #selector(setViewAngle(_:)), #selector(resetViewRotation(_:)),
              #selector(chooseScreenMode(_:)), #selector(cycleScreenMode(_:)),
-             #selector(toggleShowRulers(_:)), #selector(toggleSelectionEdges(_:)),
+             #selector(toggleShowRulers(_:)), #selector(chooseRulerUnit(_:)), #selector(toggleSelectionEdges(_:)),
              #selector(toggleShowGuides(_:)), #selector(toggleShowGrid(_:)),
              #selector(toggleSnapToGuides(_:)), #selector(toggleSnapToGrid(_:)),
              #selector(toggleSnapToCanvas(_:)), #selector(toggleSnapToLayerBounds(_:)):
@@ -2558,14 +3273,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             return imageDocument.session.supportsLabConvertedCopy
         case #selector(selectAll(_:)), #selector(selectNone(_:)), #selector(selectInverse(_:)):
             return imageDocument.session.supportsLabSelections && !imageDocument.strokeIsActive
-        case #selector(fill(_:)),
+        case #selector(fill(_:)), #selector(autoLevels(_:)), #selector(desaturate(_:)), #selector(equalize(_:)),
+             #selector(addTransparency(_:)), #selector(removeTransparency(_:)),
              #selector(saveDocument(_:)), #selector(saveDocumentAs(_:)), #selector(saveDocumentCopy(_:)),
              #selector(revertDocument(_:)), #selector(imageInformation(_:)),
              #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(actualPixels(_:)), #selector(fitImage(_:)),
              #selector(rotateViewClockwise(_:)), #selector(rotateViewCounterclockwise(_:)),
              #selector(setViewAngle(_:)), #selector(resetViewRotation(_:)),
              #selector(chooseScreenMode(_:)), #selector(cycleScreenMode(_:)),
-             #selector(toggleShowRulers(_:)), #selector(toggleSelectionEdges(_:)),
+             #selector(toggleShowRulers(_:)), #selector(chooseRulerUnit(_:)), #selector(toggleSelectionEdges(_:)),
              #selector(toggleShowGuides(_:)), #selector(toggleShowGrid(_:)),
              #selector(toggleSnapToGuides(_:)), #selector(toggleSnapToGrid(_:)),
              #selector(toggleSnapToCanvas(_:)), #selector(toggleSnapToLayerBounds(_:)):
@@ -2575,6 +3291,12 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        // The converted-copy title names the destination, so set it before
+        // any capability or state gate can return early.
+        if menuItem.action == #selector(createConvertedCmykCopy(_:)) {
+            let destination: EngineSession.CmykCopyDestination = imageDocument.colorInfo.mode == .cmyk ? .rgb : .cmyk
+            menuItem.title = destination == .cmyk ? "Create CMYK Copy…" : "Create RGB Copy…"
+        }
         if imageDocument.storage.readOnly || imageDocument.storage.layout == .layeredLab {
             switch menuItem.action {
             case #selector(bringLayerToFront(_:)), #selector(bringLayerForward(_:)),
@@ -2590,13 +3312,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                 guard imageDocument.acceptsLabSelections else { return false }
             case #selector(fill(_:)):
                 guard imageDocument.storage.allowsLabLayerColorFill else { return false }
+            case #selector(createConvertedLabCopy(_:)) where imageDocument.storage.layout == .layeredLab:
+                break
             case #selector(saveDocument(_:)), #selector(saveDocumentAs(_:)), #selector(saveDocumentCopy(_:)),
                  #selector(revertDocument(_:)), #selector(imageInformation(_:)),
                  #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(actualPixels(_:)), #selector(fitImage(_:)),
                  #selector(rotateViewClockwise(_:)), #selector(rotateViewCounterclockwise(_:)),
                  #selector(setViewAngle(_:)), #selector(resetViewRotation(_:)),
                  #selector(chooseScreenMode(_:)), #selector(cycleScreenMode(_:)),
-                 #selector(toggleShowRulers(_:)), #selector(toggleSelectionEdges(_:)),
+                 #selector(toggleShowRulers(_:)), #selector(chooseRulerUnit(_:)), #selector(toggleSelectionEdges(_:)),
                  #selector(toggleShowGuides(_:)), #selector(toggleShowGrid(_:)),
                  #selector(toggleSnapToGuides(_:)), #selector(toggleSnapToGrid(_:)),
                  #selector(toggleSnapToCanvas(_:)), #selector(toggleSnapToLayerBounds(_:)):
@@ -2643,6 +3367,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             case #selector(fill(_:)), #selector(deleteBackward(_:)), #selector(clearPixels(_:)),
                  #selector(runNativeFilter(_:)):
                 let reason = imageDocument.inkEditRefusal(channel: imageDocument.activeChannel ?? 0)
+                menuItem.toolTip = reason
+                return !closeStarted && !previewBusy && window?.attachedSheet == nil && reason == nil
+            case #selector(trap(_:)):
+                let reason = imageDocument.trapRefusal()
                 menuItem.toolTip = reason
                 return !closeStarted && !previewBusy && window?.attachedSheet == nil && reason == nil
             default: break
@@ -2707,6 +3435,35 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             guard let mode = LayerTransformSession.Mode.from(menuTag: menuItem.tag) else { return false }
             menuItem.state = ToolState.shared.current == .transform && canvas.tools.transformPreview?.mode == mode ? .on : .off
             return canvas.tools.transformModeSelectionAllowed
+        case #selector(alignLayersFromMenu(_:)):
+            guard let alignment = EngineSession.LayerAlignment(rawValue: UInt32(menuItem.tag)) else { return false }
+            let reason = imageDocument.alignmentRefusal(alignment)
+            menuItem.toolTip = reason
+            return !editingBlocked && !previewBusy && !imageDocument.targetCommandIsPending && reason == nil
+        case #selector(rotateImageArbitrary(_:)):
+            return !editingBlocked && !previewBusy && imageDocument.canRotateArbitrary
+                && !imageDocument.floatingState.isActive
+        case #selector(groupWithPrevious(_:)), #selector(ungroup(_:)), #selector(mergeGroup(_:)):
+            // The clipping commands carry their own structural refusals;
+            // the tooltip shows why the cached state cannot run one.
+            guard !editingBlocked, !previewBusy else { return false }
+            let command: EngineSession.ClippingCommand
+            switch menuItem.action {
+            case #selector(groupWithPrevious(_:)): command = .groupWithPrevious
+            case #selector(ungroup(_:)): command = .ungroup
+            default: command = .mergeGroup
+            }
+            let reason = imageDocument.clippingRefusal(command)
+            menuItem.toolTip = reason
+            return reason == nil
+        case #selector(mergeVisible(_:)):
+            // The whole stack, not a layer: a multi-selection does not
+            // matter, two visible top-level layers do.
+            let layout = imageDocument.storage.layout
+            return !editingBlocked && !previewBusy && imageDocument.session.supportsMergeVisible
+                && (layout == .ordinary || layout == .legacyUnknown)
+                && !imageDocument.targetCommandIsPending && !imageDocument.floatingState.isActive
+                && imageDocument.visibleTopLevelLayerCount >= 2
         case #selector(mergeDown(_:)),
              #selector(flattenImage(_:)), #selector(bringLayerToFront(_:)), #selector(bringLayerForward(_:)),
              #selector(sendLayerBackward(_:)), #selector(sendLayerToBack(_:)),
@@ -2788,6 +3545,14 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             }
             menuItem.toolTip = nil
             return !editingBlocked && !previewBusy
+        case #selector(layerViaCopy(_:)), #selector(layerViaCut(_:)):
+            // Cached readiness, as Float: a selection, one selected
+            // layer (not a mask or channel), no floating selection, the
+            // mode's lock and source gates, and a capable adapter.
+            let mode: EngineSession.FloatMode = menuItem.action == #selector(layerViaCut(_:)) ? .move : .copy
+            let readiness = imageDocument.layerViaReadiness(mode)
+            menuItem.toolTip = readiness.reason
+            return readiness.allowed && !editingBlocked && !previewBusy
         case #selector(floatSelectedPixels(_:)), #selector(floatACopy(_:)):
             // Cached readiness only — selection present, no active
             // floating selection, one selected layer, not busy/closing/
@@ -2948,6 +3713,84 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             let fixed = ColorForms.precisionIsFixed(mode: imageDocument.colorInfo.mode)
             menuItem.toolTip = fixed ? "Indexed images keep 8-bit non-linear precision." : nil
             return !fixed && !editingBlocked && !previewBusy
+        case #selector(smoothSelection(_:)):
+            let refusal = imageDocument.smoothSelectionRefusal
+            menuItem.toolTip = refusal
+            return refusal == nil && window?.attachedSheet == nil
+        case #selector(autoLevels(_:)), #selector(desaturate(_:)), #selector(equalize(_:)),
+             #selector(addTransparency(_:)), #selector(removeTransparency(_:)):
+            // Cached admission only; the engine revalidates the alpha and
+            // selection states the cache cannot see. The refusal reason
+            // becomes the item’s tool tip.
+            guard let adjustment = EngineSession.Adjustment(rawValue: UInt32(menuItem.tag)) else { return false }
+            let refusal = imageDocument.adjustmentRefusal(adjustment)
+            menuItem.toolTip = refusal
+            return refusal == nil && !editingBlocked && !previewBusy
+        case #selector(variations(_:)):
+            // Cached admission only, like the adjustments above; the engine
+            // revalidates the fresh target, lock and selection states. The
+            // sheet must not stack on another sheet of this window.
+            let refusal = imageDocument.variationsRefusal()
+            menuItem.toolTip = refusal
+            return refusal == nil && !closeStarted && !editingBlocked && !previewBusy
+                && window?.attachedSheet == nil
+        case #selector(defringe(_:)), #selector(removeBlackMatte(_:)), #selector(removeWhiteMatte(_:)):
+            // Cached admission only; the engine revalidates the alpha and
+            // partial-pixel states the cache cannot see. The refusal
+            // reason becomes the item’s tool tip. Defringe also needs the
+            // window free of another sheet for its own sheet.
+            let operation: EngineSession.Matting
+            switch menuItem.action {
+            case #selector(defringe(_:)): operation = .defringe
+            case #selector(removeBlackMatte(_:)): operation = .removeBlackMatte
+            default: operation = .removeWhiteMatte
+            }
+            let refusal = imageDocument.mattingRefusal(operation)
+            menuItem.toolTip = refusal
+            let needsNoSheet = menuItem.action == #selector(defringe(_:))
+            return refusal == nil && !editingBlocked && !previewBusy
+                && (!needsNoSheet || window?.attachedSheet == nil)
+        case #selector(colorRange(_:)):
+            // Cached admission only, like Similar; the engine revalidates
+            // the fresh projection and selection states. The utility panel
+            // keeps this document's canvas for its eyedroppers, so a second
+            // one cannot open while it is up.
+            let refusal = imageDocument.colorRangeRefusal()
+            menuItem.toolTip = refusal
+            return refusal == nil && !closeStarted && !editingBlocked && !previewBusy
+                && colorRangePanel == nil
+        case #selector(blendWithImage(_:)):
+            // Cached admission only; the engine revalidates the source and
+            // target documents. The panel holds this document's preview
+            // gate, so neither blend panel nor Color Range can stack.
+            let refusal = imageDocument.blendImageRefusal()
+            menuItem.toolTip = refusal
+            return refusal == nil && !closeStarted && !editingBlocked && !previewBusy
+                && colorRangePanel == nil && blendImagePanel == nil && blendChannelsPanel == nil
+        case #selector(blendChannels(_:)):
+            let refusal = imageDocument.blendChannelsRefusal()
+            menuItem.toolTip = refusal
+            return refusal == nil && !closeStarted && !editingBlocked && !previewBusy
+                && colorRangePanel == nil && blendImagePanel == nil && blendChannelsPanel == nil
+        case #selector(selectSimilar(_:)):
+            let refusal = imageDocument.selectSimilarRefusal
+            menuItem.toolTip = refusal ?? Self.similarHint
+            return refusal == nil && window?.attachedSheet == nil
+        case #selector(showHistogram(_:)):
+            let refusal = imageDocument.histogramRefusal
+            menuItem.toolTip = refusal
+            return refusal == nil && window?.attachedSheet == nil
+        case #selector(imageSize(_:)):
+            // The resolution-aware sheet needs the resolution slots and an
+            // editable ordinary image; older adapters keep the pixel-only
+            // sheet and its usual gate.
+            if imageDocument.session.supportsImageResolution, imageDocument.resolution != nil {
+                let refusal = imageDocument.imageSizeRefusal
+                menuItem.toolTip = refusal
+                return refusal == nil && !closeStarted && !editingBlocked && !previewBusy
+                    && window?.attachedSheet == nil
+            }
+            return !closeStarted && !editingBlocked && !previewBusy && window?.attachedSheet == nil
         case #selector(imageInformation(_:)):
             // Read-only and cheap: the sheet shows the cached state,
             // so it works wherever another sheet does not already.
@@ -2962,6 +3805,14 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             // wherever navigation is.
             menuItem.state = guidesViewState.menuState
             return !imageDocument.isClosing
+        case #selector(toggleLockGuides(_:)):
+            menuItem.state = guidesViewState.lockMenuState
+            return !imageDocument.isClosing
+        case #selector(clearGuides(_:)):
+            return GuidesSheetLogic.canClear(guideCount: imageDocument.guides.count,
+                                             locksGuides: guidesViewState.locksGuides)
+                && imageDocument.session.supportsClearGuides
+                && !closeStarted && !editingBlocked && !previewBusy
         case #selector(configureGrid(_:)):
             // The sheet seeds only from cached state; it must not stack
             // on another sheet of this window. Grid configuration is
@@ -2999,6 +3850,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                                                      engineIsBusy: EngineActivity.shared.isBusy)
             menuItem.state = rulerCheck.state
             return rulerCheck.enabled
+        case #selector(chooseRulerUnit(_:)):
+            guard let unit = RulerUnit(tag: menuItem.tag) else { return false }
+            menuItem.state = unit == preferences.rulerUnit ? .on : .off
+            return !imageDocument.isClosing
 
 
         case #selector(toggleLayerBoundary(_:)):
@@ -3045,12 +3900,28 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             let reason = imageDocument.labCopyRefusal(destination)
             menuItem.toolTip = reason
             return reason == nil && imageDocument.labCopyHandler != nil && !closeStarted && !editingBlocked && !previewBusy
+        case #selector(createConvertedCmykCopy(_:)):
+            let destination: EngineSession.CmykCopyDestination = imageDocument.colorInfo.mode == .cmyk ? .rgb : .cmyk
+            let reason = imageDocument.cmykCopyRefusal(destination)
+            menuItem.toolTip = reason
+            return reason == nil && imageDocument.cmykCopyHandler != nil && !closeStarted && !editingBlocked && !previewBusy
+        case #selector(trap(_:)):
+            let reason = imageDocument.trapRefusal()
+            menuItem.toolTip = reason
+            return reason == nil && !closeStarted && !editingBlocked && !previewBusy
         case #selector(newSnapshot(_:)):
             // Without an app to adopt the copy there is nothing to run.
             return imageDocument.snapshotHandler != nil && !editingBlocked && !previewBusy
+        case #selector(duplicateImage(_:)):
+            return imageDocument.duplicateHandler != nil && imageDocument.colorInfo.mode != .lab
+                && !editingBlocked && !previewBusy
         case #selector(gaussianBlur(_:)):
             guard !editingBlocked, !previewBusy else { return false }
             return singleLayerItemAllowed(menuItem, action: "Gaussian Blur")
+        case #selector(maximumFilter(_:)), #selector(minimumFilter(_:)):
+            guard !editingBlocked, !previewBusy else { return false }
+            return singleLayerItemAllowed(menuItem, action: menuItem.action == #selector(maximumFilter(_:))
+                                          ? "Maximum" : "Minimum")
         case #selector(runNativeFilter(_:)):
             // Operations without an admitted source contract or dedicated
             // config editor stay disabled with their reason in the title.
@@ -3062,6 +3933,16 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             guard !editingBlocked, !previewBusy, imageDocument.activeLayer != nil else { return false }
             if NativeFilterMenuLayout.usesSourceChooser(command.operation), let target = imageDocument.activeLayer {
                 return imageDocument.sourceFilterRefusal(target: target) == nil
+            }
+            if command.operation.name == ReplaceColorPanel.operation {
+                // The Color Range panel holds the canvas eyedropper.
+                guard colorRangePanel == nil else {
+                    menuItem.toolTip = "Close Color Range first; both use the canvas eyedropper."
+                    return false
+                }
+                let reason = imageDocument.replaceColorRefusal()
+                menuItem.toolTip = reason
+                return reason == nil
             }
             return singleLayerItemAllowed(menuItem, action: command.operation.title)
         case #selector(repeatExport(_:)):
@@ -3090,16 +3971,46 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
             // A plug-in would run on every selected layer: a batch operation.
             return singleLayerItemAllowed(menuItem, action: command.procedure.label)
         case #selector(repeatLastFilter(_:)), #selector(reshowLastFilter(_:)):
-            let base = menuItem.action == #selector(repeatLastFilter(_:)) ? "Last Filter" : "Last Filter Settings…"
-            guard let last = PlugInCommands.last else {
-                menuItem.title = base
+            let isRepeat = menuItem.action == #selector(repeatLastFilter(_:))
+            guard let last = FilterCommands.last else {
+                menuItem.title = isRepeat ? "Last Filter" : "Last Filter Settings…"
                 return false
             }
-            let title = last.label.replacingOccurrences(of: "…", with: "")
-            menuItem.title = menuItem.action == #selector(repeatLastFilter(_:))
-                ? "Last Filter: \(title)" : "Last Filter Settings: \(title)…"
-            guard !editingBlocked && !previewBusy && imageDocument.canRun(last) else { return false }
-            return singleLayerItemAllowed(menuItem, action: last.label)
+            // A filter that cannot safely repeat stays named but disabled,
+            // never falling back to an older apply.
+            menuItem.title = isRepeat ? "Last Filter: \(last.title)" : "Last Filter Settings: \(last.title)…"
+            switch last {
+            case .plugIn(let procedure):
+                guard !editingBlocked && !previewBusy && imageDocument.canRun(procedure) else { return false }
+                return singleLayerItemAllowed(menuItem, action: procedure.label)
+            case .native(let applied):
+                return validateNativeLastFilter(menuItem, applied: applied,
+                                                isRepeat: isRepeat, editingBlocked: editingBlocked)
+            }
+        case #selector(fadeLastFilter(_:)):
+            guard let target = imageDocument.fadeTarget else {
+                menuItem.title = "Fade…"
+                return false
+            }
+            menuItem.title = "Fade \(target.title)…"
+            return !editingBlocked && !previewBusy && window?.attachedSheet == nil
+        case #selector(purgeUndo(_:)):
+            // Cached admission only; the engine revalidates the history
+            // and the busy state. The refusal becomes the tool tip.
+            let reason: String?
+            if !imageDocument.session.supportsPurge {
+                reason = "This image engine cannot purge memory."
+            } else if imageDocument.undoInfo.undoCount == 0 && imageDocument.undoInfo.redoCount == 0 {
+                reason = "There is no undo history to purge."
+            } else if imageDocument.recorder.isReplaying {
+                reason = "Wait for the recording to finish replaying."
+            } else if editingBlocked || previewBusy {
+                reason = "Finish the current operation before purging."
+            } else {
+                reason = nil
+            }
+            menuItem.toolTip = reason
+            return reason == nil
         case #selector(runGlimsPageSetup(_:)):
             // Page setup edits only the document's print info; it just
             // must not compete with another sheet on the same window.
@@ -3109,6 +4020,32 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         default:
             return !editingBlocked
         }
+    }
+
+    /// The cached rules a Last Filter item reuses from the applied
+    /// filter's own menu command: the dedicated panels' checks, or the
+    /// catalog item's support, oilify, target and multi-selection gates.
+    /// Validation makes no engine call.
+    private func validateNativeLastFilter(_ menuItem: NSMenuItem, applied: AppliedNativeFilter,
+                                          isRepeat: Bool, editingBlocked: Bool) -> Bool {
+        guard !editingBlocked, !previewBusy else { return false }
+        if isRepeat { guard applied.isRepeatable, applied.settings != nil else { return false } }
+        if applied.operation == GaussianBlurPanel.operation && applied.variant == nil {
+            return singleLayerItemAllowed(menuItem, action: "Gaussian Blur")
+        }
+        if applied.operation == RankFilterPanel.operation, applied.variant != nil {
+            return singleLayerItemAllowed(menuItem, action: applied.title)
+        }
+        guard let operation = NativeFilterCatalog.shared.operation(named: applied.operation),
+              NativeFilterMenuLayout.supportsParameterEditor(operation)
+                || NativeFilterMenuLayout.usesSourceChooser(operation) else { return false }
+        if operation.name == SourceFilterOperation.oilify.rawValue,
+           !imageDocument.session.supportsOilifySources { return false }
+        guard let target = imageDocument.activeLayer else { return false }
+        if NativeFilterMenuLayout.usesSourceChooser(operation) {
+            return imageDocument.sourceFilterRefusal(target: target) == nil
+        }
+        return singleLayerItemAllowed(menuItem, action: operation.title)
     }
 
     // MARK: Printing
@@ -3377,7 +4314,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         let export = ExportSavePanel(baseName: DocumentFileState.suggestedBaseName(imageDocument.name),
                                      settings: settings,
                                      context: imageDocument.colorInfo.mode == .cmyk
-                                        ? .nativeCmyk(profileName: imageDocument.colorInfo.profileLabel) : .ordinary)
+                                        ? .nativeCmyk(profileName: imageDocument.colorInfo.profileLabel) : .ordinary,
+                                     supportsBitmapPSD: imageDocument.session.supportsBitmapPSD &&
+                                        [.grayscale, .indexed].contains(imageDocument.colorInfo.mode),
+                                     supportsBitmapThresholdPSD: imageDocument.session.supportsBitmapThresholdPSD &&
+                                        imageDocument.colorInfo.mode == .grayscale,
+                                     supportsBitmapDiffusionPSD: imageDocument.session.supportsBitmapDiffusionPSD &&
+                                        imageDocument.colorInfo.mode == .grayscale,
+                                     supportsDuotonePSD: imageDocument.session.supportsDuotonePSD &&
+                                        imageDocument.colorInfo.mode == .grayscale && imageDocument.colorInfo.component == .u8)
         export.panel.directoryURL = imageDocument.fileState.lastExportURL?.deletingLastPathComponent() ?? exportDirectory
         export.panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = export.panel.url, let self,
@@ -3457,7 +4402,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         case .native:
             alert.messageText = "Revert to \u{201C}\(fileName)\u{201D}?"
             alert.informativeText = "All changes to \u{201C}\(imageDocument.name)\u{201D} since it was last saved will be lost, including the undo history."
-        case .imported, .nativeCMYKPSD:
+        case .imported, .nativeCMYKPSD, .photoshopComposite:
             alert.messageText = "Re-import \u{201C}\(fileName)\u{201D}?"
             alert.informativeText = "All changes to \u{201C}\(imageDocument.name)\u{201D} will be lost, including the undo history. The document is imported again from its original file."
         }
@@ -3747,6 +4692,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         metadataSheet = nil
         adjustmentSheet?.invalidate()
 
+        colorRangePanel?.cancel()
+        blendImagePanel?.cancel()
+        blendChannelsPanel?.cancel()
         previewPanel?.cancel()
         if let token = inkPreviewToken { cancelInkAdjustment(token: token) }
         if let token = labPreviewToken { cancelLabAdjustment(token: token) }
@@ -3757,6 +4705,34 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                 self.finishCloseRequest(true)
             }
         }
+    }
+}
+
+/// Keeps an alert's confirm button enabled only while its field holds a
+/// whole number inside an inclusive range. The owning controller retains
+/// the gate for the sheet's lifetime; the field's delegate is weak.
+@MainActor
+private final class IntegerFieldGate: NSObject, NSTextFieldDelegate {
+    private let field: NSTextField
+    private let button: NSButton
+    private let range: ClosedRange<Int32>
+
+    init(field: NSTextField, button: NSButton, range: ClosedRange<Int32>) {
+        self.field = field
+        self.button = button
+        self.range = range
+        super.init()
+        field.delegate = self
+        update()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard notification.object as? NSTextField === field else { return }
+        update()
+    }
+
+    private func update() {
+        button.isEnabled = Int32(field.stringValue).map(range.contains) == true
     }
 }
 

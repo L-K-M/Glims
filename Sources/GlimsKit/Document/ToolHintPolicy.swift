@@ -6,11 +6,27 @@ enum ToolHintPolicy {
     enum Phase: Equatable {
         case idle, dragging, textEditing, transformReady
         case cropReady(width: Int, height: Int)
+        /// A Fixed Target Size crop waiting for Return; `resolution` is
+        /// pixels per inch, nil when the crop keeps the image's own.
+        case cropResizeReady(width: Int, height: Int, resolution: Double?)
+        /// A Polygon Lasso polygon with this many corners waits for more.
+        case polygonOpen(corners: Int)
     }
     enum Refresh: Equatable { case context, afterAction, stateChange }
 
     static func hint(tool: ToolID, phase: Phase, flags: NSEvent.ModifierFlags,
-                     mode: EngineSession.ColorMode = .rgb) -> String {
+                     mode: EngineSession.ColorMode = .rgb,
+                     layout: EngineSession.ImageStorageLayout = .ordinary,
+                     canSampleLayeredLab: Bool = false) -> String {
+        if mode == .lab, layout == .layeredLab, tool == .paintbrush {
+            if phase == .dragging { return "Paint the selected Lab layer; release to finish. Escape cancels the stroke." }
+            if flags.contains(.option) {
+                return canSampleLayeredLab ? "Option-click or drag to sample the foreground color."
+                    : "Release Option to paint the selected Lab layer."
+            }
+            return canSampleLayeredLab ? "Paint the selected Lab layer. Option samples color; [ ] changes size."
+                : "Paint the selected Lab layer; [ ] changes size."
+        }
         if mode == .lab, tool == .paintbrush {
             if phase == .dragging { return "Paint the captured Lab axis; release to finish. Escape cancels the stroke." }
             return flags.contains(.option)
@@ -32,6 +48,10 @@ enum ToolHintPolicy {
         case .transformReady: return "Return applies the transform; Escape cancels it."
         case .cropReady(let width, let height):
             return "Return crops to \(width) × \(height) px; Escape cancels."
+        case .cropResizeReady(let width, let height, let resolution):
+            var message = "Return crops and resamples to \(width) × \(height) px"
+            if let resolution { message += " at \(String(format: "%g", resolution)) ppi" }
+            return message + "; Escape cancels."
         default: break
         }
         if phase == .idle, tool.paintTool != nil, flags.contains(.option) {
@@ -51,6 +71,13 @@ enum ToolHintPolicy {
         case .lasso:
             return phase == .dragging ? "Trace the selection; release to finish. Escape cancels."
                 : selection("freehand area", flags: flags)
+        case .polygonLasso:
+            if case .polygonOpen(let corners) = phase {
+                let next = corners >= 3 ? "Double-click, click the first corner or press Return to close"
+                    : "Click to add corners"
+                return "\(next). Shift keeps 45-degree edges; Delete removes a corner; Escape cancels."
+            }
+            return selection("straight-edged area", flags: flags)
         case .magicWand:
             return phase == .dragging ? "Release, then click to select connected colors." : selection("connected colors", flags: flags)
         case .selectByColor:
@@ -61,7 +88,7 @@ enum ToolHintPolicy {
                 ? "Constrained transform. Release Shift for a free transform."
                 : "Drag transform handles. Shift constrains."
         case .crop: return "Drag the area to keep."
-        case .eyedropper: return "Click or drag to sample the foreground color."
+        case .eyedropper: return "Click or drag to sample the foreground color. Option samples the background color."
         case .text: return "Click to add or edit text."
         case .path:
             if phase == .dragging { return "Drag an anchor or handle. Shift mirrors a dragged handle." }
@@ -78,6 +105,10 @@ enum ToolHintPolicy {
                 : "Option-click sets the \(tool.name.lowercased()) source; drag to paint."
         case .gradient: return "Drag the gradient endpoints; release to apply."
         case .bucketFill: return "Click to fill using the Paint Bucket options."
+        case .line:
+            return phase == .dragging && flags.contains(.shift)
+                ? "Constrained line. Release to draw it."
+                : "Drag to draw a line in the foreground color. Shift keeps 45-degree angles."
         case .hand: return "Drag to pan the view."
         case .zoom:
             return flags.contains(.option) ? "Click to zoom out. Release Option to zoom in."

@@ -24,6 +24,19 @@
 #define GLIMS_TYPE_PROGRESS (glims_progress_get_type ())
 G_DECLARE_FINAL_TYPE (GlimsProgress, glims_progress, GLIMS, PROGRESS, GObject)
 
+/* Preserve GIMP's opaque PSD Duotone metadata for XCF round trips. */
+GlimsStatus glims_duotone_preserve_import (GimpImage *image, char **error);
+
+/* Flat binary Bitmap output from an ordinary image. */
+GlimsStatus glims_image_export_bitmap_psd (GlimsEngine *engine, GlimsImageID image,
+                                           const char *path, char **error);
+GlimsStatus glims_image_export_bitmap_threshold_psd (GlimsEngine *engine, GlimsImageID image,
+                                                     const char *path, uint32_t threshold,
+                                                     char **error);
+GlimsStatus glims_image_export_bitmap_diffusion_psd (GlimsEngine *engine, GlimsImageID image,
+                                                     const char *path, char **error);
+GlimsStatus glims_image_export_duotone_psd (GlimsEngine *engine, GlimsImageID image,
+                                           const char *path, char **error);
 /* Native scalar CMYK output, deliberately separate from RGB-to-CMYK export. */
 GlimsStatus glims_image_export_native_cmyk_psd (GlimsEngine *engine, GlimsImageID image,
                                                const char *path, char **error);
@@ -149,6 +162,7 @@ typedef struct
   GlimsItemSets *item_sets;
   gulong     projection_update_handler;
   gulong     undo_event_handler;
+  gulong     dirty_handler;
   gulong     layers_changed_handler;
   gulong     mask_changed_handler;
   gulong     size_changed_handler;
@@ -222,6 +236,8 @@ GlimsStatus      glims_edit_ready        (GlimsEngine *engine, GlimsOpenImage *o
 GlimsStatus      glims_image_edit_ink    (GlimsEngine *engine, GlimsImageID image,
                                          GlimsItemID channel, uint32_t operation,
                                          double intensity, double opacity, char **error);
+GlimsStatus      glims_image_trap        (GlimsEngine *engine, GlimsImageID image,
+                                         const GlimsTrapSettings *settings, char **error);
 GlimsStatus      glims_image_levels_ink  (GlimsEngine *engine, GlimsImageID image,
                                          GlimsItemID channel, const GlimsInkLevelsSettings *settings,
                                          char **error);
@@ -291,10 +307,28 @@ GlimsStatus glims_image_import_native_cmyk_psd (GlimsEngine *engine, const char 
 GlimsStatus glims_image_convert_lab_copy (GlimsEngine *engine, GlimsImageID image,
                                           const GlimsLabCopySettings *settings,
                                           GlimsImageID *result, char **error);
+GlimsStatus glims_image_convert_layered_lab_copy (GlimsEngine *engine, GlimsImageID image,
+                                                 const GlimsLabCopySettings *settings,
+                                                 GlimsImageID *result, char **error);
+/* cmyk-copy.c: publishes only fully converted, independent images. */
+GlimsStatus glims_image_convert_cmyk_copy (GlimsEngine *engine, GlimsImageID image,
+                                           const GlimsCmykCopySettings *settings,
+                                           GlimsImageID *result, char **error);
+
+/* history.c */
+GlimsStatus glims_image_duplicate_merged (GlimsEngine *e, GlimsImageID image, const char *name,
+                                          GlimsImageID *result, char **error);
+/* export.c: a duplicate of `source` whose layers are replaced by one
+ * layer named `layer_name` with its visible composite, clipped to the
+ * canvas. Undo stays disabled on the returned image. */
+GimpImage  *glims_merged_image_copy (GimpImage *source, const char *layer_name);
 
 /* image.c */
 GlimsStatus glims_image_new        (GlimsEngine *e, int32_t w, int32_t h, GlimsImageID *out, char **error);
+GlimsStatus glims_image_new_filled (GlimsEngine *e, int32_t w, int32_t h, uint32_t contents,
+                                    const GlimsColor *color, GlimsImageID *out, char **error);
 GlimsStatus glims_image_open       (GlimsEngine *e, const char *path, GlimsImageID *out, char **error);
+GlimsStatus glims_image_open_psd_composite (GlimsEngine *e, const char *path, GlimsImageID *out, char **error);
 /* Scoped compatibility guard for native 3.2.0 vector loading. */
 typedef struct GlimsVectorLoadGuard GlimsVectorLoadGuard;
 GlimsVectorLoadGuard *glims_vector_load_guard_begin (GlimsEngine *e, GimpImage *destination);
@@ -305,6 +339,8 @@ GlimsStatus glims_image_render     (GlimsEngine *e, GlimsImageID id, double scal
                                     uint8_t *pixels, size_t stride);
 GlimsStatus glims_image_sample_color (GlimsEngine *e, GlimsImageID id, int32_t x, int32_t y,
                                       GlimsSampledColor *out, char **error);
+GlimsStatus glims_image_sample_layered_lab (GlimsEngine *e, GlimsImageID id, int32_t x, int32_t y,
+                                            GlimsSampledColor *out, char **error);
 /* Shared lazy projection preparation for one synchronous area read,
  * used by both renderers (image.c, display-render.c): validates `scale`
  * and `area` (finite 0 < scale <= MAX_RENDER_SCALE, width/height >= 1),
@@ -372,7 +408,9 @@ GlimsStatus glims_stroke_cancel_lab (GlimsEngine *engine, GlimsStrokeID stroke);
 GlimsStatus glims_stroke_begin_lab_layer (GlimsEngine *engine, GlimsImageID image,
                                     GlimsResourceID brush, const GlimsLabLayerBrushSettings *settings,
                                     const GlimsStrokePacketV2 *first,
-                                    GlimsStrokeID *result, char **error);
+                                    GlimsStrokeID *result, gboolean pressure_size,
+                                    gboolean require_empty_selection, const char *expected_fingerprint,
+                                    GlimsStrokeCaptureFacts *facts, char **error);
 GlimsStatus glims_stroke_cancel_lab_layer (GlimsEngine *engine, GlimsStrokeID stroke);
 GlimsStatus glims_stroke_begin_lab_with_capture_facts (GlimsEngine *engine, GlimsImageID image,
                                     GlimsResourceID brush,
@@ -413,6 +451,12 @@ GlimsStatus glims_stroke_begin_v2  (GlimsEngine *e, GlimsImageID image, GlimsIte
                                     GlimsResourceID brush, const GlimsBrushSettings *settings,
                                     const GlimsStrokePacketV2 *packet,
                                     GlimsStrokeID *out, char **error);
+GlimsStatus glims_stroke_begin_v2_with_capture_facts (GlimsEngine *e, GlimsImageID image,
+                                    GlimsItemID drawable, GlimsResourceID brush,
+                                    const GlimsBrushSettings *settings,
+                                    const GlimsStrokePacketV2 *packet,
+                                    const char *expected_fingerprint, GlimsStrokeID *out,
+                                    GlimsStrokeCaptureFacts *facts, char **error);
 GlimsStatus glims_stroke_continue_v2 (GlimsEngine *e, GlimsStrokeID id,
                                       const GlimsStrokePacketV2 *packet, char **error);
 GlimsStatus glims_stroke_end       (GlimsEngine *e, GlimsStrokeID id);
@@ -425,6 +469,13 @@ typedef struct _GimpPaintOptions GimpPaintOptions;
  * defaults; FALSE for a missing/short struct or an unknown tool. */
 gboolean         glims_read_brush          (const GlimsBrushSettings *brush,
                                             GlimsBrushSettings       *settings);
+/* The end of GlimsBrushSettings' paint options tail (paint_mode through
+ * clone_pattern): glims_read_brush reads it whole or not at all. */
+#define GLIMS_BRUSH_PAINT_OPTIONS_END \
+  (offsetof (GlimsBrushSettings, clone_pattern) + sizeof (uint64_t))
+/* TRUE when read settings ask for any paint option other than its zero
+ * default ("normal" counts as the default mode). */
+gboolean         glims_brush_has_paint_options (const GlimsBrushSettings *settings);
 /* The paint info behind a GlimsPaintTool, or NULL when the engine lacks
  * the tool. */
 GimpPaintInfo *  glims_paint_info_for_tool (Gimp *gimp, uint32_t tool);
@@ -516,6 +567,11 @@ GlimsStatus glims_image_history_move (GlimsEngine *, GlimsImageID, uint64_t,
                                       int32_t, char **);
 GlimsStatus glims_image_duplicate (GlimsEngine *, GlimsImageID, GlimsImageID *, char **);
 
+/* purge.c: Edit > Purge (slot 254). Engine thread; every affected image is
+ * preflighted before any history or clipboard state is freed. */
+GlimsStatus glims_edit_purge (GlimsEngine *e, GlimsImageID image, uint32_t targets,
+                              char **error);
+
 /* layer-mask.c */
 GlimsStatus glims_layer_mask      (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
                                    GlimsMaskState *state);
@@ -572,6 +628,9 @@ GlimsStatus glims_select_color     (GlimsEngine *e, GlimsImageID image, GlimsPoi
                                     const GlimsSelectOptions *options, char **error);
 GlimsStatus glims_select_command   (GlimsEngine *e, GlimsImageID image, uint32_t command,
                                     double radius, char **error);
+GlimsStatus glims_selection_smooth (GlimsEngine *e, GlimsImageID image, uint32_t radius, char **error);
+GlimsStatus glims_selection_similar (GlimsEngine *e, GlimsImageID image,
+                                     const GlimsSelectOptions *options, char **error);
 GlimsStatus glims_selection_bounds (GlimsEngine *e, GlimsImageID image, bool *empty, GlimsRect *bounds);
 GlimsStatus glims_selection_outline(GlimsEngine *e, GlimsImageID image, GlimsSegment *segments,
                                     int32_t capacity, int32_t *count);
@@ -582,6 +641,15 @@ GlimsStatus glims_selection_stroke (GlimsEngine *e, GlimsImageID image, GlimsIte
                                     GlimsResourceID brush, const GlimsBrushSettings *settings,
                                     char **error);
 GimpChannelOps glims_channel_op   (uint32_t operation);  /* a GlimsSelectOperation */
+/* The channel `id` of `image`'s channel list, the Quick Mask's included,
+ * or NULL: never the selection mask, a layer mask or a foreign item. */
+GimpChannel *glims_find_channel  (GimpImage *image, GlimsItemID id);
+GlimsStatus glims_channel_bounds (GlimsEngine *e, GlimsImageID image, GlimsItemID channel,
+                                  bool *empty, GlimsRect *bounds);
+GlimsStatus glims_channel_transform_matrix_captured (GlimsEngine *e, GlimsImageID image,
+                                                     GlimsItemID channel,
+                                                     const GlimsLayerTransformRequest *request,
+                                                     char **error);
 
 /* path.c */
 GlimsStatus glims_paths            (GlimsEngine *e, GlimsImageID image, GlimsPathInfo *rows,
@@ -602,6 +670,9 @@ GlimsStatus glims_path_to_selection(GlimsEngine *e, GlimsImageID image, GlimsIte
 GlimsStatus glims_path_stroke      (GlimsEngine *e, GlimsImageID image, GlimsItemID path,
                                     GlimsItemID layer, const GlimsLineSettings *settings,
                                     char **error);
+GlimsStatus glims_layer_draw_line  (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                                    GlimsPoint start, GlimsPoint end,
+                                    const GlimsLineDrawSettings *settings, char **error);
 GlimsStatus glims_path_fill        (GlimsEngine *e, GlimsImageID image, GlimsItemID path,
                                     GlimsItemID drawable, const GlimsPathFillSettings *settings,
                                     char **error);
@@ -613,6 +684,10 @@ GlimsStatus glims_vector_layer_style_get (GlimsEngine *e, GlimsImageID image, Gl
                                           GlimsVectorStyle *style, char **error);
 GlimsStatus glims_vector_layer_style_set (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
                                           const GlimsVectorStyleChange *change, char **error);
+
+/* adjust-command.c */
+GlimsStatus glims_adjustment_apply (GlimsEngine *e, GlimsImageID image, uint32_t adjustment,
+                                   const GlimsColor *background, char **error);
 
 /* edit.c */
 GlimsStatus glims_fill             (GlimsEngine *e, GlimsImageID image, GlimsPoint point,
@@ -646,6 +721,8 @@ GlimsStatus glims_image_selected_items (GlimsEngine *e, GlimsImageID image, uint
                                         GlimsItemID *out, int32_t capacity, int32_t *count);
 GlimsStatus glims_layer_command    (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
                                     uint32_t command, GlimsItemID *result, char **error);
+GlimsStatus glims_image_merge_visible (GlimsEngine *e, GlimsImageID image, GlimsItemID *result,
+                                       char **error);
 GlimsStatus glims_layer_change     (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
                                     const GlimsLayerChange *change, char **error);
 GlimsStatus glims_layer_move       (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
@@ -680,6 +757,73 @@ GlimsStatus glims_image_transform_preview (GlimsEngine *e, GlimsImageID image, G
                                           GlimsImageID *result, char **error);
 GlimsStatus glims_image_scale      (GlimsEngine *e, GlimsImageID image, int32_t width, int32_t height,
                                     char **error);
+GlimsStatus glims_image_scale_with_interpolation (GlimsEngine *e, GlimsImageID image, int32_t width,
+                                                  int32_t height, uint32_t interpolation, char **error);
+GlimsStatus glims_image_resolution (GlimsEngine *e, GlimsImageID image, double *x_resolution,
+                                     double *y_resolution, char **error);
+GlimsStatus glims_image_set_resolution (GlimsEngine *e, GlimsImageID image, double x_resolution,
+                                        double y_resolution, uint32_t edit, char **error);
+GlimsStatus glims_image_resize (GlimsEngine *e, GlimsImageID image, int32_t width, int32_t height,
+                                 double x_resolution, double y_resolution,
+                                 uint32_t interpolation, char **error);
+GlimsStatus glims_image_crop_resize (GlimsEngine *e, GlimsImageID image, GlimsRect rect,
+                                     int32_t width, int32_t height,
+                                     double x_resolution, double y_resolution,
+                                     uint32_t interpolation, char **error);
+GlimsStatus glims_layer_matting (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                                 uint32_t operation, uint32_t width, char **error);
+/* variations.c: facade slots 255/256. Apply runs the Color Balance and
+ * Hue-Saturation operations as one undo step named "Variations"; preview
+ * renders the drawable thumbnail and applies the same chain off-thread. */
+GlimsStatus glims_image_variations_apply (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                                          const GlimsVariationsSettings *settings, char **error);
+GlimsStatus glims_image_variations_preview (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                                            const GlimsVariationsSettings *settings, int32_t max_size,
+                                            uint8_t *pixels, size_t byte_count,
+                                            uint8_t *clipping, size_t clipping_byte_count,
+                                            int32_t *width, int32_t *height, char **error);
+/* color-range.c: facade slots 257/258. Both read the merged projection in
+ * straight nonlinear sRGB through glims_projection_prepare_read, evaluate
+ * the pure kernel's weights and limit them by the current selection. Apply
+ * replaces the root mask as one "Color Range" undo step; preview returns a
+ * scaled one-byte-per-pixel mask and changes no history. */
+GlimsStatus glims_selection_color_range (GlimsEngine *e, GlimsImageID image,
+                                        const GlimsColorRangeSettings *settings, char **error);
+GlimsStatus glims_color_range_preview (GlimsEngine *e, GlimsImageID image,
+                                      const GlimsColorRangeSettings *settings, int32_t max_size,
+                                      uint8_t *mask, size_t byte_count,
+                                      int32_t *width, int32_t *height, char **error);
+/* clipping.c: facade slots 259/260. The read reports every layer's
+ * clipping-group role in image_layers order; the edit runs Group with
+ * Previous, Ungroup and Merge Group as one undo step each. */
+GlimsStatus glims_image_layer_clipping (GlimsEngine *e, GlimsImageID image,
+                                        GlimsLayerClipping *rows, int32_t capacity,
+                                        int32_t *count);
+GlimsStatus glims_layer_clipping_edit (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
+                                       uint32_t command, GlimsItemID *result, char **error);
+/* apply-image.c: facade slots 261-264. Apply Image blends one channel of
+ * an open image into a layer or saved channel as one "Apply Image" undo
+ * step, limited by the selection; Calculations blends two channels into a
+ * new channel, selection or grayscale image as one "Calculations" step.
+ * Both previews are read-only and return scaled pixels. */
+GlimsStatus glims_image_apply_image (GlimsEngine *e, GlimsImageID image, GlimsItemID target,
+                                     const GlimsApplyImageSettings *settings, char **error);
+GlimsStatus glims_image_apply_image_preview (GlimsEngine *e, GlimsImageID image, GlimsItemID target,
+                                             const GlimsApplyImageSettings *settings,
+                                             int32_t max_side, uint8_t *rgba, int32_t capacity,
+                                             int32_t *width, int32_t *height, char **error);
+GlimsStatus glims_image_calculations (GlimsEngine *e, const GlimsCalculationsSettings *settings,
+                                      GlimsImageID *result_image, GlimsItemID *result_item,
+                                      char **error);
+GlimsStatus glims_image_calculations_preview (GlimsEngine *e,
+                                              const GlimsCalculationsSettings *settings,
+                                              int32_t max_side, uint8_t *gray, int32_t capacity,
+                                              int32_t *width, int32_t *height, char **error);
+GlimsStatus glims_image_align_layers (GlimsEngine *e, GlimsImageID image, const GlimsItemID *layers,
+                                      int32_t count, GlimsItemID reference, uint32_t alignment,
+                                      char **error);
+GlimsStatus glims_image_rotate_arbitrary (GlimsEngine *e, GlimsImageID image, double degrees,
+                                          const GlimsColor *fill, char **error);
 GlimsStatus glims_image_resize_canvas (GlimsEngine *e, GlimsImageID image, int32_t width, int32_t height,
                                        int32_t offset_x, int32_t offset_y, const GlimsColor *fill,
                                        char **error);
@@ -703,6 +847,10 @@ GlimsStatus glims_floating_command (GlimsEngine *e, GlimsImageID image, GlimsIte
  * `mode` is a GlimsFloatMode. */
 GlimsStatus glims_selection_float (GlimsEngine *e, GlimsImageID image, GlimsItemID target,
                                    uint32_t mode, GlimsItemID *result, char **error);
+/* Layer via Copy (COPY) / Layer via Cut (MOVE): the float plus
+ * floating_sel_to_layer as one undo step; `mode` is a GlimsFloatMode. */
+GlimsStatus glims_selection_to_new_layer (GlimsEngine *e, GlimsImageID image, GlimsItemID target,
+                                          uint32_t mode, GlimsItemID *result, char **error);
 /* layer-structure.c */
 GlimsStatus glims_layer_state      (GlimsEngine *e, GlimsImageID image, GlimsItemID layer,
                                     GlimsLayerState *state);
@@ -751,6 +899,7 @@ GlimsStatus glims_guide_put    (GlimsEngine *e, GlimsImageID image,
                                 const GlimsGuideInfo *guide, GlimsGuideID *result, char **error);
 GlimsStatus glims_guide_remove (GlimsEngine *e, GlimsImageID image,
                                 GlimsGuideID guide, char **error);
+GlimsStatus glims_image_clear_guides (GlimsEngine *e, GlimsImageID image, char **error);
 
 /* grid.c */
 GlimsStatus glims_image_grid     (GlimsEngine *e, GlimsImageID image, GlimsGrid *out, char **error);

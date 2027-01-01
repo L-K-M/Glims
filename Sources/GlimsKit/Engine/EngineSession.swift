@@ -95,6 +95,12 @@ final class EngineSession: @unchecked Sendable {
         return api.image_edit_ink != nil
     }
 
+    var supportsTrap: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_trap),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_trap) else { return false }
+        return api.image_trap != nil
+    }
+
     /// Scalar ink Levels settings (0 = full ink, 1 = paper); no RGB/TRC properties.
     struct InkLevelsSettings: Equatable {
         var value: LevelsSettings.Channel = .init()
@@ -537,6 +543,25 @@ final class EngineSession: @unchecked Sendable {
         return api.image_lab_layer_identity != nil && api.image_fill_lab_layer_srgb != nil
     }
 
+    var supportsLabLayerColorFillEmptySelection: Bool {
+        guard supportsLabLayerColorFill,
+              let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_fill_lab_layer_srgb_empty_selection),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_fill_lab_layer_srgb_empty_selection) else { return false }
+        return api.image_fill_lab_layer_srgb_empty_selection != nil
+    }
+
+    var supportsLabLayerPropertyChange: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_change_lab_layer_properties),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_change_lab_layer_properties) else { return false }
+        return api.image_lab_layer_identity != nil && api.image_change_lab_layer_properties != nil
+    }
+
+    var supportsLabLayerSnapshot: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_lab_layer_snapshot),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_lab_layer_snapshot) else { return false }
+        return api.image_lab_layer_snapshot != nil
+    }
+
     var supportsLabLayerBrush: Bool {
         guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.stroke_cancel_lab_layer),
               Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.stroke_cancel_lab_layer) else { return false }
@@ -544,11 +569,55 @@ final class EngineSession: @unchecked Sendable {
                api.stroke_cancel_lab_layer != nil && api.stroke_continue_v2 != nil
     }
 
+    var supportsLabLayerBrushPressure: Bool {
+        guard supportsLabLayerBrush,
+              let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.stroke_begin_lab_layer_pressure),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.stroke_begin_lab_layer_pressure) else { return false }
+        return api.stroke_begin_lab_layer_pressure != nil
+    }
+
+    var supportsLabLayerBrushCapture: Bool {
+        guard supportsLabLayerBrush,
+              let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.stroke_begin_lab_layer_with_capture_facts),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.stroke_begin_lab_layer_with_capture_facts) else { return false }
+        return api.stroke_begin_lab_layer_with_capture_facts != nil
+    }
+
+    var supportsLabLayerBrushEmptySelection: Bool {
+        guard supportsLabLayerBrushCapture,
+              let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.stroke_begin_lab_layer_empty_selection),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.stroke_begin_lab_layer_empty_selection) else { return false }
+        return api.stroke_begin_lab_layer_empty_selection != nil
+    }
+
+    var supportsLayeredLabSampling: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_sample_layered_lab),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_sample_layered_lab) else { return false }
+        return api.image_sample_layered_lab != nil
+    }
+
     func beginLabLayerStroke(image: Int32, target: LabLayerFillTarget,
                              brush: Brush, first: StrokeSampleV2) throws -> Int32 {
-        guard supportsLabLayerBrush, let begin = api.stroke_begin_lab_layer else {
+        guard supportsLabLayerBrush, let fixedSizeBegin = api.stroke_begin_lab_layer else {
             throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue), message: "This engine cannot paint a Lab layer.")
         }
+        let begin = brush.pressureSize && supportsLabLayerBrushPressure
+            ? (api.stroke_begin_lab_layer_pressure ?? fixedSizeBegin) : fixedSizeBegin
+        var settings = try labLayerBrushSettings(image: image, target: target, brush: brush, first: first)
+        let resource = try brush.resource.map { try resolveResource($0, kind: .brush) } ?? 0
+        var stroke: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try withTabletPacket([first]) { packet in
+            try check(begin(engine, image, resource, &settings, packet, &stroke, &error), error)
+        }
+        guard stroke > 0 else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The Lab layer brush did not start.")
+        }
+        return stroke
+    }
+
+    private func labLayerBrushSettings(image: Int32, target: LabLayerFillTarget,
+                                       brush: Brush, first: StrokeSampleV2) throws -> GlimsLabLayerBrushSettings {
         let hardness = brush.hardness ?? 0.5
         let colors = [brush.red, brush.green, brush.blue, brush.opacity, hardness]
         guard image > 0, target.root > 0, brush.tool == .paintbrush, first.isValid,
@@ -561,16 +630,80 @@ final class EngineSession: @unchecked Sendable {
         settings.root = target.root; settings.uuid = target.uuid.uuid
         settings.color = GlimsColor(red: brush.red, green: brush.green, blue: brush.blue, alpha: 1)
         settings.opacity = brush.opacity; settings.size = brush.size; settings.hardness = hardness
-        let resource = try brush.resource.map { try resolveResource($0, kind: .brush) } ?? 0
+        return settings
+    }
+
+    /// Capture actual brush facts with the first dab. On an older adapter a
+    /// live stroke still works, but replay must refuse before it paints.
+    func beginLabLayerStrokeCapturing(image: Int32, target: LabLayerFillTarget, brush: Brush,
+                                      first: StrokeSampleV2, expected: StrokeCaptureFacts? = nil,
+                                      requireEmptySelection: Bool = false)
+        throws -> (stroke: Int32, facts: StrokeCaptureFacts?) {
+        if requireEmptySelection && !supportsLabLayerBrushEmptySelection {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This engine cannot verify the Lab layer selection for Recorder.")
+        }
+        let selectedBegin = requireEmptySelection ? api.stroke_begin_lab_layer_empty_selection
+                                                   : api.stroke_begin_lab_layer_with_capture_facts
+        guard supportsLabLayerBrushCapture, let begin = selectedBegin else {
+            guard expected == nil else {
+                throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                                  message: "This engine cannot replay recorded Lab layer strokes.")
+            }
+            return (try beginLabLayerStroke(image: image, target: target, brush: brush, first: first), nil)
+        }
+        var settings = try labLayerBrushSettings(image: image, target: target, brush: brush, first: first)
+        if let expected { try validateStrokeCaptureFingerprint(expected.fingerprint) }
+        let identity = expected?.brush ?? brush.resource
+        let resource = try identity.map { try resolveResource($0, kind: .brush) } ?? 0
+        if identity != nil && resource == 0 {
+            throw EngineError(status: Int32(GLIMS_STATUS_NOT_FOUND.rawValue),
+                              message: "The Lab layer brush could not be found.")
+        }
+        var facts = GlimsStrokeCaptureFacts()
+        facts.struct_size = UInt32(MemoryLayout<GlimsStrokeCaptureFacts>.size)
         var stroke: Int32 = 0
         var error: UnsafeMutablePointer<CChar>?
+        defer {
+            for pointer in [facts.brush_name, facts.brush_collection, facts.fingerprint].compactMap({ $0 }) {
+                api.free_string(pointer)
+            }
+        }
+        let pressure = brush.pressureSize && supportsLabLayerBrushPressure
         try withTabletPacket([first]) { packet in
-            try check(begin(engine, image, resource, &settings, packet, &stroke, &error), error)
+            let status: GlimsStatus
+            if let expected {
+                status = expected.fingerprint.withCString {
+                    begin(engine, image, resource, &settings, pressure, packet, $0, &stroke, &facts, &error)
+                }
+            } else {
+                status = begin(engine, image, resource, &settings, pressure, packet, nil, &stroke, &facts, &error)
+            }
+            try check(status, error)
         }
         guard stroke > 0 else {
             throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The Lab layer brush did not start.")
         }
-        return stroke
+        let captured: StrokeCaptureFacts?
+        if let name = facts.brush_name, let digest = facts.fingerprint,
+           let nameString = String(validatingUTF8: name), let digestString = String(validatingUTF8: digest),
+           !nameString.isEmpty, (try? validateStrokeCaptureFingerprint(digestString)) != nil {
+            let collection = facts.brush_collection.flatMap { String(validatingUTF8: $0) }
+            if facts.brush_collection == nil || collection != nil {
+                captured = StrokeCaptureFacts(brush: .init(name: nameString, collection: collection,
+                                                            isInternal: facts.brush_internal), fingerprint: digestString)
+            } else { captured = nil }
+        } else { captured = nil }
+        if let expected, captured != expected {
+            do { try cancelLabLayerStroke(stroke) }
+            catch {
+                throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                                  message: "The recorded Lab layer brush could not be verified, and its partial stroke could not be cancelled: \(error.localizedDescription)")
+            }
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The recorded Lab layer brush could not be verified.")
+        }
+        return (stroke, captured)
     }
 
     func cancelLabLayerStroke(_ stroke: Int32) throws {
@@ -585,9 +718,57 @@ final class EngineSession: @unchecked Sendable {
         let uuid: UUID
     }
 
+    struct LabLayerSnapshot: Equatable {
+        let layer: Layer
+        let identity: UUID
+    }
+
+    /// Capture rows and identities in one native operation. A fixed capacity
+    /// avoids pairing a count probe with a later, potentially changed list.
+    func labLayerSnapshot(_ image: Int32) throws -> [LabLayerSnapshot] {
+        guard supportsLabLayerSnapshot, let read = api.image_lab_layer_snapshot else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This engine cannot safely identify displayed Lab layers.")
+        }
+        let limit = 256
+        var rows = [GlimsLabLayerSnapshotRow](repeating: GlimsLabLayerSnapshotRow(), count: limit)
+        var count: Int32 = 0
+        try rows.withUnsafeMutableBufferPointer { buffer in
+            try check(read(engine, image, buffer.baseAddress, Int32(limit), &count), nil)
+        }
+        guard count >= 0, count <= limit else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The Lab layer snapshot is incomplete.")
+        }
+        let zero = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        var ids = Set<Int32>(), identities = Set<UUID>()
+        return try rows.prefix(Int(count)).map { row in
+            let identity = UUID(uuid: row.uuid)
+            guard row.layer.id > 0, identity != zero,
+                  ids.insert(row.layer.id).inserted, identities.insert(identity).inserted else {
+                throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The Lab layer snapshot has invalid identities.")
+            }
+            return LabLayerSnapshot(layer: Self.layer(row.layer), identity: identity)
+        }
+    }
+
     func labLayerFillTarget(_ image: Int32, root: Int32) throws -> LabLayerFillTarget {
-        guard supportsLabLayerColorFill, let identity = api.image_lab_layer_identity else {
+        guard supportsLabLayerColorFill else {
             throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue), message: "This engine cannot fill a Lab layer.")
+        }
+        return try readLabLayerTarget(image, root: root)
+    }
+
+    func labLayerPropertyTarget(_ image: Int32, root: Int32) throws -> LabLayerFillTarget {
+        guard supportsLabLayerPropertyChange else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This engine cannot safely record or replay Lab layer properties.")
+        }
+        return try readLabLayerTarget(image, root: root)
+    }
+
+    private func readLabLayerTarget(_ image: Int32, root: Int32) throws -> LabLayerFillTarget {
+        guard let identity = api.image_lab_layer_identity else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue), message: "This engine cannot identify a Lab layer.")
         }
         var result = GlimsLabLayerIdentity()
         result.struct_size = UInt32(MemoryLayout<GlimsLabLayerIdentity>.size)
@@ -604,9 +785,14 @@ final class EngineSession: @unchecked Sendable {
         return RGBAColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: rgb.alpha)
     }
 
-    func fillLabLayer(_ image: Int32, target: LabLayerFillTarget, color: RGBAColor, opacity: Double) throws {
-        guard supportsLabLayerColorFill, let slot = api.image_fill_lab_layer_srgb else {
-            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue), message: "This engine cannot fill a Lab layer.")
+    func fillLabLayer(_ image: Int32, target: LabLayerFillTarget, color: RGBAColor, opacity: Double,
+                      requireEmptySelection: Bool = false) throws {
+        let available = requireEmptySelection ? supportsLabLayerColorFillEmptySelection : supportsLabLayerColorFill
+        let slot = requireEmptySelection ? api.image_fill_lab_layer_srgb_empty_selection : api.image_fill_lab_layer_srgb
+        guard available, let slot else {
+            let message = requireEmptySelection ? "This engine cannot safely record or replay a Lab layer fill."
+                : "This engine cannot fill a Lab layer."
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue), message: message)
         }
         var settings = GlimsLabLayerColorFillSettings()
         settings.struct_size = UInt32(MemoryLayout<GlimsLabLayerColorFillSettings>.size)
@@ -633,6 +819,23 @@ final class EngineSession: @unchecked Sendable {
         guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_convert_lab_copy),
               Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_convert_lab_copy) else { return false }
         return api.image_convert_lab_copy != nil && supportsLabCreation && supportsLabAxes && supportsLabFill
+    }
+
+    enum CmykCopyDestination {
+        case cmyk, rgb
+
+        fileprivate var facadeMode: UInt32 {
+            switch self {
+            case .cmyk: return GLIMS_COLOR_MODE_CMYK.rawValue
+            case .rgb: return GLIMS_COLOR_MODE_RGB.rawValue
+            }
+        }
+    }
+
+    var supportsCmykCopy: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_convert_cmyk_copy),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_convert_cmyk_copy) else { return false }
+        return api.image_convert_cmyk_copy != nil
     }
 
     var supportsNativeCMYKPSDImport: Bool {
@@ -809,6 +1012,23 @@ final class EngineSession: @unchecked Sendable {
         var error: UnsafeMutablePointer<CChar>?
         try check(edit(engine, image, channel, settings.operation.rawValue,
                        settings.intensity, settings.opacity, &error), error)
+    }
+
+    /// Image ▸ Trap: spreads the lighter C, M and Y ink under darker
+    /// neighbours as one native Undo step, on a CMYK document only.
+    func trap(image: Int32, width: Int32) throws {
+        guard supportsTrap, let trap = api.image_trap else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine does not support Trap.")
+        }
+        guard image > 0, (1...16).contains(width) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Trap width must be a whole number of pixels from 1 to 16.")
+        }
+        var settings = GlimsTrapSettings(struct_size: UInt32(MemoryLayout<GlimsTrapSettings>.size),
+                                         width: width)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(trap(engine, image, &settings, &error), error)
     }
 
     private func inkLevels(_ settings: InkLevelsSettings) -> GlimsInkLevelsSettings {
@@ -1100,7 +1320,7 @@ final class EngineSession: @unchecked Sendable {
     }
 
     /// How transformed pixels are resampled (GlimsInterpolation).
-    enum Interpolation: UInt32, CaseIterable {
+    enum Interpolation: UInt32, CaseIterable, Codable {
         case none = 1, linear, cubic, noHalo, loHalo
 
         var name: String {
@@ -1189,6 +1409,27 @@ final class EngineSession: @unchecked Sendable {
         case pixel, group, text, link, vector
     }
 
+    /// A layer's place in a clipping group, from slot 259. `none` is the
+    /// default for engines without the slot and for layers outside every
+    /// clipping group.
+    struct LayerClipping: Equatable {
+        enum Role: UInt32, Equatable {
+            case none = 0, base, clipped, group
+        }
+
+        let role: Role
+        let base: Int32
+        let group: Int32
+
+        static let none = LayerClipping(role: .none, base: 0, group: 0)
+
+        init(role: Role, base: Int32, group: Int32) {
+            self.role = role
+            self.base = base
+            self.group = group
+        }
+    }
+
     struct Layer: Equatable {
         let id: Int32
         let parent: Int32
@@ -1202,6 +1443,7 @@ final class EngineSession: @unchecked Sendable {
         let opacity: Double
         let bounds: CGRect
         let filterCount: Int
+        var clipping: LayerClipping = .none
     }
 
     /// The locks a layer or group can hold (GlimsLayerLock).
@@ -1264,6 +1506,12 @@ final class EngineSession: @unchecked Sendable {
     /// A paint stroke's tool and settings. `nil` numbers keep the engine's
     /// default for that tool.
     struct Brush: Equatable {
+        /// Opaque sRGB background captured when an eraser gesture begins.
+        struct EraserBackground: Equatable {
+            let red: Double
+            let green: Double
+            let blue: Double
+        }
         enum Tool: UInt32, CaseIterable {
             case paintbrush = 0, pencil, airbrush, eraser, smudge, blur, sharpen, dodge, burn, clone, heal, spongeDesaturate, spongeSaturate
         }
@@ -1284,6 +1532,7 @@ final class EngineSession: @unchecked Sendable {
         var size: Double = 12
         var opacity: Double = 1
         var red: Double = 0, green: Double = 0, blue: Double = 0
+        var eraserBackground: EraserBackground?
         var pressureSize = true
         var hardness: Double?
         var rate: Double?
@@ -1297,6 +1546,84 @@ final class EngineSession: @unchecked Sendable {
         /// or removed resource fails explicitly instead of painting with
         /// a different brush after an engine restart.
         var resource: ResourceIdentity?
+
+        /// Fade over `steps` dabs (1 ... 9999) at the stroke's spacing,
+        /// to nothing or to `fadeBackground`.
+        struct Fade: Equatable {
+            enum Target: UInt32 { case transparent = 0, background }
+            var steps: Int
+            var target: Target
+        }
+
+        /// Clone from a pattern instead of an image source. The identity
+        /// resolves on the engine worker; `aligned` keeps one tiling of
+        /// the layer across strokes, otherwise each stroke starts at the
+        /// pattern's center.
+        struct ClonePattern: Equatable {
+            var resource: ResourceIdentity
+            var aligned: Bool
+        }
+
+        /// The blend mode nick for Paintbrush, Pencil, Airbrush and Clone
+        /// (`PaintModes.all`).
+        var paintMode = PaintModes.normal
+        /// Distance between dabs as a fraction of the size, 0.01 ... 10;
+        /// nil keeps GIMP's paint default of 0.1, whatever the brush's own
+        /// spacing.
+        var spacing: Double?
+        var fade: Fade?
+        /// The opaque sRGB background at the press, for a fade to it.
+        var fadeBackground: EraserBackground?
+        var clonePattern: ClonePattern?
+
+        /// Any paint option other than its default: such strokes need an
+        /// engine with GLIMS_BRUSH_FEATURE_PAINT_OPTIONS and paint only in
+        /// RGB and grayscale images. Recorder keeps Pencil and Paintbrush
+        /// strokes with them and Eraser strokes with spacing alone.
+        var hasPaintOptions: Bool {
+            paintMode != PaintModes.normal || spacing != nil || fade != nil || clonePattern != nil
+        }
+
+        /// Back to Normal at the engine's spacing, without fade or pattern.
+        mutating func clearPaintOptions() {
+            paintMode = PaintModes.normal
+            spacing = nil
+            fade = nil
+            fadeBackground = nil
+            clonePattern = nil
+        }
+    }
+
+    /// The blend modes a stroke can paint in, by their engine nicks, in
+    /// the order the layer mode menu groups them, with the two paint-only
+    /// modes after Dissolve (the facade's GlimsBrushSettings.paint_mode).
+    enum PaintModes {
+        static let normal = "normal"
+        /// Nick and menu title; the engine accepts exactly these nicks.
+        static let named: [(nick: String, title: String)] = [
+            ("normal", "Normal"), ("dissolve", "Dissolve"), ("behind", "Behind"), ("color-erase", "Color Erase"),
+            ("lighten-only", "Lighten Only"), ("luma-lighten-only", "Luma/Luminance Lighten Only"),
+            ("screen", "Screen"), ("dodge", "Dodge"), ("addition", "Addition"),
+            ("darken-only", "Darken Only"), ("luma-darken-only", "Luma/Luminance Darken Only"),
+            ("multiply", "Multiply"), ("burn", "Burn"), ("linear-burn", "Linear Burn"),
+            ("overlay", "Overlay"), ("softlight", "Soft Light"), ("hardlight", "Hard Light"),
+            ("vivid-light", "Vivid Light"), ("pin-light", "Pin Light"), ("linear-light", "Linear Light"),
+            ("hard-mix", "Hard Mix"),
+            ("difference", "Difference"), ("exclusion", "Exclusion"), ("subtract", "Subtract"),
+            ("grain-extract", "Grain Extract"), ("grain-merge", "Grain Merge"), ("divide", "Divide"),
+            ("hsv-hue", "HSV Hue"), ("hsv-saturation", "HSV Saturation"), ("hsl-color", "HSL Color"),
+            ("hsv-value", "HSV Value"),
+            ("lch-hue", "LCh Hue"), ("lch-chroma", "LCh Chroma"), ("lch-color", "LCh Color"),
+            ("lch-lightness", "LCh Lightness"), ("luminance", "Luminance"),
+        ]
+        static var all: [String] { named.map(\.nick) }
+        /// The tools whose engine paint core honors the mode.
+        static func applies(to tool: Brush.Tool) -> Bool {
+            [.paintbrush, .pencil, .airbrush, .clone].contains(tool)
+        }
+        static let fadeTools: [Brush.Tool] = [.paintbrush, .pencil, .airbrush]
+        static let maxFadeSteps = 9999
+        static let spacingRange = 0.01...10.0
     }
 
     // MARK: Selection types
@@ -1508,6 +1835,46 @@ final class EngineSession: @unchecked Sendable {
         return image
     }
 
+    /// What a new RGB image's one layer holds, as in Photoshop's New
+    /// dialog: an opaque white or colored "Background", or a transparent
+    /// "Layer 1".
+    enum NewImageContents: Equatable, Sendable {
+        case white
+        case color(RecorderColor)
+        case transparent
+    }
+
+    /// Whether the adapter can make colored and transparent new images (slot 240).
+    var supportsImageNewFilled: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_new_filled) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_new_filled)
+            && api.image_new_filled != nil
+    }
+
+    /// A new 8-bit RGB image with an empty history. White uses the
+    /// original slot, so it works on every adapter.
+    func newImage(width: Int, height: Int, contents: NewImageContents) throws -> Int32 {
+        var color = GlimsColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let kind: GlimsNewImageContents
+        switch contents {
+        case .white:
+            return try newImage(width: width, height: height)
+        case .color(let fill):
+            color = GlimsColor(red: fill.red, green: fill.green, blue: fill.blue, alpha: 1)
+            kind = GLIMS_NEW_IMAGE_COLOR
+        case .transparent:
+            kind = GLIMS_NEW_IMAGE_TRANSPARENT
+        }
+        guard supportsImageNewFilled, let filled = api.image_new_filled else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine can only make new images with a white background.")
+        }
+        var image: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(filled(engine, Int32(width), Int32(height), kind.rawValue, &color, &image, &error), error)
+        return image
+    }
+
     func newMultichannelImage(width: Int, height: Int, component: ColorComponent,
                               channelCount: Int) throws -> Int32 {
         guard (1...524_288).contains(width), (1...524_288).contains(height),
@@ -1560,8 +1927,16 @@ final class EngineSession: @unchecked Sendable {
     /// An independent, unsaved, merged-canvas FLOAT image. The caller owns the
     /// returned image and must close it if document adoption fails. This call
     /// can take time and must run off the main thread.
-    func convertedLabCopy(image: Int32, destination: LabCopyDestination) throws -> Int32 {
-        guard supportsLabConvertedCopy, let convert = api.image_convert_lab_copy else {
+    var supportsLayeredLabConvertedCopy: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_convert_layered_lab_copy),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_convert_layered_lab_copy) else { return false }
+        return api.image_convert_layered_lab_copy != nil
+    }
+
+    func convertedLabCopy(image: Int32, destination: LabCopyDestination, layered: Bool = false) throws -> Int32 {
+        let convert = layered ? (supportsLayeredLabConvertedCopy ? api.image_convert_layered_lab_copy : nil)
+                              : (supportsLabConvertedCopy ? api.image_convert_lab_copy : nil)
+        guard let convert else {
             throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
                               message: "This image engine does not support converted Lab copies.")
         }
@@ -1577,6 +1952,59 @@ final class EngineSession: @unchecked Sendable {
         var result: Int32 = 0
         var error: UnsafeMutablePointer<CChar>?
         let status = convert(engine, image, &settings, &result, &error)
+        // Ownership transfers only on success. A malformed failure result may
+        // name an existing document, so only the producer can clean up a failed
+        // conversion safely; the caller must not close an arbitrary handle.
+        try check(status, error)
+        guard result > 0, result != image else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The converted copy has no independent image identity.")
+        }
+        return result
+    }
+
+    /// An independent, unsaved converted CMYK or RGB image. The CMYK direction
+    /// requires a CMYK destination profile; the RGB direction takes none.
+    /// The caller owns the returned image and must close it if document
+    /// adoption fails. This call can take time and must run off the main thread.
+    func convertedCmykCopy(image: Int32, destination: CmykCopyDestination,
+                           component: ColorComponent, profile: Data?) throws -> Int32 {
+        guard supportsCmykCopy, let convert = api.image_convert_cmyk_copy else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine does not support converted CMYK copies.")
+        }
+        guard image > 0 else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a valid image to convert.")
+        }
+        guard [.u8, .u16, .float].contains(component) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose an 8-bit, 16-bit or 32-bit float copy precision.")
+        }
+        if destination == .cmyk {
+            guard let profile, !profile.isEmpty else {
+                throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                                  message: "Choose a CMYK profile for the CMYK copy.")
+            }
+        }
+        var settings = GlimsCmykCopySettings()
+        settings.struct_size = UInt32(MemoryLayout<GlimsCmykCopySettings>.size)
+        settings.destination_mode = destination.facadeMode
+        settings.output_component = component.rawValue
+        var result: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        let status: GlimsStatus
+        if let profile {
+            status = profile.withUnsafeBytes { bytes in
+                settings.profile_icc = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                settings.profile_length = bytes.count
+                return convert(engine, image, &settings, &result, &error)
+            }
+        } else {
+            settings.profile_icc = nil
+            settings.profile_length = 0
+            status = convert(engine, image, &settings, &result, &error)
+        }
         // Ownership transfers only on success. A malformed failure result may
         // name an existing document, so only the producer can clean up a failed
         // conversion safely; the caller must not close an arbitrary handle.
@@ -1609,6 +2037,31 @@ final class EngineSession: @unchecked Sendable {
         guard image > 0 else {
             throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
                               message: "The imported CMYK PSD has no valid image identity.")
+        }
+        return image
+    }
+
+    var supportsPhotoshopCompositeImport: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_open_psd_composite),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_open_psd_composite) else { return false }
+        return api.image_open_psd_composite != nil
+    }
+
+    func openPhotoshopComposite(path: String) throws -> Int32 {
+        guard supportsPhotoshopCompositeImport, let open = api.image_open_psd_composite else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot open a Photoshop composite.")
+        }
+        guard (path as NSString).isAbsolutePath else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a local Photoshop PSD or PSB file.")
+        }
+        var image: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(open(engine, path, &image, &error), error)
+        guard image > 0 else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The Photoshop composite has no valid image identity.")
         }
         return image
     }
@@ -1797,7 +2250,64 @@ final class EngineSession: @unchecked Sendable {
         try check(api.image_export(engine, image, path, &error), error)
     }
 
+    var supportsBitmapPSD: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_export_bitmap_psd),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_export_bitmap_psd) else { return false }
+        return api.image_export_bitmap_psd != nil
+    }
+
+    var supportsBitmapThresholdPSD: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_export_bitmap_threshold_psd),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_export_bitmap_threshold_psd) else { return false }
+        return api.image_export_bitmap_threshold_psd != nil
+    }
+
+    var supportsBitmapDiffusionPSD: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_export_bitmap_diffusion_psd),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_export_bitmap_diffusion_psd) else { return false }
+        return api.image_export_bitmap_diffusion_psd != nil
+    }
+
+    var supportsDuotonePSD: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_export_duotone_psd),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_export_duotone_psd) else { return false }
+        return api.image_export_duotone_psd != nil
+    }
+
     func export(_ image: Int32, to path: String, settings: ExportSettings) throws {
+        if settings.format == .psd, settings.psdColor == .duotone {
+            guard settings.isReadyToExport, supportsDuotonePSD, let export = api.image_export_duotone_psd else {
+                throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                                  message: "Duotone PSD export is unavailable with these settings or this image engine.")
+            }
+            var error: UnsafeMutablePointer<CChar>?
+            try check(export(engine, image, path, &error), error)
+            return
+        }
+        if settings.format == .psd, settings.psdColor == .bitmap {
+            guard settings.isReadyToExport, supportsBitmapPSD, let export = api.image_export_bitmap_psd else {
+                throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                                  message: "Bitmap PSD export is unavailable with these settings or this image engine.")
+            }
+            var error: UnsafeMutablePointer<CChar>?
+            switch settings.bitmapMethod {
+            case .existing:
+                try check(export(engine, image, path, &error), error)
+            case .threshold:
+                guard supportsBitmapThresholdPSD, let convert = api.image_export_bitmap_threshold_psd else {
+                    throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                                      message: "Threshold Bitmap export requires a newer image engine.")
+                }
+                try check(convert(engine, image, path, UInt32(settings.bitmapThreshold), &error), error)
+            case .diffusion:
+                guard supportsBitmapDiffusionPSD, let convert = api.image_export_bitmap_diffusion_psd else {
+                    throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                                      message: "Diffusion Bitmap export requires a newer image engine.")
+                }
+                try check(convert(engine, image, path, &error), error)
+            }
+            return
+        }
         var value = try settings.nativeValue()
         var error: UnsafeMutablePointer<CChar>?
         if try colorInfo(image).mode == .cmyk {
@@ -1936,6 +2446,15 @@ final class EngineSession: @unchecked Sendable {
     /// reported before giving up.
     private static let historyReadAttempts = 4
 
+    /// The history revision alone. An undo event moves it; a change made
+    /// while undo is frozen has none, so an equal revision proves no change
+    /// only together with the state that could have changed.
+    func historyRevision(_ image: Int32) throws -> UInt64 {
+        var info = GlimsHistoryInfo()
+        try check(api.image_history(engine, image, nil, 0, &info), nil)
+        return info.revision
+    }
+
     /// The image's undo history as one consistent list (image_history).
     /// The engine can grow the list between the size probe and the fill;
     /// the read is retried a bounded number of times with the size it
@@ -1979,6 +2498,228 @@ final class EngineSession: @unchecked Sendable {
         var error: UnsafeMutablePointer<CChar>?
         try check(api.image_duplicate(engine, image, &result, &error), error)
         return result
+    }
+
+    /// Slot 241 (image_duplicate_merged) is present.
+    var supportsImageDuplicateMerged: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_duplicate_merged) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_duplicate_merged)
+            && api.image_duplicate_merged != nil
+    }
+
+    /// Image ▸ Duplicate with Merged Layers Only: like duplicateImage,
+    /// but the copy has one layer named `layerName` with the visible
+    /// composite, clipped to the canvas, transparency kept. Ordinary
+    /// layered images only; an adapter without slot 241 is UNSUPPORTED.
+    func duplicateImageMerged(_ image: Int32, layerName: String) throws -> Int32 {
+        guard supportsImageDuplicateMerged, let duplicate = api.image_duplicate_merged else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot duplicate merged layers.")
+        }
+        var result: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(duplicate(engine, image, layerName, &result, &error), error)
+        return result
+    }
+
+    static func isValidCanvasRotation(_ degrees: Double) -> Bool {
+        degrees.isFinite && degrees != 0 && abs(degrees) <= 359.99
+    }
+
+    var supportsRotateArbitrary: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_rotate_arbitrary) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_rotate_arbitrary)
+            && api.image_rotate_arbitrary != nil
+    }
+
+    /// Image ▸ Rotate ▸ Arbitrary: turns the whole image `degrees`
+    /// clockwise (negative is counter-clockwise) and grows the canvas to
+    /// hold it; layers without alpha take `fill` in the new corners. One
+    /// undo step. An adapter without slot 242 is UNSUPPORTED.
+    func rotateImageArbitrary(_ image: Int32, degrees: Double, fill: RecorderColor) throws {
+        guard supportsRotateArbitrary, let rotate = api.image_rotate_arbitrary else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot rotate the canvas by an arbitrary angle.")
+        }
+        var color = GlimsColor(red: fill.red, green: fill.green, blue: fill.blue, alpha: fill.alpha)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(rotate(engine, image, degrees, &color, &error), error)
+    }
+
+    /// Layer ▸ Align and Layer ▸ Distribute, in Photoshop's menu order
+    /// (GlimsLayerAlignment).
+    enum LayerAlignment: UInt32, CaseIterable, Sendable {
+        case alignTop = 1, alignVerticalCenter, alignBottom, alignLeft, alignHorizontalCenter, alignRight
+        case distributeTop, distributeVerticalCenter, distributeBottom
+        case distributeLeft, distributeHorizontalCenter, distributeRight
+
+        var isDistribute: Bool { rawValue >= Self.distributeTop.rawValue }
+
+        /// The menu title, as Photoshop names these commands.
+        var title: String {
+            switch self {
+            case .alignTop, .distributeTop: return "Top Edges"
+            case .alignVerticalCenter, .distributeVerticalCenter: return "Vertical Centers"
+            case .alignBottom, .distributeBottom: return "Bottom Edges"
+            case .alignLeft, .distributeLeft: return "Left Edges"
+            case .alignHorizontalCenter, .distributeHorizontalCenter: return "Horizontal Centers"
+            case .alignRight, .distributeRight: return "Right Edges"
+            }
+        }
+    }
+
+    var supportsAlignLayers: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_align_layers) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_align_layers)
+            && api.image_align_layers != nil
+    }
+
+    /// Moves `layers` by their visible content: Align brings each edge or
+    /// center to `reference` (a layer, or nil for the selection bounds);
+    /// Distribute spaces at least three evenly between the outermost two.
+    /// One undo step. An adapter without slot 243 is UNSUPPORTED.
+    func alignLayers(_ layers: [Int32], image: Int32, reference: Int32?, _ alignment: LayerAlignment) throws {
+        guard supportsAlignLayers, let align = api.image_align_layers else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot align layers.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try layers.withUnsafeBufferPointer { ids in
+            try check(align(engine, image, ids.baseAddress, Int32(ids.count), reference ?? 0,
+                            alignment.rawValue, &error), error)
+        }
+    }
+
+    /// The Line tool's settings (GlimsLineDrawSettings): a straight line
+    /// `width` image pixels wide with square ends, in Photoshop's ranges.
+    struct LineDrawSettings: Equatable {
+        struct Arrowheads: OptionSet, Equatable {
+            let rawValue: UInt32
+            static let start = Arrowheads(rawValue: GLIMS_LINE_ARROW_START.rawValue)
+            static let end = Arrowheads(rawValue: GLIMS_LINE_ARROW_END.rawValue)
+        }
+
+        static let widthRange = 1.0...1000.0
+        static let arrowWidthRange = 10.0...1000.0
+        static let arrowLengthRange = 10.0...5000.0
+        static let arrowConcavityRange = -50.0...50.0
+
+        var width: Double = 1
+        var color: NSColor = .black
+        var opacity: Double = 1
+        var antialias = true
+        var arrowheads: Arrowheads = []
+        /// Percent of the line width.
+        var arrowWidth: Double = 500
+        /// Percent of the line width.
+        var arrowLength: Double = 1000
+        /// Percent of the arrowhead length; positive bends the base toward the tip.
+        var arrowConcavity: Double = 0
+    }
+
+    var supportsChannelTransform: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.channel_transform_matrix_captured) else {
+            return false
+        }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.channel_transform_matrix_captured)
+            && api.channel_bounds != nil && api.channel_transform_matrix_captured != nil
+    }
+
+    /// The box a channel's coverage fills, the Quick Mask's included; nil
+    /// when it covers nothing. An adapter without channel_bounds is UNSUPPORTED.
+    func channelBounds(_ channel: Int32, image: Int32) throws -> CGRect? {
+        guard supportsChannelTransform, let read = api.channel_bounds else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot transform channels.")
+        }
+        var empty = true
+        var bounds = GlimsRect()
+        try check(read(engine, image, channel, &empty, &bounds), nil)
+        return empty ? nil : CGRect(x: Int(bounds.x), y: Int(bounds.y), width: Int(bounds.width), height: Int(bounds.height))
+    }
+
+    /// Free Transform on a channel, only while its box is still
+    /// `expectedBounds`: one undo step. The channel keeps the canvas size.
+    func transformChannel(_ channel: Int32, image: Int32, matrix: ProjectiveTransform,
+                          expectedBounds: CGRect, interpolation: Interpolation) throws {
+        guard supportsChannelTransform, let transform = api.channel_transform_matrix_captured else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot transform channels.")
+        }
+        var request = try Self.layerTransformRequest(matrix, bounds: expectedBounds, interpolation: interpolation)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(transform(engine, image, channel, &request, &error), error)
+    }
+
+    var supportsDrawLine: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.layer_draw_line) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.layer_draw_line)
+            && api.layer_draw_line != nil
+    }
+
+    /// Draws a straight line from `from` to `to` (image pixels) on `layer`,
+    /// inside the selection, as one undo step named "Line". An adapter
+    /// without slot 244 is UNSUPPORTED.
+    func drawLine(image: Int32, layer: Int32, from: CGPoint, to: CGPoint, settings: LineDrawSettings) throws {
+        guard supportsDrawLine, let draw = api.layer_draw_line else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot draw lines.")
+        }
+        var values = GlimsLineDrawSettings(
+            struct_size: UInt32(MemoryLayout<GlimsLineDrawSettings>.size),
+            width: settings.width, color: try Self.color(settings.color), opacity: settings.opacity,
+            antialias: settings.antialias, arrowheads: settings.arrowheads.rawValue,
+            arrow_width: settings.arrowWidth, arrow_length: settings.arrowLength,
+            arrow_concavity: settings.arrowConcavity)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(draw(engine, image, layer, GlimsPoint(x: from.x, y: from.y), GlimsPoint(x: to.x, y: to.y),
+                       &values, &error), error)
+    }
+
+    // MARK: One-click adjustments
+
+    /// Image > Adjust's one-click commands (GlimsAdjustment). Each acts on
+    /// the active paint target, as its upstream action does.
+    enum Adjustment: UInt32, CaseIterable, Sendable {
+        case autoLevels = 1, equalize, desaturate, addAlpha, removeAlpha
+
+        var title: String {
+            switch self {
+            case .autoLevels: return "Auto Levels"
+            case .equalize: return "Equalize"
+            case .desaturate: return "Desaturate"
+            case .addAlpha: return "Add Transparency"
+            case .removeAlpha: return "Remove Transparency"
+            }
+        }
+    }
+
+    /// Whether the adapter has the one-click adjustments (slot 245).
+    var supportsAdjustment: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.adjustment_apply) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.adjustment_apply)
+            && api.adjustment_apply != nil
+    }
+
+    /// Applies a one-click adjustment to the active paint target as one
+    /// undo step. `background` is the tool background color Remove Alpha
+    /// composites on; the other commands ignore it. An adapter without
+    /// slot 245 is UNSUPPORTED.
+    func applyAdjustment(_ image: Int32, _ adjustment: Adjustment, background: GlimsColor) throws {
+        guard supportsAdjustment, let apply = api.adjustment_apply else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot apply that adjustment.")
+        }
+        var color = background
+        var error: UnsafeMutablePointer<CChar>?
+        try check(apply(engine, image, adjustment.rawValue, &color, &error), error)
+    }
+
+    /// The recorded sRGB background variant, for replay.
+    func applyAdjustment(_ image: Int32, _ adjustment: Adjustment, background: RecorderColor) throws {
+        try applyAdjustment(image, adjustment,
+                            background: GlimsColor(red: background.red, green: background.green,
+                                                   blue: background.blue, alpha: background.alpha))
     }
 
     // MARK: Painting
@@ -2025,7 +2766,7 @@ final class EngineSession: @unchecked Sendable {
         }
 
         var target = inkStrokeTarget(channel: channel, identity: identity)
-        var settings = Self.nativeBrush(brush)
+        var settings = try nativeBrush(brush)
         var facts = GlimsStrokeCaptureFacts()
         facts.struct_size = UInt32(MemoryLayout<GlimsStrokeCaptureFacts>.size)
         var stroke: Int32 = 0
@@ -2138,7 +2879,8 @@ final class EngineSession: @unchecked Sendable {
     /// id — and returns the stroke session `continueStroke`/`endStroke`
     /// take.
     func beginStroke(image: Int32, drawable: Int32, brush: Brush, first: StrokePoint) throws -> Int32 {
-        var settings = Self.nativeBrush(brush)
+        try validateEraserBackground(brush)
+        var settings = try nativeBrush(brush)
         var point = Self.point(first)
         var stroke: Int32 = 0
         var error: UnsafeMutablePointer<CChar>?
@@ -2157,6 +2899,7 @@ final class EngineSession: @unchecked Sendable {
     /// Guarded replay must match its recorded facts before any first paint.
     func beginStrokeCapturing(image: Int32, drawable: Int32, brush: Brush, first: StrokePoint,
                               expected: StrokeCaptureFacts? = nil) throws -> (stroke: Int32, facts: StrokeCaptureFacts?) {
+        try validateEraserBackground(brush)
         guard let begin = api.stroke_begin_with_capture_facts else {
             guard expected == nil else {
                 throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
@@ -2166,7 +2909,7 @@ final class EngineSession: @unchecked Sendable {
         }
         let identity = expected?.brush ?? brush.resource
         let resource = try identity.map { try resolveResource($0, kind: .brush) } ?? 0
-        var settings = Self.nativeBrush(brush)
+        var settings = try nativeBrush(brush, recordsEraserBackground: true)
         var point = Self.point(first)
         var facts = GlimsStrokeCaptureFacts()
         facts.struct_size = UInt32(MemoryLayout<GlimsStrokeCaptureFacts>.size)
@@ -2207,17 +2950,77 @@ final class EngineSession: @unchecked Sendable {
     }
 
     func beginTabletStroke(image: Int32, drawable: Int32, brush: Brush, first: StrokeSampleV2) throws -> Int32 {
+        try validateEraserBackground(brush)
         guard let begin = api.stroke_begin_v2, api.stroke_continue_v2 != nil else {
             throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue), message: "This image engine cannot accept tablet rotation or tangential pressure.")
         }
         let resource = try brush.resource.map { try resolveResource($0, kind: .brush) } ?? 0
-        var settings = Self.nativeBrush(brush), stroke: Int32 = 0
+        var settings = try nativeBrush(brush), stroke: Int32 = 0
         var error: UnsafeMutablePointer<CChar>?
         try withTabletPacket([first]) { packet in
             try check(begin(engine, image, drawable, resource, &settings, packet, &stroke, &error), error)
         }
         guard stroke > 0 else { throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The tablet stroke did not start.") }
         return stroke
+    }
+
+    /// Requires the complete appended slot and its V2 continuation/end path.
+    var supportsTabletStrokeCapture: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.stroke_begin_v2_with_capture_facts),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.stroke_begin_v2_with_capture_facts) else {
+            return false
+        }
+        return api.stroke_begin_v2_with_capture_facts != nil && api.stroke_continue_v2 != nil && api.stroke_end != nil
+    }
+
+    /// Captures the actual brush configuration atomically with the first V2 sample.
+    /// Recorded replay requires a matching brush and fingerprint before paint.
+    func beginTabletStrokeCapturing(image: Int32, drawable: Int32, brush: Brush, first: StrokeSampleV2,
+                                    expected: StrokeCaptureFacts? = nil) throws -> (stroke: Int32, facts: StrokeCaptureFacts?) {
+        try validateEraserBackground(brush)
+        guard supportsTabletStrokeCapture, let begin = api.stroke_begin_v2_with_capture_facts else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot capture tablet strokes.")
+        }
+        guard image > 0, drawable > 0, first.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a valid target and tablet sample.")
+        }
+        if let expected { try validateStrokeCaptureFingerprint(expected.fingerprint) }
+        let identity = expected?.brush ?? brush.resource
+        let resource = try identity.map { try resolveResource($0, kind: .brush) } ?? 0
+        if identity != nil && resource == 0 {
+            throw EngineError(status: Int32(GLIMS_STATUS_NOT_FOUND.rawValue),
+                              message: "The brush could not be found for the captured tablet stroke.")
+        }
+        var settings = try nativeBrush(brush, recordsEraserBackground: true)
+        var facts = GlimsStrokeCaptureFacts()
+        facts.struct_size = UInt32(MemoryLayout<GlimsStrokeCaptureFacts>.size)
+        var stroke: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        defer {
+            for pointer in [facts.brush_name, facts.brush_collection, facts.fingerprint].compactMap({ $0 }) {
+                api.free_string(pointer)
+            }
+        }
+        try withTabletPacket([first]) { packet in
+            let status: GlimsStatus
+            if let expected {
+                status = expected.fingerprint.withCString {
+                    begin(engine, image, drawable, resource, &settings, packet, $0, &stroke, &facts, &error)
+                }
+            } else {
+                status = begin(engine, image, drawable, resource, &settings, packet, nil, &stroke, &facts, &error)
+            }
+            try check(status, error)
+        }
+        guard stroke > 0 else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The tablet stroke did not start.")
+        }
+        guard let name = facts.brush_name, let digest = facts.fingerprint else { return (stroke, nil) }
+        return (stroke, StrokeCaptureFacts(brush: .init(name: String(cString: name),
+            collection: facts.brush_collection.map { String(cString: $0) }, isInternal: facts.brush_internal),
+            fingerprint: String(cString: digest)))
     }
 
     func continueTabletStroke(_ stroke: Int32, points: [StrokeSampleV2]) throws {
@@ -2530,7 +3333,7 @@ final class EngineSession: @unchecked Sendable {
     }
 
     struct ColorBalanceSettings: Equatable {
-        struct Range: Equatable {
+        struct Range: Equatable, Codable {
             var cyanRed: Double = 0
             var magentaGreen: Double = 0
             var yellowBlue: Double = 0
@@ -2545,6 +3348,201 @@ final class EngineSession: @unchecked Sendable {
         var preserveLuminosity = true
 
         var isValid: Bool { shadows.isValid && midtones.isValid && highlights.isValid }
+    }
+
+    /// Image > Adjust > Variations' accumulated corrections. The dialog's
+    /// ring and Lighter/Darker column add to these values; the facade
+    /// applies them as one Color Balance plus Hue-Saturation undo step.
+    struct VariationsSettings: Equatable, Codable {
+        var shadows = ColorBalanceSettings.Range()
+        var midtones = ColorBalanceSettings.Range()
+        var highlights = ColorBalanceSettings.Range()
+        var lightness: Double = 0
+        var saturation: Double = 0
+
+        var isValid: Bool {
+            [shadows, midtones, highlights].allSatisfy(\.isValid)
+                && lightness.isFinite && (-1...1).contains(lightness)
+                && saturation.isFinite && (-1...1).contains(saturation)
+        }
+
+        var isIdentity: Bool {
+            shadows.cyanRed == 0 && shadows.magentaGreen == 0 && shadows.yellowBlue == 0
+                && midtones.cyanRed == 0 && midtones.magentaGreen == 0 && midtones.yellowBlue == 0
+                && highlights.cyanRed == 0 && highlights.magentaGreen == 0 && highlights.yellowBlue == 0
+                && lightness == 0 && saturation == 0
+        }
+    }
+
+    /// One rendered Variations thumbnail: straight-alpha sRGB RGBA and a
+    /// per-pixel clipping mask (255 where the corrections drove a color
+    /// channel of a visible pixel to 0 or 255 from somewhere else).
+    struct VariationsPreview {
+        let image: CGImage
+        let width: Int
+        let height: Int
+        let clipping: [UInt8]
+    }
+
+    /// Select > Color Range's settings. Sampled Colors compares one or more
+    /// sampled colors with Fuzziness 0...200; the fixed modes replace them
+    /// with a hue sector or a luma band and ignore Fuzziness.
+    struct ColorRangeSettings: Equatable, Codable {
+        enum Mode: UInt32, CaseIterable, Codable {
+            case sampled = 1, reds, yellows, greens, cyans, blues, magentas,
+                 highlights, midtones, shadows
+
+            var title: String {
+                switch self {
+                case .sampled: return "Sampled Colors"
+                case .reds: return "Reds"
+                case .yellows: return "Yellows"
+                case .greens: return "Greens"
+                case .cyans: return "Cyans"
+                case .blues: return "Blues"
+                case .magentas: return "Magentas"
+                case .highlights: return "Highlights"
+                case .midtones: return "Midtones"
+                case .shadows: return "Shadows"
+                }
+            }
+        }
+
+        /// One sampled color. Components may lie slightly outside 0...1;
+        /// the engine clamps them before comparing.
+        struct Sample: Equatable, Codable {
+            var red: Double
+            var green: Double
+            var blue: Double
+            var subtract: Bool
+        }
+
+        var mode: Mode = .sampled
+        var fuzziness: Double = 40
+        var invert = false
+        var samples: [Sample] = []
+
+        var isValid: Bool {
+            fuzziness.isFinite && (0...200).contains(fuzziness)
+                && samples.count <= Int(GLIMS_COLOR_RANGE_MAX_SAMPLES)
+                && samples.allSatisfy {
+                    $0.red.isFinite && $0.green.isFinite && $0.blue.isFinite
+                }
+                && (mode == .sampled
+                    ? (!samples.isEmpty && samples.contains { !$0.subtract })
+                    : samples.isEmpty)
+        }
+
+        /// The engine-facing settings: a fixed mode never carries samples,
+        /// though the dialog keeps them for when Sampled Colors returns.
+        var engineSettings: ColorRangeSettings {
+            guard mode != .sampled else { return self }
+            var value = self
+            value.samples = []
+            return value
+        }
+    }
+
+    /// Image > Adjust > Replace Color's settings. The sample-list rules and
+    /// the scalar property encoding live here so the panel, the Recorder
+    /// codec and the tests share one validation path. Samples are sRGB;
+    /// components may lie slightly outside 0...1, as a sampled color can.
+    struct ReplaceColorSettings: Equatable {
+        struct Sample: Equatable {
+            var red: Double
+            var green: Double
+            var blue: Double
+            var subtract: Bool
+        }
+
+        static let maximumSamples = 8
+
+        /// The operation's editable property names in declaration order.
+        static let propertyNames: [String] = {
+            var names = ["fuzziness", "sample-count"]
+            names += (0..<maximumSamples).map { "sample-\($0)" }
+            names += (0..<maximumSamples).map { "subtract-\($0)" }
+            names += ["hue", "saturation", "lightness"]
+            return names
+        }()
+
+        var fuzziness: Double = 40
+        var samples: [Sample] = []
+        var hue: Double = 0
+        var saturation: Double = 0
+        var lightness: Double = 0
+
+        var isValid: Bool {
+            fuzziness.isFinite && (0...200).contains(fuzziness)
+                && samples.count <= Self.maximumSamples
+                && samples.allSatisfy {
+                    $0.red.isFinite && $0.green.isFinite && $0.blue.isFinite
+                }
+                && [hue, saturation, lightness].allSatisfy(\.isFinite)
+                && (-180...180).contains(hue)
+                && (-100...100).contains(saturation)
+                && (-100...100).contains(lightness)
+                && samples.contains { !$0.subtract }
+        }
+
+        /// The whole settings as the operation's scalar property values.
+        /// Unused sample slots keep the operation's black/off defaults.
+        var propertyValues: [String: FilterValue] {
+            var values: [String: FilterValue] = [
+                "fuzziness": .number(fuzziness),
+                "sample-count": .integer(Int64(samples.count)),
+                "hue": .number(hue),
+                "saturation": .number(saturation),
+                "lightness": .number(lightness),
+            ]
+            for index in 0..<Self.maximumSamples {
+                let sample = samples.indices.contains(index)
+                    ? samples[index]
+                    : Sample(red: 0, green: 0, blue: 0, subtract: false)
+                values["sample-\(index)"] = .color(NSColor(srgbRed: CGFloat(Self.clamped(sample.red)),
+                                                          green: CGFloat(Self.clamped(sample.green)),
+                                                          blue: CGFloat(Self.clamped(sample.blue)),
+                                                          alpha: 1))
+                values["subtract-\(index)"] = .boolean(sample.subtract)
+            }
+            return values
+        }
+
+        /// The facade's color property accepts 0...1; the kernel clamps
+        /// samples anyway, so a wide-gamut sample is stored at its edge.
+        private static func clamped(_ value: Double) -> Double {
+            min(1, max(0, value))
+        }
+
+        /// Reads the operation's scalar properties. A missing or unreadable
+        /// row keeps its default; `isValid` then decides whether the panel's
+        /// OK is enabled.
+        init(values: [String: FilterValue] = [:]) {
+            if case .number(let value)? = values["fuzziness"] { fuzziness = value }
+            if case .number(let value)? = values["hue"] { hue = value }
+            if case .number(let value)? = values["saturation"] { saturation = value }
+            if case .number(let value)? = values["lightness"] { lightness = value }
+
+            var count = 0
+            if case .integer(let value)? = values["sample-count"] {
+                count = Int(value)
+            }
+            count = max(0, min(count, Self.maximumSamples))
+            samples = (0..<count).map { index in
+                func rgb(_ name: String) -> (Double, Double, Double) {
+                    guard case .color(let color)? = values[name],
+                          let srgb = color.usingColorSpace(.sRGB) else { return (0, 0, 0) }
+                    return (Double(srgb.redComponent), Double(srgb.greenComponent),
+                            Double(srgb.blueComponent))
+                }
+                let components = rgb("sample-\(index)")
+                let subtract: Bool
+                if case .boolean(let value)? = values["subtract-\(index)"] { subtract = value }
+                else { subtract = false }
+                return Sample(red: components.0, green: components.1,
+                              blue: components.2, subtract: subtract)
+            }
+        }
     }
 
     func colorBalanceSettings(_ filter: Int32) throws -> ColorBalanceSettings {
@@ -2669,8 +3667,13 @@ final class EngineSession: @unchecked Sendable {
         var error: UnsafeMutablePointer<CChar>?
         let status = api.filter_input_histogram(engine, filter, &raw, &error)
         try check(status, error)
+        return try decodeHistogram(raw, failure: "The input histogram could not be read.")
+    }
+
+    /// Validates and copies an owned snapshot; the caller still frees `raw`.
+    private func decodeHistogram(_ raw: GlimsHistogramSnapshot, failure: String) throws -> InputHistogram {
         func malformed() -> EngineError {
-            EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: "The input histogram could not be read.")
+            EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: failure)
         }
         guard raw.bin_count <= 4096, raw.channels & ~UInt32(63) == 0,
               let trc = ColorTRC(rawValue: raw.trc), trc != .unknown else { throw malformed() }
@@ -3098,7 +4101,8 @@ final class EngineSession: @unchecked Sendable {
     /// brush handle fail without changing pixels or history; BUSY while
     /// a stroke, a filter session or a plug-in holds the image.
     func strokeSelection(image: Int32, drawable: Int32? = nil, brush: Brush) throws {
-        var settings = Self.nativeBrush(brush)
+        try validateEraserBackground(brush)
+        var settings = try nativeBrush(brush)
         var error: UnsafeMutablePointer<CChar>?
         let resource: ResourceID
         if let identity = brush.resource {
@@ -3274,6 +4278,21 @@ final class EngineSession: @unchecked Sendable {
         var sample = GlimsSampledColor()
         var error: UnsafeMutablePointer<CChar>?
         try check(api.image_sample_color(engine, image, px, py, &sample, &error), error)
+        return SampledColor(red: sample.red, green: sample.green, blue: sample.blue, alpha: sample.alpha)
+    }
+
+    func sampleLayeredLabColor(_ image: Int32, x: Int, y: Int) throws -> SampledColor {
+        guard supportsLayeredLabSampling, let sampleLayer = api.image_sample_layered_lab else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This engine cannot sample a layered Lab image.")
+        }
+        guard let px = Int32(exactly: x), let py = Int32(exactly: y) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "The sample position is outside the supported pixel range.")
+        }
+        var sample = GlimsSampledColor()
+        var error: UnsafeMutablePointer<CChar>?
+        try check(sampleLayer(engine, image, px, py, &sample, &error), error)
         return SampledColor(red: sample.red, green: sample.green, blue: sample.blue, alpha: sample.alpha)
     }
 
@@ -3476,7 +4495,7 @@ final class EngineSession: @unchecked Sendable {
         return result == 0 ? nil : result
     }
 
-    func changeLayer(_ layer: Int32, image: Int32, _ change: LayerChange) throws {
+    private static func nativeLayerChange(_ change: LayerChange) -> GlimsLayerChange {
         var settings = GlimsLayerChange()
         settings.struct_size = UInt32(MemoryLayout<GlimsLayerChange>.size)
         var properties: UInt32 = 0
@@ -3497,8 +4516,28 @@ final class EngineSession: @unchecked Sendable {
             Self.copy(mode, into: &settings.mode)
         }
         settings.properties = properties
+        return settings
+    }
+
+    func changeLayer(_ layer: Int32, image: Int32, _ change: LayerChange) throws {
+        var settings = Self.nativeLayerChange(change)
         var error: UnsafeMutablePointer<CChar>?
         try check(api.layer_change(engine, image, layer, &settings, &error), error)
+    }
+
+    /// Never falls back to the ordinary unguarded layer-change entry.
+    func changeLabLayer(_ image: Int32, target: LabLayerFillTarget, change: LayerChange) throws {
+        guard supportsLabLayerPropertyChange, let slot = api.image_change_lab_layer_properties else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This engine cannot safely record or replay Lab layer properties.")
+        }
+        var settings = GlimsLabLayerPropertyChange()
+        settings.struct_size = UInt32(MemoryLayout<GlimsLabLayerPropertyChange>.size)
+        settings.root = target.root
+        settings.uuid = target.uuid.uuid
+        settings.change = Self.nativeLayerChange(change)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(slot(engine, image, &settings, &error), error)
     }
 
     func moveLayer(_ layer: Int32, image: Int32, by offset: CGSize) throws {
@@ -4632,6 +5671,997 @@ final class EngineSession: @unchecked Sendable {
         try check(api.image_scale(engine, image, Int32(width), Int32(height), &error), error)
     }
 
+    /// Whether this adapter scales an image with an explicit interpolation
+    /// (facade slot 234). Older adapters only use the engine's preference.
+    var supportsScaleInterpolation: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_scale_with_interpolation) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_scale_with_interpolation)
+            && api.image_scale_with_interpolation != nil
+    }
+
+    /// Image Size with an explicit resampling method; refuses on adapters
+    /// without the capability instead of silently using another method.
+    func scaleImage(_ image: Int32, width: Int, height: Int, interpolation: Interpolation) throws {
+        guard supportsScaleInterpolation, let scale = api.image_scale_with_interpolation else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot choose the Image Size resampling method.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(scale(engine, image, Int32(width), Int32(height), interpolation.rawValue, &error), error)
+    }
+
+    /// An image's resolution in pixels per inch.
+    struct ImageResolution: Equatable {
+        let x: Double
+        let y: Double
+    }
+
+    /// How `setResolution` records its change, mirroring the facade's
+    /// GlimsResolutionEdit.
+    enum ResolutionEdit: UInt32 {
+        case undoable = 0
+        case clean = 1
+    }
+
+    /// Whether this adapter has the image resolution slots (246-248).
+    /// Older adapters keep the pixel-only Image Size sheet and refuse the
+    /// resolution commands cleanly.
+    var supportsImageResolution: Bool {
+        guard let read = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_resolution),
+              let set = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_set_resolution),
+              let resize = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_resize) else { return false }
+        let size = Int(api.struct_size)
+        return size >= read + MemoryLayout.size(ofValue: api.image_resolution)
+            && size >= set + MemoryLayout.size(ofValue: api.image_set_resolution)
+            && size >= resize + MemoryLayout.size(ofValue: api.image_resize)
+            && api.image_resolution != nil && api.image_set_resolution != nil && api.image_resize != nil
+    }
+
+    /// Reads the image resolution in pixels per inch. Refuses on adapters
+    /// without slot 246.
+    func imageResolution(_ image: Int32) throws -> ImageResolution {
+        guard supportsImageResolution, let read = api.image_resolution else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot read the image resolution.")
+        }
+        var x: Double = 0
+        var y: Double = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(read(engine, image, &x, &y, &error), error)
+        return ImageResolution(x: x, y: y)
+    }
+
+    /// Sets the image resolution in pixels per inch, leaving the pixel
+    /// dimensions alone. `.clean` is the File > New creation path and
+    /// refuses an image that already has undo history. One undo step on
+    /// `.undoable`, none when the value is unchanged.
+    func setResolution(_ image: Int32, x: Double, y: Double, edit: ResolutionEdit) throws {
+        guard supportsImageResolution, let set = api.image_set_resolution else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot change the image resolution.")
+        }
+        guard ImageSizeModel.isValidResolution(x), ImageSizeModel.isValidResolution(y) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "The resolution must be between 0.005 and 1048576 pixels per inch.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(set(engine, image, x, y, edit.rawValue, &error), error)
+    }
+
+    /// Image > Image Size: sets the resolution and, when the pixel
+    /// dimensions also change, resamples them, as one undo step. A change
+    /// that leaves both untouched adds none.
+    func resizeImage(_ image: Int32, width: Int, height: Int, resolution: ImageResolution,
+                     interpolation: Interpolation) throws {
+        guard supportsImageResolution, let resize = api.image_resize else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot resize the image and its resolution together.")
+        }
+        guard ImageSizeModel.isValidPixelWidth(width), ImageSizeModel.isValidPixelWidth(height),
+              ImageSizeModel.isValidResolution(resolution.x),
+              ImageSizeModel.isValidResolution(resolution.y) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a valid pixel size and resolution.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(resize(engine, image, Int32(width), Int32(height), resolution.x, resolution.y,
+                         interpolation.rawValue, &error), error)
+    }
+
+    /// Whether this adapter has the crop-to-target-size slot (252).
+    /// Older adapters keep the plain Crop gesture and refuse the
+    /// combined command cleanly.
+    var supportsCropResize: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_crop_resize) else {
+            return false
+        }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_crop_resize)
+            && api.image_crop_resize != nil
+    }
+
+    /// The Crop tool's Fixed Target Size: crops to `rect` exactly as
+    /// `crop(image:to:)` does, then resamples to `width` x `height` with
+    /// `interpolation` and sets the resolution, as one "Crop Image" undo
+    /// step. Refuses on adapters without slot 252.
+    func cropResize(_ image: Int32, rect: CGRect, width: Int, height: Int,
+                    resolution: ImageResolution, interpolation: Interpolation) throws {
+        guard supportsCropResize, let cropResize = api.image_crop_resize else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot crop to a target size.")
+        }
+        guard ImageSizeModel.isValidPixelWidth(width), ImageSizeModel.isValidPixelWidth(height),
+              ImageSizeModel.isValidResolution(resolution.x),
+              ImageSizeModel.isValidResolution(resolution.y) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a valid pixel size and resolution.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        let area = GlimsRect(x: Int32(rect.minX.rounded()), y: Int32(rect.minY.rounded()),
+                             width: Int32(rect.width.rounded()), height: Int32(rect.height.rounded()))
+        try check(cropResize(engine, image, area, Int32(width), Int32(height), resolution.x,
+                             resolution.y, interpolation.rawValue, &error), error)
+    }
+
+    /// Layer > Matting's operations (GlimsMatting).
+    enum Matting: UInt32, CaseIterable, Sendable {
+        case defringe = 1, removeBlackMatte, removeWhiteMatte
+
+        var title: String {
+            switch self {
+            case .defringe: return "Defringe"
+            case .removeBlackMatte: return "Remove Black Matte"
+            case .removeWhiteMatte: return "Remove White Matte"
+            }
+        }
+    }
+
+    /// Layer > Group with Previous, Ungroup and Merge Group
+    /// (GlimsClippingCommand). Each is one undo step.
+    enum ClippingCommand: UInt32, CaseIterable, Sendable {
+        case groupWithPrevious = 1, ungroup, mergeGroup
+
+        var title: String {
+            switch self {
+            case .groupWithPrevious: return "Group with Previous"
+            case .ungroup: return "Ungroup"
+            case .mergeGroup: return "Merge Group"
+            }
+        }
+    }
+
+    /// Whether this adapter has the Layer > Matting slot (253). Older
+    /// adapters keep the plain layer commands and refuse matting cleanly.
+    var supportsMatting: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.layer_matting) else {
+            return false
+        }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.layer_matting)
+            && api.layer_matting != nil
+    }
+
+    /// Layer > Matting: applies `operation` to `layer` as one undo step.
+    /// `width` is 1 ... 200 for Defringe and 0 for the matte commands. An
+    /// adapter without slot 253 is UNSUPPORTED.
+    func applyMatting(_ image: Int32, layer: Int32, operation: Matting, width: Int) throws {
+        guard supportsMatting, let matting = api.layer_matting else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot apply that matting operation.")
+        }
+        switch operation {
+        case .defringe:
+            guard (1...200).contains(width) else {
+                throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                                  message: "Choose a Defringe width from 1 to 200 pixels.")
+            }
+        case .removeBlackMatte, .removeWhiteMatte:
+            guard width == 0 else {
+                throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                                  message: "\(operation.title) takes no width.")
+            }
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(matting(engine, image, layer, operation.rawValue, UInt32(width), &error), error)
+    }
+
+    /// Whether this adapter has both clipping slots (259 and 260). Older
+    /// adapters keep the plain layer tree and refuse clipping cleanly.
+    var supportsClipping: Bool {
+        guard let readOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_layer_clipping),
+              let editOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.layer_clipping_edit) else {
+            return false
+        }
+        return Int(api.struct_size) >= readOffset + MemoryLayout.size(ofValue: api.image_layer_clipping)
+            && Int(api.struct_size) >= editOffset + MemoryLayout.size(ofValue: api.layer_clipping_edit)
+            && api.image_layer_clipping != nil && api.layer_clipping_edit != nil
+    }
+
+    /// One call reporting every layer's clipping-group role, keyed by
+    /// layer id. An adapter without slot 259 is UNSUPPORTED. The palette
+    /// reads this once per reload rather than calling per row.
+    func layerClipping(_ image: Int32) throws -> [Int32: LayerClipping] {
+        guard supportsClipping, let read = api.image_layer_clipping else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot report clipping groups.")
+        }
+        var count: Int32 = 0
+        try check(read(engine, image, nil, 0, &count), nil)
+        guard count > 0 else { return [:] }
+        var rows = [GlimsLayerClipping](repeating: GlimsLayerClipping(), count: Int(count))
+        var filled: Int32 = 0
+        try rows.withUnsafeMutableBufferPointer { buffer in
+            for index in buffer.indices {
+                buffer[index].struct_size = UInt32(MemoryLayout<GlimsLayerClipping>.size)
+            }
+            try check(read(engine, image, buffer.baseAddress, count, &filled), nil)
+        }
+        var result: [Int32: LayerClipping] = [:]
+        for row in rows.prefix(Int(min(count, filled))) {
+            guard let role = LayerClipping.Role(rawValue: row.role) else { continue }
+            result[row.layer] = LayerClipping(role: role, base: row.base, group: row.group)
+        }
+        return result
+    }
+
+    /// Layer > Group with Previous, Ungroup or Merge Group on `layer`, as
+    /// one undo step. Returns the clipping group for Group with Previous
+    /// and the merged layer for Merge Group; nil for Ungroup. An adapter
+    /// without slot 260 is UNSUPPORTED.
+    @discardableResult
+    func clippingEdit(_ image: Int32, layer: Int32, command: ClippingCommand) throws -> Int32? {
+        guard supportsClipping, let edit = api.layer_clipping_edit else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot edit clipping groups.")
+        }
+        var result: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(edit(engine, image, layer, command.rawValue, &result, &error), error)
+        return result == 0 ? nil : result
+    }
+
+    /// The memory Edit > Purge frees. The raw values mirror the facade's
+    /// GlimsPurgeTarget bits, never a GIMP value.
+    struct PurgeTargets: OptionSet {
+        let rawValue: UInt32
+
+        static let undo = PurgeTargets(rawValue: 1)
+        static let clipboard = PurgeTargets(rawValue: 2)
+        static let histories = PurgeTargets(rawValue: 4)
+    }
+
+    /// Whether this adapter has the Edit > Purge slot (254). Older
+    /// adapters keep their histories and refuse the command cleanly.
+    var supportsPurge: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.edit_purge) else {
+            return false
+        }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.edit_purge)
+            && api.edit_purge != nil
+    }
+
+    /// Edit > Purge: clears the requested undo histories or the engine's
+    /// clipboard state, never pixels, and is itself not undoable. `image`
+    /// is the document for `.undo`; pass nil for the app-wide targets. An
+    /// adapter without slot 254 is UNSUPPORTED.
+    func purge(_ targets: PurgeTargets, image: Int32?) throws {
+        guard supportsPurge, let purge = api.edit_purge else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot purge memory.")
+        }
+        let known = PurgeTargets.undo.rawValue | PurgeTargets.clipboard.rawValue | PurgeTargets.histories.rawValue
+        guard !targets.isEmpty, (targets.rawValue & ~known) == 0 else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose what to purge.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(purge(engine, image ?? 0, targets.rawValue, &error), error)
+    }
+
+    /// Whether this adapter has both Image > Adjust > Variations slots
+    /// (255/256). Older adapters keep their layer commands and refuse the
+    /// command cleanly.
+    var supportsVariations: Bool {
+        guard let applyOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_variations_apply),
+              let previewOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_variations_preview) else {
+            return false
+        }
+        return Int(api.struct_size) >= applyOffset + MemoryLayout.size(ofValue: api.image_variations_apply)
+            && Int(api.struct_size) >= previewOffset + MemoryLayout.size(ofValue: api.image_variations_preview)
+            && api.image_variations_apply != nil
+            && api.image_variations_preview != nil
+    }
+
+    /// Image > Adjust > Variations: applies `settings` to `layer` as one
+    /// undo step named "Variations". An identity is refused here too, so
+    /// a caller cannot queue an empty command. An adapter without slots
+    /// 255/256 is UNSUPPORTED.
+    func applyVariations(_ image: Int32, layer: Int32, settings: VariationsSettings) throws {
+        guard supportsVariations, let apply = api.image_variations_apply else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot apply Variations.")
+        }
+        guard settings.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Variations values must be between −1 and 1.")
+        }
+        guard !settings.isIdentity else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Variations has no change to apply.")
+        }
+        var raw = Self.variationsRaw(settings)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(apply(engine, image, layer, &raw, &error), error)
+    }
+
+    /// Renders `layer`'s Variations thumbnail at most `maxSize` on its long
+    /// side. Identity settings are allowed and give the Original thumbnail.
+    /// An adapter without slots 255/256 is UNSUPPORTED.
+    func variationsPreview(_ image: Int32, layer: Int32, settings: VariationsSettings,
+                           maxSize: Int32) throws -> VariationsPreview {
+        guard supportsVariations, let preview = api.image_variations_preview else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot render Variations previews.")
+        }
+        guard settings.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Variations values must be between −1 and 1.")
+        }
+        guard (1...256).contains(maxSize) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a Variations thumbnail size from 1 to 256 pixels.")
+        }
+        var raw = Self.variationsRaw(settings)
+        var pixels = [UInt8](repeating: 0, count: Int(maxSize) * Int(maxSize) * 4)
+        var clipping = [UInt8](repeating: 0, count: Int(maxSize) * Int(maxSize))
+        var width: Int32 = 0
+        var height: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try pixels.withUnsafeMutableBufferPointer { pixelBuffer in
+            try clipping.withUnsafeMutableBufferPointer { clipBuffer in
+                let status = preview(engine, image, layer, &raw, maxSize,
+                                     pixelBuffer.baseAddress, pixelBuffer.count,
+                                     clipBuffer.baseAddress, clipBuffer.count,
+                                     &width, &height, &error)
+                try check(status, error)
+            }
+        }
+        let w = Int(width), h = Int(height)
+        guard w > 0, h > 0, w * h * 4 <= pixels.count, w * h <= clipping.count else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The Variations preview size was invalid.")
+        }
+        let data = Data(bytes: pixels, count: w * h * 4) as CFData
+        guard let provider = CGDataProvider(data: data),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cgImage = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+                                    bytesPerRow: w * 4, space: space,
+                                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                                    provider: provider, decode: nil, shouldInterpolate: true,
+                                    intent: .defaultIntent) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The Variations preview could not be built.")
+        }
+        return VariationsPreview(image: cgImage, width: w, height: h,
+                                 clipping: Array(clipping.prefix(w * h)))
+    }
+
+    private static func variationsRaw(_ settings: VariationsSettings) -> GlimsVariationsSettings {
+        func range(_ value: ColorBalanceSettings.Range) -> GlimsColorBalanceRange {
+            .init(cyan_red: value.cyanRed, magenta_green: value.magentaGreen, yellow_blue: value.yellowBlue)
+        }
+        var raw = GlimsVariationsSettings()
+        raw.struct_size = UInt32(MemoryLayout<GlimsVariationsSettings>.size)
+        raw.shadows = range(settings.shadows)
+        raw.midtones = range(settings.midtones)
+        raw.highlights = range(settings.highlights)
+        raw.lightness = settings.lightness
+        raw.saturation = settings.saturation
+        return raw
+    }
+
+    /// Image > Blend With Image and Image > Blend Channels' blend modes
+    /// (GlimsBlendMode). The values are the facade's own and never encode
+    /// a native GIMP enum.
+    enum BlendMode: UInt32, CaseIterable {
+        case normal = 0, multiply, screen, overlay, softLight, hardLight,
+             darken, lighten, difference, exclusion, add, subtract
+
+        var title: String {
+            switch self {
+            case .normal: return "Normal"
+            case .multiply: return "Multiply"
+            case .screen: return "Screen"
+            case .overlay: return "Overlay"
+            case .softLight: return "Soft Light"
+            case .hardLight: return "Hard Light"
+            case .darken: return "Darken"
+            case .lighten: return "Lighten"
+            case .difference: return "Difference"
+            case .exclusion: return "Exclusion"
+            case .add: return "Add"
+            case .subtract: return "Subtract"
+            }
+        }
+    }
+
+    /// One channel of an open image (GlimsChannelKind). NONE is meaningful
+    /// only as an optional mask and means "no mask".
+    enum ChannelKind: UInt32, CaseIterable {
+        case composite = 0, red, green, blue, gray, alpha, selection, saved
+        case none = 255
+
+        var title: String {
+            switch self {
+            case .composite: return "RGB"
+            case .red: return "Red"
+            case .green: return "Green"
+            case .blue: return "Blue"
+            case .gray: return "Gray"
+            case .alpha: return "Alpha"
+            case .selection: return "Selection"
+            case .saved: return "Saved Channel"
+            case .none: return "None"
+            }
+        }
+    }
+
+    /// A channel of an open image: `layer` 0 reads the merged visible
+    /// image, `item` names a saved channel when `kind` is `.saved`, and
+    /// `invert` flips the source color (or the mask value) before blending.
+    struct ChannelRef: Equatable {
+        var image: Int32 = 0
+        var layer: Int32 = 0
+        var kind: ChannelKind = .composite
+        var item: Int32 = 0
+        var invert: Bool = false
+
+        static let noMask = ChannelRef(kind: .none)
+
+        init(image: Int32 = 0, layer: Int32 = 0, kind: ChannelKind = .composite,
+             item: Int32 = 0, invert: Bool = false) {
+            self.image = image
+            self.layer = layer
+            self.kind = kind
+            self.item = item
+            self.invert = invert
+        }
+
+        init(kind: ChannelKind) {
+            self.init(image: 0, layer: 0, kind: kind, item: 0, invert: false)
+        }
+    }
+
+    /// Image > Blend With Image's settings. `mask` with `kind` `.none` means
+    /// no mask; every other kind contributes one scalar value per pixel.
+    struct BlendImageSettings: Equatable {
+        /// A command starts with no source; the panel fills it from its
+        /// document, layer and channel choices.
+        var source = ChannelRef.noMask
+        var mode: BlendMode = .normal
+        var opacity: Double = 1
+        var scale: Double = 1
+        var offset: Double = 0
+        var mask = ChannelRef.noMask
+
+        var validationError: String? {
+            guard source.kind != .none else { return "Choose a source channel." }
+            return EngineSession.blendNumericError(mode: mode, opacity: opacity, scale: scale, offset: offset)
+        }
+    }
+
+    /// Where Image > Blend Channels puts its one-channel result.
+    enum BlendChannelsDestination: Equatable {
+        case newChannel(String)
+        case newSelection
+        case newImage
+
+        var title: String {
+            switch self {
+            case .newChannel: return "New Channel"
+            case .newSelection: return "Selection"
+            case .newImage: return "New Document"
+            }
+        }
+
+        var rawValue: UInt32 {
+            switch self {
+            case .newChannel: return UInt32(GLIMS_CALCULATIONS_NEW_CHANNEL.rawValue)
+            case .newSelection: return UInt32(GLIMS_CALCULATIONS_NEW_SELECTION.rawValue)
+            case .newImage: return UInt32(GLIMS_CALCULATIONS_NEW_IMAGE.rawValue)
+            }
+        }
+    }
+
+    /// Image > Blend Channels' settings. `first` is the backdrop and `second`
+    /// the source; both must be single channels, never COMPOSITE or NONE.
+    struct BlendChannelsSettings: Equatable {
+        var first = ChannelRef()
+        var second = ChannelRef()
+        var mode: BlendMode = .normal
+        var opacity: Double = 1
+        var scale: Double = 1
+        var offset: Double = 0
+        var mask = ChannelRef.noMask
+        var destination: BlendChannelsDestination = .newChannel("Alpha 1")
+        /// Ignored by `.newImage`; required by the other destinations.
+        var destinationImage: Int32 = 0
+
+        /// The new channel's name; nil for the destinations that ignore it.
+        var channelName: String? {
+            if case .newChannel(let name) = destination { return name }
+            return nil
+        }
+
+        var validationError: String? {
+            guard first.kind != .none, first.kind != .composite else {
+                return "Choose a single channel for First."
+            }
+            guard second.kind != .none, second.kind != .composite else {
+                return "Choose a single channel for Second."
+            }
+            if let numeric = EngineSession.blendNumericError(mode: mode, opacity: opacity,
+                                                    scale: scale, offset: offset) {
+                return numeric
+            }
+            switch destination {
+            case .newChannel, .newSelection:
+                guard destinationImage != 0 else {
+                    return "Choose a document for the result."
+                }
+            case .newImage:
+                break
+            }
+            return nil
+        }
+    }
+
+    /// The two Image menu blend commands, named for user-visible copy and
+    /// the cached document-support refusal.
+    enum BlendCommand: String {
+        case withImage = "Blend With Image"
+        case channels = "Blend Channels"
+
+        var title: String { rawValue }
+    }
+
+    /// Why a blend command cannot run on a document with this storage layout
+    /// and color mode, or nil. Mirrors the engine's UNSUPPORTED wording;
+    /// callers add the busy and floating-selection checks.
+    static func blendDocumentRefusal(_ command: BlendCommand, layout: ImageStorageLayout,
+                                     mode: ColorMode) -> String? {
+        guard layout == .ordinary || layout == .legacyUnknown else {
+            return "\(command.title) is available for ordinary layered images only."
+        }
+        if mode == .indexed {
+            return "\(command.title) is unavailable for indexed images."
+        }
+        if mode == .lab || mode == .cmyk || mode == .multichannel {
+            return "\(command.title) is not available for component documents."
+        }
+        guard mode == .rgb || mode == .grayscale else {
+            return "\(command.title) is available for RGB and grayscale images only."
+        }
+        return nil
+    }
+
+    private static func blendNumericError(mode: BlendMode, opacity: Double,
+                                          scale: Double, offset: Double) -> String? {
+        guard mode.rawValue <= GLIMS_BLEND_SUBTRACT.rawValue else { return "Choose a blend mode." }
+        guard opacity.isFinite, opacity > 0, opacity <= 1 else {
+            return "Opacity must be greater than 0 and at most 100%."
+        }
+        guard scale.isFinite, (1...2).contains(scale) else {
+            return "Scale must be between 1 and 2."
+        }
+        guard offset.isFinite, (-1...1).contains(offset) else {
+            return "Offset must be between −1 and 1."
+        }
+        return nil
+    }
+
+    static func channelRefRaw(_ ref: ChannelRef) -> GlimsChannelRef {
+        var raw = GlimsChannelRef()
+        raw.struct_size = UInt32(MemoryLayout<GlimsChannelRef>.size)
+        raw.image = ref.image
+        raw.layer = ref.layer
+        raw.channel = ref.kind.rawValue
+        raw.item = ref.item
+        raw.invert = ref.invert ? 1 : 0
+        return raw
+    }
+
+    static func applyImageRaw(_ settings: BlendImageSettings) -> GlimsApplyImageSettings {
+        var raw = GlimsApplyImageSettings()
+        raw.struct_size = UInt32(MemoryLayout<GlimsApplyImageSettings>.size)
+        raw.source = channelRefRaw(settings.source)
+        raw.mode = settings.mode.rawValue
+        raw.opacity = settings.opacity
+        raw.scale = settings.scale
+        raw.offset = settings.offset
+        raw.mask = channelRefRaw(settings.mask)
+        return raw
+    }
+
+    static func calculationsRaw(_ settings: BlendChannelsSettings,
+                                channelName: UnsafePointer<CChar>? = nil) -> GlimsCalculationsSettings {
+        var raw = GlimsCalculationsSettings()
+        raw.struct_size = UInt32(MemoryLayout<GlimsCalculationsSettings>.size)
+        raw.first = channelRefRaw(settings.first)
+        raw.second = channelRefRaw(settings.second)
+        raw.mode = settings.mode.rawValue
+        raw.opacity = settings.opacity
+        raw.scale = settings.scale
+        raw.offset = settings.offset
+        raw.mask = channelRefRaw(settings.mask)
+        raw.destination = settings.destination.rawValue
+        raw.destination_image = settings.destinationImage
+        raw.channel_name = channelName
+        return raw
+    }
+
+    /// Whether this adapter has both Blend With Image slots (261/262).
+    /// Older adapters keep their image commands and refuse cleanly.
+    var supportsBlendImage: Bool {
+        guard let applyOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_apply_image),
+              let previewOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_apply_image_preview) else {
+            return false
+        }
+        return Int(api.struct_size) >= applyOffset + MemoryLayout.size(ofValue: api.image_apply_image)
+            && Int(api.struct_size) >= previewOffset + MemoryLayout.size(ofValue: api.image_apply_image_preview)
+            && api.image_apply_image != nil
+            && api.image_apply_image_preview != nil
+    }
+
+    /// Whether this adapter has both Blend Channels slots (263/264).
+    var supportsBlendChannels: Bool {
+        guard let calculateOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_calculations),
+              let previewOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_calculations_preview) else {
+            return false
+        }
+        return Int(api.struct_size) >= calculateOffset + MemoryLayout.size(ofValue: api.image_calculations)
+            && Int(api.struct_size) >= previewOffset + MemoryLayout.size(ofValue: api.image_calculations_preview)
+            && api.image_calculations != nil
+            && api.image_calculations_preview != nil
+    }
+
+    /// Image > Blend With Image: blends `settings`'s source into `target`
+    /// of `image` as one undo step named "Blend With Image", limited by
+    /// the current selection. Throws the engine's error string.
+    func blendImage(image: Int32, target: Int32, settings: BlendImageSettings) throws {
+        guard supportsBlendImage, let apply = api.image_apply_image else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot blend with another image.")
+        }
+        if let reason = settings.validationError {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue), message: reason)
+        }
+        var raw = Self.applyImageRaw(settings)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(apply(engine, image, target, &raw, &error), error)
+    }
+
+    /// Renders Blend With Image's blended result for display at most
+    /// `maxSide` on its long side, as straight-alpha sRGB 8-bit RGBA.
+    func blendImagePreview(image: Int32, target: Int32, settings: BlendImageSettings,
+                           maxSide: Int32) throws -> (rgba: [UInt8], width: Int, height: Int) {
+        guard supportsBlendImage, let preview = api.image_apply_image_preview else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot render a blend preview.")
+        }
+        if let reason = settings.validationError {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue), message: reason)
+        }
+        guard (1...Int(GLIMS_APPLY_IMAGE_PREVIEW_MAX)).contains(Int(maxSide)) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a blend preview size from 1 to \(GLIMS_APPLY_IMAGE_PREVIEW_MAX) pixels.")
+        }
+        var raw = Self.applyImageRaw(settings)
+        var rgba = [UInt8](repeating: 0, count: Int(maxSide) * Int(maxSide) * 4)
+        var width: Int32 = 0
+        var height: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try rgba.withUnsafeMutableBufferPointer { buffer in
+            try check(preview(engine, image, target, &raw, maxSide,
+                             buffer.baseAddress, Int32(buffer.count),
+                             &width, &height, &error), error)
+        }
+        let w = Int(width), h = Int(height)
+        guard w > 0, h > 0, w * h * 4 <= rgba.count else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The blend preview size was invalid.")
+        }
+        return (rgba: Array(rgba.prefix(w * h * 4)), width: w, height: h)
+    }
+
+    /// Image > Blend Channels: blends `settings`'s two channels and puts the
+    /// result in the destination as one undo step named "Blend Channels".
+    func blendChannels(settings: BlendChannelsSettings) throws -> (image: Int32, channel: Int32) {
+        guard supportsBlendChannels, let calculate = api.image_calculations else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot blend channels.")
+        }
+        if let reason = settings.validationError {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue), message: reason)
+        }
+        var resultImage: Int32 = 0
+        var resultItem: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        if let channelName = settings.channelName {
+            try channelName.withCString { name in
+                var raw = Self.calculationsRaw(settings, channelName: name)
+                try check(calculate(engine, &raw, &resultImage, &resultItem, &error), error)
+            }
+        } else {
+            var raw = Self.calculationsRaw(settings)
+            try check(calculate(engine, &raw, &resultImage, &resultItem, &error), error)
+        }
+        return (image: resultImage, channel: resultItem)
+    }
+
+    /// Renders Blend Channels' result as one byte per pixel, at most
+    /// `maxSide` on its long side.
+    func blendChannelsPreview(settings: BlendChannelsSettings,
+                              maxSide: Int32) throws -> (gray: [UInt8], width: Int, height: Int) {
+        guard supportsBlendChannels, let preview = api.image_calculations_preview else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot render a channel blend preview.")
+        }
+        if let reason = settings.validationError {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue), message: reason)
+        }
+        guard (1...Int(GLIMS_APPLY_IMAGE_PREVIEW_MAX)).contains(Int(maxSide)) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a blend preview size from 1 to \(GLIMS_APPLY_IMAGE_PREVIEW_MAX) pixels.")
+        }
+        var raw = Self.calculationsRaw(settings)
+        var gray = [UInt8](repeating: 0, count: Int(maxSide) * Int(maxSide))
+        var width: Int32 = 0
+        var height: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try gray.withUnsafeMutableBufferPointer { buffer in
+            try check(preview(engine, &raw, maxSide, buffer.baseAddress, Int32(buffer.count),
+                             &width, &height, &error), error)
+        }
+        let w = Int(width), h = Int(height)
+        guard w > 0, h > 0, w * h <= gray.count else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The channel blend preview size was invalid.")
+        }
+        return (gray: Array(gray.prefix(w * h)), width: w, height: h)
+    }
+
+    /// Whether this adapter has both Select > Color Range slots (257/258).
+    /// Older adapters keep their selection commands and refuse cleanly.
+    var supportsColorRange: Bool {
+        guard let selectOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.selection_color_range),
+              let previewOffset = MemoryLayout<GlimsEngineAPI>.offset(of: \.color_range_preview) else {
+            return false
+        }
+        return Int(api.struct_size) >= selectOffset + MemoryLayout.size(ofValue: api.selection_color_range)
+            && Int(api.struct_size) >= previewOffset + MemoryLayout.size(ofValue: api.color_range_preview)
+            && api.selection_color_range != nil
+            && api.color_range_preview != nil
+    }
+
+    private static func colorRangeSamples(_ settings: ColorRangeSettings) -> [GlimsColorRangeSample] {
+        settings.samples.map {
+            GlimsColorRangeSample(red: $0.red, green: $0.green, blue: $0.blue,
+                                  subtract: $0.subtract ? 1 : 0)
+        }
+    }
+
+    /// Select > Color Range: replaces the selection with `settings`'s range
+    /// as one undo step named "Color Range". A fixed mode's samples are not
+    /// sent; the dialog keeps them for when Sampled Colors returns.
+    func selectColorRange(_ image: Int32, settings: ColorRangeSettings) throws {
+        guard supportsColorRange, let select = api.selection_color_range else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot select a color range.")
+        }
+        let settings = settings.engineSettings
+        guard settings.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a sampled color and a fuzziness from 0 to 200.")
+        }
+        let samples = Self.colorRangeSamples(settings)
+        var raw = GlimsColorRangeSettings()
+        raw.struct_size = UInt32(MemoryLayout<GlimsColorRangeSettings>.size)
+        raw.mode = settings.mode.rawValue
+        raw.fuzziness = settings.fuzziness
+        raw.invert = settings.invert ? 1 : 0
+        var error: UnsafeMutablePointer<CChar>?
+        try samples.withUnsafeBufferPointer { buffer in
+            raw.sample_count = UInt32(buffer.count)
+            raw.samples = buffer.baseAddress
+            try check(select(engine, image, &raw, &error), error)
+        }
+    }
+
+    /// Renders `settings`'s color-range mask at most `maxSize` on its long
+    /// side, one byte per pixel. A fixed mode's samples are not sent.
+    func colorRangePreview(_ image: Int32, settings: ColorRangeSettings,
+                           maxSize: Int32) throws -> (width: Int, height: Int, mask: [UInt8]) {
+        guard supportsColorRange, let preview = api.color_range_preview else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot render a color range preview.")
+        }
+        let settings = settings.engineSettings
+        guard settings.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a sampled color and a fuzziness from 0 to 200.")
+        }
+        guard (1...512).contains(maxSize) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Choose a color range preview size from 1 to 512 pixels.")
+        }
+        let samples = Self.colorRangeSamples(settings)
+        var raw = GlimsColorRangeSettings()
+        raw.struct_size = UInt32(MemoryLayout<GlimsColorRangeSettings>.size)
+        raw.mode = settings.mode.rawValue
+        raw.fuzziness = settings.fuzziness
+        raw.invert = settings.invert ? 1 : 0
+        var mask = [UInt8](repeating: 0, count: Int(maxSize) * Int(maxSize))
+        var width: Int32 = 0
+        var height: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try samples.withUnsafeBufferPointer { buffer in
+            raw.sample_count = UInt32(buffer.count)
+            raw.samples = buffer.baseAddress
+            try mask.withUnsafeMutableBufferPointer { maskBuffer in
+                try check(preview(engine, image, &raw, maxSize, maskBuffer.baseAddress,
+                                  maskBuffer.count, &width, &height, &error), error)
+            }
+        }
+        let w = Int(width), h = Int(height)
+        guard (1...Int(maxSize)).contains(w), (1...Int(maxSize)).contains(h) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The color range preview size was invalid.")
+        }
+        return (width: w, height: h, mask: Array(mask.prefix(w * h)))
+    }
+
+    /// Reads an open Replace Color session's whole scalar settings. The
+    /// operation owns no config object, so every property crosses through
+    /// the generic filter property protocol.
+    func replaceColorSettings(_ filter: Int32) throws -> ReplaceColorSettings {
+        var values: [String: FilterValue] = [:]
+        for name in ReplaceColorSettings.propertyNames {
+            values[name] = try filterProperty(filter, name)
+        }
+        let settings = ReplaceColorSettings(values: values)
+        guard settings.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                              message: "The Replace Color settings could not be read.")
+        }
+        return settings
+    }
+
+    /// Writes a complete Replace Color settings to an open session. Every
+    /// property is written so a replay reproduces the committed value.
+    func setReplaceColorSettings(_ filter: Int32, to settings: ReplaceColorSettings) throws {
+        guard settings.isValid else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "Replace Color needs fuzziness 0...200, hue -180...180, saturation and lightness -100...100, and one sample to add.")
+        }
+        for name in ReplaceColorSettings.propertyNames {
+            guard let value = settings.propertyValues[name] else { continue }
+            try setFilterProperty(filter, name, to: value)
+        }
+    }
+
+    /// Whether this adapter offers Layer > Merge Visible (facade slot 235).
+    var supportsMergeVisible: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_merge_visible) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_merge_visible)
+            && api.image_merge_visible != nil
+    }
+
+    /// Merges every visible top-level layer into one, keeping hidden
+    /// layers, as one undo step. Returns the merged layer, which the
+    /// engine selects. Refuses on adapters without the capability.
+    @discardableResult
+    func mergeVisible(_ image: Int32) throws -> Int32? {
+        guard supportsMergeVisible, let merge = api.image_merge_visible else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot merge visible layers.")
+        }
+        var result: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(merge(engine, image, &result, &error), error)
+        return result == 0 ? nil : result
+    }
+
+    /// Whether the adapter has Layer via Copy / Layer via Cut (slot 236).
+    var supportsSelectionToNewLayer: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.selection_to_new_layer) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.selection_to_new_layer)
+            && api.selection_to_new_layer != nil
+    }
+
+    /// Layer via Copy (`.copy`) / Layer via Cut (`.move`): the selected
+    /// pixels of the layer `target` become a new layer directly above it,
+    /// as one undo step, and the selection is cleared. Returns the new
+    /// layer. Admission is `floatSelection`'s, plus FAILED for a mask or
+    /// channel target. Refuses on adapters without the capability.
+    @discardableResult
+    func selectionToNewLayer(_ image: Int32, target: Int32, mode: FloatMode) throws -> Int32 {
+        guard supportsSelectionToNewLayer, let toLayer = api.selection_to_new_layer else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot make a layer from the selection.")
+        }
+        var result: Int32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        try check(toLayer(engine, image, target, mode.rawValue, &result, &error), error)
+        return result
+    }
+
+    /// Whether the adapter has Select ▸ Modify ▸ Smooth (slot 238).
+    var supportsSelectionSmooth: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.selection_smooth) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.selection_smooth)
+            && api.selection_smooth != nil
+    }
+
+    /// The largest Smooth radius the engine accepts, in pixels.
+    static let selectionSmoothMaxRadius = Int(GLIMS_SELECTION_SMOOTH_MAX_RADIUS)
+
+    /// Select ▸ Modify ▸ Smooth: the selection becomes the median of the
+    /// mask over the square of `radius` pixels around each pixel, as one
+    /// undo step. Refuses on adapters without the capability.
+    func smoothSelection(_ image: Int32, radius: Int) throws {
+        guard supportsSelectionSmooth, let smooth = api.selection_smooth else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot smooth the selection.")
+        }
+        guard (1...Self.selectionSmoothMaxRadius).contains(radius) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                              message: "The smoothing radius must be 1 to \(Self.selectionSmoothMaxRadius) pixels.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(smooth(engine, image, UInt32(radius), &error), error)
+    }
+
+    /// Whether the adapter has Select ▸ Similar (slot 239).
+    var supportsSelectionSimilar: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.selection_similar) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.selection_similar)
+            && api.selection_similar != nil
+    }
+
+    /// Select ▸ Similar: adds every pixel within `options.threshold` of the
+    /// range of colors the selection holds, sampling the active drawable
+    /// or, with `sampleMerged`, the composite. One undo step. Only the
+    /// threshold, antialias and sample-merged settings apply.
+    func selectSimilar(_ image: Int32, options: SelectOptions) throws {
+        guard supportsSelectionSimilar, let similar = api.selection_similar else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot select similar colors.")
+        }
+        var settings = Self.selectOptions(options)
+        var error: UnsafeMutablePointer<CChar>?
+        try check(similar(engine, image, &settings, &error), error)
+    }
+
+    var supportsDrawableHistogram: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.drawable_histogram) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.drawable_histogram)
+            && api.drawable_histogram != nil
+    }
+
+    /// Image > Histogram: one drawable's histogram (0 = the single selected
+    /// drawable), in its own TRC, weighted by the selection. Read-only.
+    func drawableHistogram(_ image: Int32, drawable: Int32) throws -> InputHistogram {
+        guard supportsDrawableHistogram, let read = api.drawable_histogram else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot show a histogram.")
+        }
+        var raw = GlimsHistogramSnapshot()
+        raw.struct_size = UInt32(MemoryLayout<GlimsHistogramSnapshot>.size)
+        defer { api.free_histogram_snapshot(&raw) }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(read(engine, image, drawable, &raw, &error), error)
+        return try decodeHistogram(raw, failure: "The histogram could not be read.")
+    }
+
     /// Resolves the caller's color once, at execution, and returns the exact
     /// owned value used by the native call for semantic recording.
     @discardableResult
@@ -5418,6 +7448,24 @@ final class EngineSession: @unchecked Sendable {
         try check(api.guide_remove(engine, image, guide, &error), error)
     }
 
+    /// Whether this adapter has Clear Guides (slot 249).
+    var supportsClearGuides: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.image_clear_guides) else { return false }
+        return Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.image_clear_guides)
+            && api.image_clear_guides != nil
+    }
+
+    /// Removes every ordinary guide as one undo step; custom tool-owned
+    /// guides stay, and an image without ordinary guides is left unchanged.
+    func clearGuides(_ image: Int32) throws {
+        guard supportsClearGuides, let clear = api.image_clear_guides else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot clear guides.")
+        }
+        var error: UnsafeMutablePointer<CChar>?
+        try check(clear(engine, image, &error), error)
+    }
+
     // MARK: Grid
 
     /// How the image's display grid renders its lines (GlimsGridStyle).
@@ -5873,19 +7921,107 @@ final class EngineSession: @unchecked Sendable {
                          xtilt: point.xTilt, ytilt: point.yTilt, time_ms: point.timeMilliseconds)
     }
 
+    /// Refuses an Eraser background on adapters that do not advertise
+    /// GLIMS_BRUSH_FEATURE_ERASER_BACKGROUND (bit 0 of brush_settings_features).
+    private func validateEraserBackground(_ brush: Brush) throws {
+        guard brush.tool == .eraser, brush.eraserBackground != nil else { return }
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.brush_settings_features),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.brush_settings_features),
+              let features = api.brush_settings_features, features() & 1 != 0 else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot use the selected eraser background color.")
+        }
+    }
+
+    /// GLIMS_BRUSH_FEATURE_PAINT_OPTIONS, bit 1 of brush_settings_features.
+    private static let paintOptionsFeature: UInt64 = 1 << 1
+
+    /// Whether the engine reads GlimsBrushSettings' paint options tail
+    /// (mode, spacing, fade, clone pattern).
+    var supportsPaintOptions: Bool {
+        guard let offset = MemoryLayout<GlimsEngineAPI>.offset(of: \.brush_settings_features),
+              Int(api.struct_size) >= offset + MemoryLayout.size(ofValue: api.brush_settings_features),
+              let features = api.brush_settings_features else { return false }
+        return features() & Self.paintOptionsFeature != 0
+    }
+
     /// A Brush's captured settings as the facade's GlimsBrushSettings:
     /// nil option numbers become -1 (the engine's default for that tool).
-    private static func nativeBrush(_ brush: Brush) -> GlimsBrushSettings {
-        GlimsBrushSettings(struct_size: UInt32(MemoryLayout<GlimsBrushSettings>.size),
-                           size: brush.size, opacity: brush.opacity,
-                           red: brush.red, green: brush.green, blue: brush.blue,
-                           pressure_size: brush.pressureSize,
-                           tool: brush.tool.rawValue,
-                           hardness: brush.hardness ?? -1, rate: brush.rate ?? -1,
-                           flow: brush.flow ?? -1, exposure: brush.exposure ?? -1,
-                           tones: brush.tones.rawValue, anti_erase: brush.antiErase,
-                           source_drawable: brush.source?.drawable ?? 0,
-                           source_x: brush.source?.x ?? 0, source_y: brush.source?.y ?? 0)
+    /// Paint options need an engine that reads them, and a clone pattern's
+    /// identity resolves here, on the engine worker.
+    private func nativeBrush(_ brush: Brush, recordsEraserBackground: Bool = false) throws -> GlimsBrushSettings {
+        var native = GlimsBrushSettings()
+        native.struct_size = UInt32(MemoryLayout<GlimsBrushSettings>.size)
+        native.size = brush.size
+        native.opacity = brush.opacity
+        native.red = brush.red
+        native.green = brush.green
+        native.blue = brush.blue
+        native.pressure_size = brush.pressureSize
+        native.tool = brush.tool.rawValue
+        native.hardness = brush.hardness ?? -1
+        native.rate = brush.rate ?? -1
+        native.flow = brush.flow ?? -1
+        native.exposure = brush.exposure ?? -1
+        native.tones = brush.tones.rawValue
+        native.anti_erase = brush.antiErase
+        native.source_drawable = brush.source?.drawable ?? 0
+        native.source_x = brush.source?.x ?? 0
+        native.source_y = brush.source?.y ?? 0
+        native.has_eraser_background = brush.eraserBackground != nil
+        native.eraser_background_red = brush.eraserBackground?.red ?? 0
+        native.eraser_background_green = brush.eraserBackground?.green ?? 0
+        native.eraser_background_blue = brush.eraserBackground?.blue ?? 0
+        native.record_eraser_background = recordsEraserBackground && brush.tool == .eraser && brush.eraserBackground != nil
+        guard brush.hasPaintOptions else { return native }
+
+        guard supportsPaintOptions else {
+            throw EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                              message: "This image engine cannot paint with a blend mode, spacing, fade or pattern.")
+        }
+        let mode = Array(brush.paintMode.utf8)
+        guard mode.count < MemoryLayout.size(ofValue: native.paint_mode), !mode.contains(0) else {
+            throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue), message: "The engine has no such paint mode.")
+        }
+        withUnsafeMutableBytes(of: &native.paint_mode) { bytes in
+            bytes.copyBytes(from: mode)
+        }
+        if let spacing = brush.spacing {
+            guard PaintModes.spacingRange.contains(spacing) else {
+                throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                                  message: "Spacing must be from 1% to 1000% of the brush size.")
+            }
+            native.spacing = spacing
+        }
+        if let fade = brush.fade {
+            guard (1...PaintModes.maxFadeSteps).contains(fade.steps) else {
+                throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                                  message: "A fade must be from 1 to \(PaintModes.maxFadeSteps) steps.")
+            }
+            native.fade_steps = UInt32(fade.steps)
+            native.fade_target = fade.target.rawValue
+            if fade.target == .background {
+                guard let background = brush.fadeBackground else {
+                    throw EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                                      message: "A fade to the background needs the background color.")
+                }
+                native.fade_background_red = background.red
+                native.fade_background_green = background.green
+                native.fade_background_blue = background.blue
+            }
+        }
+        if let pattern = brush.clonePattern {
+            let resource = try resolveResource(pattern.resource, kind: .pattern)
+            guard resource != 0 else {
+                throw EngineError(status: Int32(GLIMS_STATUS_NOT_FOUND.rawValue),
+                                  message: "The clone pattern \(pattern.resource.name) could not be found.")
+            }
+            native.clone_source = GLIMS_CLONE_FROM_PATTERN.rawValue
+            native.clone_pattern_aligned = pattern.aligned
+            native.clone_pattern = resource
+            native.source_drawable = 0
+        }
+        return native
     }
 
     private static func layer(_ row: GlimsLayerInfo) -> Layer {
@@ -5902,7 +8038,7 @@ final class EngineSession: @unchecked Sendable {
                      hasMask: row.has_mask, isSelected: row.selected, opacity: row.opacity,
                      bounds: CGRect(x: Int(row.bounds.x), y: Int(row.bounds.y),
                                     width: Int(row.bounds.width), height: Int(row.bounds.height)),
-                     filterCount: Int(row.filter_count))
+                     filterCount: Int(row.filter_count), clipping: .none)
     }
 }
 

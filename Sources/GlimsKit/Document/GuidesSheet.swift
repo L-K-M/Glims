@@ -5,6 +5,11 @@ import AppKit
 /// order and selection preservation. No AppKit state, so the rules are
 /// unit-testable without an engine.
 enum GuidesSheetLogic {
+    /// View ▸ Clear Guides has ordinary guides to remove and no lock on them.
+    static func canClear(guideCount: Int, locksGuides: Bool) -> Bool {
+        guideCount > 0 && !locksGuides
+    }
+
     /// Strictly parses a decimal integer position: digits only, in
     /// canonical form — no whitespace, sign, decimal point, padding or
     /// any other decoration. Anything else is not a position.
@@ -55,8 +60,13 @@ enum GuidesSheetLogic {
 /// pixels, the file's dirty state, export or print.
 struct GuideViewState {
     var showsGuides = true
+    /// View ▸ Lock Guides: existing guides cannot be dragged. New guides
+    /// can still come out of the rulers, as in Photoshop.
+    var locksGuides = false
     var menuState: NSControl.StateValue { showsGuides ? .on : .off }
+    var lockMenuState: NSControl.StateValue { locksGuides ? .on : .off }
     mutating func toggle() { showsGuides.toggle() }
+    mutating func toggleLock() { locksGuides.toggle() }
 }
 
 /// Image ▸ Guides…: the document-owned guide management sheet. It lists

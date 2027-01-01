@@ -82,6 +82,30 @@ final class RecorderFileCodecTests: XCTestCase {
         XCTAssertEqual(value.records[9].outcome, .cancelled(""))
     }
 
+    func testRemovingLoadedRowPreservesOtherCommandsAndSourceMetadata() throws {
+        let original = try RecorderFileCodec.decode(bytes(allFamilies))
+        let edited = try original.removingRecord(at: 7)
+        XCTAssertEqual(edited.recordingID, original.recordingID)
+        XCTAssertEqual(edited.name, original.name)
+        XCTAssertEqual(edited.origin, original.origin)
+        XCTAssertEqual(edited.symbols, original.symbols)
+        XCTAssertEqual(edited.records.map(\.ordinal), Array(0..<9))
+        XCTAssertEqual(edited.records[7].outcome, .failure("Engine refused\nunchanged"))
+        XCTAssertEqual(edited.records[8].outcome, .cancelled(""))
+        XCTAssertEqual(try RecorderFileCodec.decode(RecorderFileCodec.encode(edited)), edited)
+        XCTAssertEqual(original.records.count, 10)
+        XCTAssertThrowsError(try original.removingRecord(at: -1))
+        XCTAssertThrowsError(try original.removingRecord(at: 10))
+    }
+
+    func testRemovingEarlierLoadedRowKeepsTheLaterTargetBinding() throws {
+        let original = try RecorderFileCodec.decode(bytes(allFamilies))
+        let edited = try original.removingRecord(at: 0)
+        XCTAssertEqual(edited.records[6].outcome, original.records[7].outcome)
+        XCTAssertEqual(edited.records[6].ordinal, 6)
+        XCTAssertEqual(try RecorderFileCodec.decode(RecorderFileCodec.encode(edited)), edited)
+    }
+
     func testEncoderHasIndependentCanonicalBytes() throws {
         let value = RecorderFileValue(recordingID: recordingID, name: "Named", origin: origin, symbols: [],
             records: [.init(ordinal: 0, outcome: .success(.scale(width: 1, height: 1), .none))])
@@ -190,6 +214,145 @@ final class RecorderFileCodecTests: XCTestCase {
                                                        descriptions: .init(), bindings: [:])
         XCTAssertEqual(snapshot, expected)
         XCTAssertEqual(try RecorderFileCodec.decode(RecorderFileCodec.encode(snapshot)), expected)
+    }
+
+    func testArbitraryRotationFileKeepsTheAngleAndFill() throws {
+        let command = #"{"tag":"rotateCanvas","degrees":-12.375,"fill":{"space":"srgb","red":0.1,"green":0.2,"blue":0.3,"alpha":0.75}}"#
+        let fixture = replace(document(success(command)), #""version":1"#, #""version":28"#)
+        let value = try RecorderFileCodec.decode(bytes(fixture))
+        let encoded = try RecorderFileCodec.encode(value)
+        let prepared = try RecorderFileSemanticBridge.prepare(value)
+        guard case .success(.rotateCanvas(let degrees, let fill)) = prepared.log.records.first?.resolution else {
+            return XCTFail("The saved rotation was lost")
+        }
+        XCTAssertEqual(degrees, -12.375)
+        XCTAssertEqual(fill, try RecorderColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 0.75))
+        let snapshot = try RecorderFileCodec.snapshot(prepared.log, recordingID: value.recordingID,
+            name: value.name, origin: value.origin, descriptions: .init(), bindings: [:])
+        XCTAssertEqual(snapshot, value)
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains(#""version":28"#))
+        XCTAssertEqual(try RecorderFileCodec.decode(encoded), value)
+
+        for degrees in ["-359.99", "359.99", "0.001"] {
+            XCTAssertNoThrow(try RecorderFileCodec.decode(bytes(replace(fixture, "-12.375", degrees))))
+        }
+        for (before, after) in [("-12.375", "0"), ("-12.375", "-360"), ("-12.375", "360"), ("-12.375", "1e999"),
+                                (#""alpha":0.75"#, #""alpha":2"#), (#""space":"srgb""#, #""space":"cmyk""#),
+                                (#""degrees":"#, #""extra":0,"degrees":"#), (#""version":28"#, #""version":27"#),
+                                (#""kind":"none""#, #""kind":"layer","symbol":"66666666-6666-6666-6666-666666666666""#),
+                                (command, #"{"tag":"transformImage","transform":"rotate90"}"#)] {
+            XCTAssertThrowsError(try RecorderFileCodec.decode(bytes(replace(fixture, before, after))))
+        }
+    }
+
+    func testSmoothSelectionFileKeepsTheWholePixelRadius() throws {
+        let maximum = EngineSession.selectionSmoothMaxRadius
+        let command = #"{"tag":"smoothSelection","radius":7}"#
+        let fixture = replace(document(success(command)), #""version":1"#, #""version":29"#)
+        let value = try RecorderFileCodec.decode(bytes(fixture))
+        guard case .success(.smoothSelection(let radius), .none) = value.records[0].outcome else {
+            return XCTFail("The saved Smooth Selection was lost")
+        }
+        XCTAssertEqual(radius, 7)
+        let encoded = try RecorderFileCodec.encode(value)
+        let encodedText = String(decoding: encoded, as: UTF8.self)
+        XCTAssertTrue(encodedText.contains(#""version":29"#))
+        XCTAssertTrue(encodedText.contains(#""tag":"smoothSelection""#))
+        XCTAssertTrue(encodedText.contains(#""radius":7"#))
+        XCTAssertEqual(try RecorderFileCodec.decode(encoded), value)
+        let callerInvalid = RecorderFileValue(recordingID: recordingID, name: "Named", origin: origin, symbols: [],
+            records: [.init(ordinal: 0, outcome: .success(.smoothSelection(radius: maximum + 1), .none))])
+        XCTAssertThrowsError(try RecorderFileCodec.encode(callerInvalid))
+        let prepared = try RecorderFileSemanticBridge.prepare(value)
+        guard case .success(.smoothSelection(let preparedRadius)) = prepared.log.records.first?.resolution else {
+            return XCTFail("The prepared Smooth Selection was lost")
+        }
+        XCTAssertEqual(preparedRadius, 7)
+        let snapshot = try RecorderFileCodec.snapshot(prepared.log, recordingID: value.recordingID,
+            name: value.name, origin: value.origin, descriptions: .init(), bindings: [:])
+        XCTAssertEqual(snapshot, value)
+
+        for radius in [1, maximum] {
+            let boundary = replace(fixture, #""radius":7"#, "\"radius\":" + String(radius))
+            XCTAssertNoThrow(try RecorderFileCodec.decode(bytes(boundary)), String(radius))
+        }
+        for radius in [0, maximum + 1, -1] {
+            rejects(replace(fixture, #""radius":7"#, "\"radius\":" + String(radius)), reason: "Invalid integer")
+        }
+        for malformed in [#""7""#, "null", "true", "1.5", "1e1", "01"] {
+            XCTAssertThrowsError(try RecorderFileCodec.decode(bytes(replace(fixture, #""radius":7"#, "\"radius\":" + malformed))), malformed)
+        }
+
+        rejects(replace(fixture, #""version":29"#, #""version":28"#), reason: "version 29")
+        let bound = document(success(command, binding: transformBinding), symbols: transformSymbolJSON)
+        XCTAssertThrowsError(try RecorderFileCodec.decode(bytes(replace(bound, #""version":1"#, #""version":29"#))))
+        rejects(replace(fixture, command, #"{"tag":"scale","width":1,"height":1}"#), reason: "Version 29")
+        rejects(replace(fixture, #","radius":7"#, ""), reason: "Missing or unknown object fields")
+    }
+
+    private let adjustmentSymbolJSON = #"{"id":"77777777-7777-7777-7777-777777777777","description":{"name":"Adjust me","kind":"pixel","ancestors":[],"siblingIndex":0,"bounds":{"x":0,"y":0,"width":41,"height":29}}}"#
+    private let adjustmentBinding = #"{"kind":"context","context":{"layers":["77777777-7777-7777-7777-777777777777"],"channels":[],"target":{"kind":"layer","symbol":"77777777-7777-7777-7777-777777777777"},"masks":[{"owner":"77777777-7777-7777-7777-777777777777","isPresent":false,"enabled":false,"editing":false,"showing":false}],"quickMask":{"enabled":false,"inverted":false,"color":{"space":"srgb","red":1,"green":1,"blue":1,"alpha":1}}}}"#
+
+    func testAdjustmentFileKeepsTheKindAndBackground() throws {
+        let command = #"{"tag":"adjustment","adjustment":"removeAlpha","background":{"space":"srgb","red":0.2,"green":0.35,"blue":0.6,"alpha":0.8}}"#
+        let fixture = replace(document(success(command, binding: adjustmentBinding), symbols: adjustmentSymbolJSON),
+                              #""version":1"#, #""version":30"#)
+        let value = try RecorderFileCodec.decode(bytes(fixture))
+        guard case .success(.adjustment(let adjustment, let background), .context) = value.records[0].outcome else {
+            return XCTFail("The saved adjustment was lost")
+        }
+        XCTAssertEqual(adjustment, .removeAlpha)
+        XCTAssertEqual(background.red, 0.2)
+        let encoded = try RecorderFileCodec.encode(value)
+        let encodedText = String(decoding: encoded, as: UTF8.self)
+        XCTAssertTrue(encodedText.contains(#""version":30"#))
+        XCTAssertTrue(encodedText.contains(#""tag":"adjustment""#))
+        XCTAssertEqual(try RecorderFileCodec.decode(encoded), value)
+        let prepared = try RecorderFileSemanticBridge.prepare(value)
+        guard case .success(.adjustment(let preparedAdjustment, _)) = prepared.log.records.first?.resolution else {
+            return XCTFail("The prepared adjustment was lost")
+        }
+        XCTAssertEqual(preparedAdjustment, .removeAlpha)
+        guard case .success(_, let capturedBinding) = value.records[0].outcome else {
+            return XCTFail("The adjustment record has no capture-time binding")
+        }
+        let symbol = UUID(uuidString: "77777777-7777-7777-7777-777777777777")!
+        let description = RecorderTargetDescription(name: "Adjust me", kind: .pixel, ancestors: [],
+            siblingIndex: 0, bounds: .init(x: 0, y: 0, width: 41, height: 29))
+        var catalog = RecorderDescriptionCatalog()
+        catalog.acceptFirst([symbol: .available(description)])
+        let snapshot = try RecorderFileCodec.snapshot(prepared.log, recordingID: value.recordingID,
+            name: value.name, origin: value.origin, descriptions: catalog, bindings: [0: capturedBinding])
+        XCTAssertEqual(snapshot, value)
+
+        rejects(replace(fixture, #""version":30"#, #""version":29"#), reason: "version 30")
+        rejects(replace(fixture, "removeAlpha", "sepia"), reason: "Unknown one-click adjustment")
+        rejects(replace(replace(fixture, command, #"{"tag":"scale","width":1,"height":1}"#), adjustmentBinding, #"{"kind":"none"}"#),
+                reason: "Version 30")
+        rejects(replace(fixture, #","background":{"space":"srgb","red":0.2,"green":0.35,"blue":0.6,"alpha":0.8}"#, ""),
+                reason: "Missing or unknown object fields")
+    }
+
+    func testTargetDependentAdjustmentCannotSaveWithoutItsCapturedContext() throws {
+        let command = #"{"tag":"adjustment","adjustment":"desaturate","background":{"space":"srgb","red":0,"green":0,"blue":0,"alpha":1}}"#
+        let fixture = replace(document(success(command, binding: adjustmentBinding), symbols: adjustmentSymbolJSON),
+                              #""version":1"#, #""version":30"#)
+        let value = try RecorderFileCodec.decode(bytes(fixture))
+        let prepared = try RecorderFileSemanticBridge.prepare(value)
+        let symbol = UUID(uuidString: "77777777-7777-7777-7777-777777777777")!
+        let description = RecorderTargetDescription(name: "Adjust me", kind: .pixel, ancestors: [],
+            siblingIndex: 0, bounds: .init(x: 0, y: 0, width: 41, height: 29))
+        var catalog = RecorderDescriptionCatalog()
+        catalog.acceptFirst([symbol: .available(description)])
+        guard case .success(_, let capturedBinding) = value.records[0].outcome else {
+            return XCTFail("The adjustment record has no capture-time binding")
+        }
+        XCTAssertNoThrow(try RecorderFileCodec.snapshot(prepared.log, recordingID: value.recordingID,
+            name: value.name, origin: value.origin, descriptions: catalog, bindings: [0: capturedBinding]))
+        XCTAssertThrowsError(try RecorderFileCodec.snapshot(prepared.log, recordingID: value.recordingID,
+            name: value.name, origin: value.origin, descriptions: catalog, bindings: [0: .none])) {
+            XCTAssertTrue($0.localizedDescription.contains("Command and binding kinds disagree"), $0.localizedDescription)
+        }
     }
 
     func testLayerTransformKeepsExactCoefficientsAndNamedInterpolation() throws {

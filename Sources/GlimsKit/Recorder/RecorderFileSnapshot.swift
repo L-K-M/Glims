@@ -7,7 +7,7 @@ extension RecorderFileCodec {
     /// triggers a late lookup or a successfully encoded prefix.
     static func snapshot(_ log: RecorderLog<SemanticImageCommand>, recordingID: UUID, name: String,
                          origin: RecorderFileValue.Origin, descriptions: RecorderDescriptionCatalog,
-                         bindings: [Int: RecorderBindingDescription]) throws -> RecorderFileValue {
+                         bindings: [Int: RecorderBindingDescription], produced: [Int: UUID] = [:]) throws -> RecorderFileValue {
         guard !log.isRecording, !log.isReplaying, log.pendingCount == 0 else {
             throw RecorderFileError.invalid("Stop recording/replay and wait for every accepted command before saving.")
         }
@@ -27,9 +27,13 @@ extension RecorderFileCodec {
                 case .selectionShape(.polygon(let points), _):
                     guard points.count <= RecorderFileLimits.points - pointCount else { throw RecorderFileError.invalid("Invalid polygon point count.") }
                     pointCount += points.count
+                case .completeLabLayerStroke(let stroke):
+                    pointCount += try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
                 case .completeLabStroke(let stroke):
                     pointCount += try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
                 case .completeInkStroke(let stroke):
+                    pointCount += try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
+                case .completeTabletStroke(let stroke):
                     pointCount += try RecorderFileLimits.tabletStrokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
                 case .completeStroke(let stroke):
                     let count = try RecorderFileLimits.strokePointCount(stroke.trace, remaining: RecorderFileLimits.points - pointCount)
@@ -42,12 +46,16 @@ extension RecorderFileCodec {
                 else if value.isTargetIndependent { binding = .none }
                 else { throw RecorderFileError.invalid("This older command has no capture-time binding description; record it again.") }
                 required.formUnion(try referencedSymbols(binding))
+                // A produced symbol's description is captured with its
+                // row, so it joins the emitted symbols without becoming an
+                // input anyone has to bind.
+                if let symbol = produced[record.ordinal] { required.insert(symbol) }
                 guard required.count <= RecorderFileLimits.symbols else { throw RecorderFileError.invalid("Too many recording symbols.") }
                 outcome = .success(value, binding)
             case .failure(let reason): outcome = .failure(reason)
             case .cancelled(let reason): outcome = .cancelled(reason)
             }
-            return .init(ordinal: record.ordinal, outcome: outcome)
+            return .init(ordinal: record.ordinal, outcome: outcome, produces: produced[record.ordinal])
         }
         let symbols = try required.sorted { $0.uuidString < $1.uuidString }.map { id -> RecorderFileValue.Symbol in
             guard let observation = descriptions.values[id] else { throw RecorderFileError.invalid("An original target description is missing; record it again.") }
@@ -65,6 +73,12 @@ extension RecorderFileCommand {
     init(_ command: SemanticImageCommand) throws {
         func point(_ value: CGPoint) -> Point { .init(x: Double(value.x), y: Double(value.y)) }
         func rect(_ value: CGRect) -> Rect { .init(x: Double(value.origin.x), y: Double(value.origin.y), width: Double(value.size.width), height: Double(value.size.height)) }
+        func wholePixel(_ value: CGFloat) throws -> Int {
+            guard value == value.rounded(), abs(value) <= 524288 else {
+                throw RecorderFileError.invalid("A recorded layer move offset must be a whole number of pixels within ±524288.")
+            }
+            return Int(value)
+        }
         func options(_ value: EngineSession.SelectOptions) -> Options {
             let operation: Operation
             switch value.operation {
@@ -103,6 +117,18 @@ extension RecorderFileCommand {
             case .fromAlpha: command = .fromAlpha
             }
             self = .selectCommand(command, radius: radius)
+        case .smoothSelection(let radius):
+            self = .smoothSelection(radius: radius)
+        case .adjustment(let adjustment, let background):
+            let value: RecorderFileCommand.Adjustment
+            switch adjustment {
+            case .autoLevels: value = .autoLevels
+            case .equalize: value = .equalize
+            case .desaturate: value = .desaturate
+            case .addAlpha: value = .addAlpha
+            case .removeAlpha: value = .removeAlpha
+            }
+            self = .adjustment(value, background: background)
         case .channelToSelection(let operation):
             let value: Operation
             switch operation {
@@ -122,9 +148,44 @@ extension RecorderFileCommand {
             case .flipVertical: transform = .flipVertical
             }
             self = .transformImage(transform)
+        case .rotateCanvas(let degrees, let fill):
+            self = .rotateCanvas(degrees: degrees, fill: fill)
         case .scale(let width, let height): self = .scale(width: width, height: height)
+        case .scaleWithInterpolation(let width, let height, let interpolation):
+            self = .scaleWithInterpolation(width: width, height: height, interpolation: .init(interpolation))
+        case .setResolution(let x, let y):
+            self = .setResolution(x: x, y: y)
+        case .resize(let width, let height, let xResolution, let yResolution, let interpolation):
+            self = .resize(width: width, height: height, xResolution: xResolution,
+                           yResolution: yResolution, interpolation: .init(interpolation))
         case .resizeCanvas(let width, let height, let offset, let fill): self = .resizeCanvas(width: width, height: height, offset: point(offset), fill: fill)
         case .crop(let value): self = .crop(rect(value))
+        case .cropResize(let value, let width, let height, let xResolution, let yResolution, let interpolation):
+            self = .cropResize(rect: rect(value), width: width, height: height,
+                               xResolution: xResolution, yResolution: yResolution,
+                               interpolation: .init(interpolation))
+        case .moveLayer(let offset):
+            self = .moveLayer(offset: .init(x: try wholePixel(offset.width), y: try wholePixel(offset.height)))
+        case .duplicateLayers: self = .duplicateLayers
+        case .deleteLayers: self = .deleteLayers
+        case .mergeVisible: self = .mergeVisible
+        case .addLayerMask(let source, let edit):
+            self = .addLayerMask(source: RecorderFileCommand.MaskSource(source), edit: edit)
+        case .matting(let operation, let width):
+            let value: RecorderFileCommand.Matting
+            switch operation {
+            case .defringe: value = .defringe
+            case .removeBlackMatte: value = .removeBlackMatte
+            case .removeWhiteMatte: value = .removeWhiteMatte
+            }
+            self = .matting(value, width: operation == .defringe ? width : nil)
+        case .clipping(let command):
+            self = .clipping(RecorderFileCommand.Clipping(command))
+        case .selectSimilar(let threshold, let antialias, let sampleMerged):
+            guard threshold.isFinite, (0...1).contains(threshold) else {
+                throw RecorderFileError.invalid("A recorded Similar threshold is outside 0...1.")
+            }
+            self = .selectSimilar(threshold: threshold, antialias: antialias, sampleMerged: sampleMerged)
         case .layerProperties(let value): self = .layerProperties(.init(name: value.name, visible: value.isVisible, opacity: value.opacity,
             mode: try value.mode.map { try RecorderFileLayerMode($0) }))
         case .transformLayer(let matrix, let interpolation):
@@ -166,7 +227,12 @@ extension RecorderFileCommand {
         case .applyCurves(let settings): self = .applyCurves(try RecorderCurvesValue(settings))
         case .applyColorBalance(let settings): self = .applyColorBalance(try RecorderColorBalanceValue(settings))
         case .applyHueSaturation(let settings): self = .applyHueSaturation(try RecorderHueSaturationValue(settings))
+        case .applyVariations(let settings): self = .applyVariations(try RecorderVariationsValue(settings))
+        case .colorRange(let settings): self = .colorRange(try RecorderColorRangeValue(settings))
         case .applyBrightnessContrast(let settings): self = .applyBrightnessContrast(try RecorderBrightnessContrastValue(settings))
+        case .applyGaussianBlur(let settings): self = .applyGaussianBlur(try RecorderGaussianBlurValue(settings))
+        case .applyUnsharpMask(let settings): self = .applyUnsharpMask(try RecorderUnsharpMaskValue(settings))
+        case .applyReplaceColor(let settings): self = .applyReplaceColor(try RecorderReplaceColorValue(settings))
         case .editInk(let settings):
             guard settings.isValid else { throw RecorderFileError.invalid("A recorded ink edit has invalid settings.") }
             let operation: RecorderFileCommand.InkEdit.Operation
@@ -198,7 +264,10 @@ extension RecorderFileCommand {
             self = .applyInkCurves(.init(samples: settings.samples))
         case .completeInkStroke(let value): self = .completeInkStroke(try value.validated())
         case .completeStroke(let value): self = .completeStroke(value)
+        case .completeTabletStroke(let value): self = .completeTabletStroke(try value.validated())
         case .completeLabStroke(let value): self = .completeLabStroke(try value.validated())
+        case .completeLabLayerStroke(let value): self = .completeLabLayerStroke(try value.validated())
+        case .fillLabLayer(let value): self = .fillLabLayer(try value.validated())
         }
     }
 }
