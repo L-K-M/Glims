@@ -132,6 +132,11 @@ def main():
         bad.write_text(f'{version}\nfr\n')
         _, label = run('bad-identity', 'de', 'fresh German oracle', False)
         assert label == 'fresh German oracle'
+        # Negative control from the real-language probe. A false German
+        # tag on the French host bytes must actually expose the stale label.
+        (startup / 'identity').write_text(f'{version}\nde\n')
+        _, label = run('mislabelled-host-seed', 'de', 'fresh German oracle', True)
+        assert label == 'fr oracle', 'the control did not detect a stale French label'
         print('PASS: per-language registry identity and localized labels')
 
 

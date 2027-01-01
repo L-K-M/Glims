@@ -6115,6 +6115,29 @@ environment overrides and invalid identities. These are engine timings, not
 ordinary app-launch measurements, and do not establish a universal
 five-second startup. Full bundle checks, review and CI remain open.
 
+### Locale override cache transitions (candidate)
+
+An explicit locale override can change command labels while the macOS
+preferred languages stay the same. Each override has a private registry.
+Glims verifies the selected registry against the engine's own catalog
+before trusting it on later launches. An older registry with unknown
+provenance keeps its original bytes and language tag. When no compatible
+seed exists, Glims discovers commands in a private registry and reuses
+that result on restart.
+
+Registry identity includes the engine, bundle, profile, selected path,
+locale environment and matching seed contents. The transition tests
+cover legacy registries with and without a seed, seed updates, alternate
+paths, corrupt files, symlinks and concurrent launches.
+
+All four native conformance suites and the packaged startup and locale tests
+pass locally. In loaded engine probes, an initial unknown override still took
+roughly 10–13 seconds, while a repeated matching override took about one
+second; a matching packaged host seed took about 1.8 seconds. These are not
+ordinary application-launch measurements. Full editor compatibility, hosted
+review, CI and integration remain open, and the five-second target is not
+established for first-time overrides or incompatible seeds.
+
 ### Layered Lab Fill validation and color sampling (candidates)
 
 The Fill sheet keeps the chosen color and invalid opacity text visible when

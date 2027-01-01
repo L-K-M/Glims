@@ -62,6 +62,14 @@ Language changes, incompatible bundled registries and temporary paths that
 GIMP cannot resolve unchanged still use the slower native scan, so the
 five-second target remains open for those cases.
 
+The real-locale regression in `scripts/test-startup-localized-seeds.py APP`
+sets the macOS preferred language explicitly in a disposable bundle.
+It checks that a French registry preserves the French plug-in label and
+that a German launch discovers the German label. Deliberately tagging
+the French bytes as German reproduces the stale label as a negative
+control. Setting only `LANGUAGE` leaves the macOS preferred-language list
+unchanged. The suite also checks explicit gettext overrides separately.
+
 
 ## Functional baseline
 
