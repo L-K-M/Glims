@@ -1072,6 +1072,28 @@ seed_bundle_plugin_cache (const gchar *contents,
   return seeded;
 }
 
+/* GIMP expands ~ and ${tokens} in config paths. Accept only paths
+ * that round-trip exactly. A single TMPDIR substitution can preserve
+ * literal special characters in the temporary directory's name. */
+static gchar *
+startup_temporary_config_path (const gchar *path, const gchar *directory)
+{
+  if (!path || !directory) return NULL;
+  gchar *config = g_filename_to_utf8 (path, -1, NULL, NULL, NULL);
+  g_autofree gchar *expanded = config ? gimp_config_path_expand (config, TRUE, NULL) : NULL;
+  if (g_strcmp0 (expanded, path) == 0) return config;
+  g_free (config);
+  const gchar *tmpdir = g_getenv ("TMPDIR");
+  if (!tmpdir || !*tmpdir) return NULL;
+  g_autofree gchar *name = g_path_get_basename (directory);
+  config = g_strdup_printf ("${TMPDIR}%s%s/pluginrc", g_str_has_suffix (tmpdir, "/") ? "" : "/", name);
+  g_free (expanded);
+  expanded = gimp_config_path_expand (config, TRUE, NULL);
+  if (g_strcmp0 (expanded, path) == 0) return config;
+  g_free (config);
+  return NULL;
+}
+
 static gboolean
 engine_initialize (GlimsEngine  *engine,
                    GError      **error)
@@ -1275,8 +1297,54 @@ engine_initialize (GlimsEngine  *engine,
       gboolean selected_unverified = !override_active && contents && selected_exists && !selected_verified;
       if (!override_active && contents && selected && (!selected_exists || selected_verified))
         selected_for_verification = g_object_ref (selected);
-      if (override_active)
+      if (!override_active && selected && !selected_exists)
         {
+          if (seed_bundle_plugin_cache (contents, current_language, selected))
+            {
+              gimp->query_all = FALSE;
+              if (g_getenv ("GLIMS_STARTUP_TRACE"))
+                g_printerr ("Glims: seeded bundled command cache\n");
+            }
+        }
+      else if (!override_active && selected &&
+               ((!language_changed && (configured_plugin_cache_unusable (gimp) || selected_unverified)) ||
+                (language_changed &&
+                 g_file_query_file_type (selected, G_FILE_QUERY_INFO_NONE, NULL) == G_FILE_TYPE_REGULAR)))
+        {
+          temporary_registry_dir = g_dir_make_tmp ("glims-pluginrc-XXXXXX", NULL);
+          if (temporary_registry_dir)
+            {
+              temporary_registry_path = g_build_filename (temporary_registry_dir, "pluginrc", NULL);
+              GFile *file = g_file_new_for_path (temporary_registry_path);
+              gchar *config_path = startup_temporary_config_path (temporary_registry_path, temporary_registry_dir);
+              if (config_path &&
+                  seed_bundle_plugin_cache (contents, current_language, file))
+                {
+                  g_object_get (gimp->config, "pluginrc-path", &original_pluginrc_path, NULL);
+                  g_object_set (gimp->config, "pluginrc-path", config_path, NULL);
+                  gimp->query_all = FALSE;
+                  temporary_registry_active = TRUE;
+                  /* The selected registry still contains the old language.
+                   * Retain its tag so later launches also use a fresh seed. */
+                  preserve_previous_language = language_changed;
+                  if (g_getenv ("GLIMS_STARTUP_TRACE"))
+                    g_printerr ("Glims: using temporary bundled command cache\n");
+                }
+              g_free (config_path);
+              g_object_unref (file);
+            }
+        }
+      /* Full discovery writes pluginrc. Keep an unverified registry and its
+       * language tag together even if no compatible seed is available.
+       * The private path includes the profile, selected path, bundle and
+       * locale, so a second launch can reuse the native query. */
+      if (override_active || (selected_unverified && !temporary_registry_active))
+        {
+          if (temporary_registry_path) g_unlink (temporary_registry_path);
+          if (temporary_registry_dir) g_rmdir (temporary_registry_dir);
+          g_clear_pointer (&temporary_registry_path, g_free);
+          g_clear_pointer (&temporary_registry_dir, g_free);
+
           gchar *selected_path = selected ? g_file_get_path (selected) : NULL;
           override_registry_path = startup_override_registry_path (engine->cache_directory, contents, current_language,
                                                                    engine->user_directory, selected_path);
@@ -1304,32 +1372,14 @@ engine_initialize (GlimsEngine  *engine,
             }
           else
             {
-              /* Do not let an override overwrite the selected registry: a
+              /* Never overwrite the selected registry here. A
                * later clean launch would otherwise reuse the wrong labels. */
               temporary_registry_dir = g_dir_make_tmp ("glims-pluginrc-XXXXXX", NULL);
               temporary_registry_path = temporary_registry_dir
                 ? g_build_filename (temporary_registry_dir, "pluginrc", NULL) : NULL;
-              g_clear_pointer (&config_path, g_free);
-              g_clear_pointer (&expanded, g_free);
-              config_path = temporary_registry_path
-                ? g_filename_to_utf8 (temporary_registry_path, -1, NULL, NULL, NULL) : NULL;
-              expanded = config_path ? gimp_config_path_expand (config_path, TRUE, NULL) : NULL;
-              if (temporary_registry_path && (!expanded || g_strcmp0 (expanded, temporary_registry_path) != 0))
-                {
-                  const gchar *tmpdir = g_getenv ("TMPDIR");
-                  gchar *directory_name = g_path_get_basename (temporary_registry_dir);
-                  g_clear_pointer (&config_path, g_free);
-                  g_clear_pointer (&expanded, g_free);
-                  if (tmpdir && *tmpdir)
-                    {
-                      config_path = g_strdup_printf ("${TMPDIR}%s%s/pluginrc",
-                                                     g_str_has_suffix (tmpdir, "/") ? "" : "/",
-                                                     directory_name);
-                      expanded = gimp_config_path_expand (config_path, TRUE, NULL);
-                    }
-                  g_free (directory_name);
-                }
-              if (expanded && g_strcmp0 (expanded, temporary_registry_path) == 0)
+              g_free (config_path);
+              config_path = startup_temporary_config_path (temporary_registry_path, temporary_registry_dir);
+              if (config_path)
                 {
                   g_object_get (gimp->config, "pluginrc-path", &original_pluginrc_path, NULL);
                   g_object_set (gimp->config, "pluginrc-path", config_path, NULL);
@@ -1349,77 +1399,13 @@ engine_initialize (GlimsEngine  *engine,
                   g_free (prev_language);
                   g_free (contents);
                   g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                                       "Could not create a safe command cache for the locale override.");
+                                       "Could not create a private command cache for this locale.");
                   return FALSE;
                 }
             }
           g_free (expanded);
           g_free (config_path);
         }
-      else if (selected && !selected_exists)
-        {
-          if (seed_bundle_plugin_cache (contents, current_language, selected))
-            {
-              gimp->query_all = FALSE;
-              if (g_getenv ("GLIMS_STARTUP_TRACE"))
-                g_printerr ("Glims: seeded bundled command cache\n");
-            }
-        }
-      else if (selected &&
-               ((!language_changed && (configured_plugin_cache_unusable (gimp) || selected_unverified)) ||
-                (language_changed &&
-                 g_file_query_file_type (selected, G_FILE_QUERY_INFO_NONE, NULL) == G_FILE_TYPE_REGULAR)))
-        {
-          temporary_registry_dir = g_dir_make_tmp ("glims-pluginrc-XXXXXX", NULL);
-          if (temporary_registry_dir)
-            {
-              temporary_registry_path = g_build_filename (temporary_registry_dir, "pluginrc", NULL);
-              GFile *file = g_file_new_for_path (temporary_registry_path);
-              /* GIMP treats '~' and ${tokens} specially in config paths.
-               * Use this temporary path only if that parser resolves it back
-               * to the exact filesystem name, including filename encoding. */
-              gchar *config_path = g_filename_to_utf8 (temporary_registry_path, -1, NULL, NULL, NULL);
-              gchar *expanded = config_path ? gimp_config_path_expand (config_path, TRUE, NULL) : NULL;
-              if (!expanded || g_strcmp0 (expanded, temporary_registry_path) != 0)
-                {
-                  const gchar *tmpdir = g_getenv ("TMPDIR");
-                  gchar *directory_name = g_path_get_basename (temporary_registry_dir);
-
-                  /* GIMP substitutes the value of TMPDIR once, without
-                   * interpreting special characters inside that value. */
-                  g_clear_pointer (&config_path, g_free);
-                  g_clear_pointer (&expanded, g_free);
-                  if (tmpdir && *tmpdir)
-                    {
-                      config_path = g_strdup_printf ("${TMPDIR}%s%s/pluginrc",
-                                                     g_str_has_suffix (tmpdir, "/") ? "" : "/",
-                                                     directory_name);
-                      expanded = gimp_config_path_expand (config_path, TRUE, NULL);
-                    }
-                  g_free (directory_name);
-                }
-              if (expanded && g_strcmp0 (expanded, temporary_registry_path) == 0 &&
-                  seed_bundle_plugin_cache (contents, current_language, file))
-                {
-                  g_object_get (gimp->config, "pluginrc-path", &original_pluginrc_path, NULL);
-                  g_object_set (gimp->config, "pluginrc-path", config_path, NULL);
-                  gimp->query_all = FALSE;
-                  temporary_registry_active = TRUE;
-                  /* The selected registry still contains the old language.
-                   * Retain its tag so later launches also use a fresh seed. */
-                  preserve_previous_language = language_changed;
-                  if (g_getenv ("GLIMS_STARTUP_TRACE"))
-                    g_printerr ("Glims: using temporary bundled command cache\n");
-                }
-              g_free (expanded);
-              g_free (config_path);
-              g_object_unref (file);
-            }
-        }
-      /* If a private seeded registry could not be prepared, never silently
-       * reuse an unverified selected registry's potentially stale labels. */
-      if (selected_unverified && !temporary_registry_active)
-        gimp->query_all = TRUE;
       g_clear_object (&selected);
   }
   g_free (prev_language);

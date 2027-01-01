@@ -6117,16 +6117,18 @@ five-second startup. Full bundle checks, review and CI remain open.
 
 ### Locale override cache transitions (candidate)
 
-A changed locale environment can previously reuse command labels from an
-older registry even though the macOS preferred-language list is unchanged.
-The candidate keeps exact override environments in private, profile-scoped
-registries and treats selected registries from older builds as unverified.
-A fresh seeded catalog handles migration without replacing the selected file;
-verified catalogs remain usable through the ordinary selected-registry path.
-Cache identities include the engine, bundle, profile, selected path, locale
-environment and the host and matching localized seed contents. The regression checks transitions,
-legacy migration, updated seeds and identities, alternate registries, corrupt
-and symlinked caches, and concurrent different-environment launches.
+An explicit locale override can change command labels while the macOS
+preferred languages stay the same. Each override has a private registry.
+Glims verifies the selected registry against the engine's own catalog
+before trusting it on later launches. An older registry with unknown
+provenance keeps its original bytes and language tag. When no compatible
+seed exists, Glims discovers commands in a private registry and reuses
+that result on restart.
+
+Registry identity includes the engine, bundle, profile, selected path,
+locale environment and matching seed contents. The transition tests
+cover legacy registries with and without a seed, seed updates, alternate
+paths, corrupt files, symlinks and concurrent launches.
 
 All four native conformance suites and the packaged startup and locale tests
 pass locally. In loaded engine probes, an initial unknown override still took

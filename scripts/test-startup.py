@@ -272,8 +272,9 @@ def main():
                 unchanged('language change with incompatible bundle', with_custom)
                 assert 'plug-in-glims-meta-oracle\tFresh language oracle' in (work / 'labels.txt').read_text(), \
                     'native language-change fallback retained a stale user plug-in label'
-                assert b'(prev-language "glims-test-other-language")' not in rc.read_bytes(), \
-                    'native language-change fallback did not update the language tag'
+                assert registry.read_bytes() == valid_with_custom, 'native fallback replaced the selected registry'
+                assert b'(prev-language "glims-test-other-language")' in rc.read_bytes(), \
+                    'native fallback detached the selected registry from its language tag'
             finally:
                 identity.write_bytes(compatible_identity)
             rc.write_bytes(changed_rc)

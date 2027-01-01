@@ -86,6 +86,10 @@ def main():
         selected_registry = profile / 'user/pluginrc'
         original_registry = selected_registry.read_bytes()
         localized_seed = contents / 'Resources/Engine-Startup/localized' / hashlib.sha256(b'fr').hexdigest() / 'pluginrc'
+        # A clean French host already carries this seed at the root.
+        startup = contents / 'Resources/Engine-Startup'
+        if not localized_seed.is_file() and (startup / 'identity').read_text().splitlines()[1] == 'fr':
+            localized_seed = startup / 'pluginrc'
         assert localized_seed.is_file(), 'the bundled French seed is required for this regression'
         localized_bytes = localized_seed.read_bytes()
         try:
@@ -117,6 +121,23 @@ def main():
         assert migrated == 'migrated clean oracle' and migrated_labels == clean_labels, \
             'a registry from an older override was trusted on a clean launch'
         assert (legacy / 'user/pluginrc').read_bytes() == legacy_bytes, 'migration modified the selected legacy registry'
+        # A valid but untracked registry may have been written under an
+        # override. With no suitable seed, discover privately once, then
+        # reuse that result without changing the selected file.
+        identity = startup / 'identity'
+        saved_identity = identity.read_bytes()
+        try:
+            identity.write_text('0.0.0\nincompatible-language\n')
+            localized_seed.unlink()
+            initial = run(legacy, 'unseeded migration', 'private clean oracle', False)
+            assert initial == ('private clean oracle', clean_labels), 'migration trusted the stale override'
+            assert (legacy / 'user/pluginrc').read_bytes() == legacy_bytes, 'discovery replaced the selected registry'
+            repeat = run(legacy, 'unseeded restart', 'unexpected clean re-query', False)
+            assert repeat == initial, 'unseeded restart queried the legacy profile again'
+            assert (legacy / 'user/pluginrc').read_bytes() == legacy_bytes, 'restart replaced the selected registry'
+        finally:
+            localized_seed.write_bytes(localized_bytes)
+            identity.write_bytes(saved_identity)
         bundled_seed = contents / 'Resources/Engine-Startup/pluginrc'
         seed_bytes = bundled_seed.read_bytes()
         try:
