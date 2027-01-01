@@ -1,7 +1,7 @@
 name: GoodPrompt PR Review
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -14,8 +14,7 @@ permissions:
   issues: write
 
 # One review per PR at a time; superseded reviews of an outdated diff are
-# worthless, so cancel them. Keyed on the PR number — for pull_request_target
-# github.ref is the base branch, which would collide across PRs.
+# worthless, so cancel them. Keep each PR in its own concurrency group.
 concurrency:
   group: zai-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -32,8 +31,8 @@ jobs:
     # mean only what the concurrency group above means by it: a newer push took
     # over.
     timeout-minutes: 180
-    # pull_request_target exposes repository secrets and a write-capable token.
-    # Never run this privileged job for branches from untrusted forks.
+    # The pinned action reads diffs via the API. Never check out PR code
+    # here or expose the gateway key to a fork or a draft.
     if: >-
       ${{ github.event.pull_request.draft == false &&
           github.event.pull_request.head.repo.full_name == github.repository }}
@@ -47,9 +46,8 @@ jobs:
       - name: GoodPrompt Code Review
         id: review
         if: ${{ env.ZAI_API_KEY != '' }}
-        # Each patch chunk makes a sequential gateway request. At the
-        # 31-minute cap, this 170-minute step can complete at most
-        # 5 requests. Measure GoodPrompt latency on large full PRs.
+        # The step limits the whole review. Each sequential request has
+        # its own inactivity timeout, including streamed deep reviews.
         timeout-minutes: 170
         # Pin privileged third-party actions to an immutable commit.
         uses: L-K-M/zai-code-review@9a678e2433169a4dbed43cd7970032504bd16a4c
