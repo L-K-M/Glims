@@ -26,6 +26,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// The scroll view hosting the canvas and its native ruler slots;
     /// readable for the smoke test's native-slot checks.
     let scrollView = CanvasScrollView()
+    private var fittedViewport: CGSize?
     private lazy var engineUndoManager = EngineUndoManager(document: imageDocument)
     private let recorderPickerDefaults: RecorderFileCoordinator.PickerDefaults?
     private let exportDirectory: URL?
@@ -360,6 +361,16 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     @objc private func viewportChanged() {
+        // AppKit can reserve space for non-overlay scroll bars after the
+        // first layout. Let tiling finish before adjusting the zoom, and
+        // respect any intervening zoom or resize.
+        if needsScrollerRefit {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closeStarted, !self.imageDocument.isClosing,
+                      self.needsScrollerRefit else { return }
+                self.fitImage(nil)
+            }
+        }
         canvas.setNeedsRender()
         // Scrolling can move the image under a pointer without a mouse event.
         canvas.refreshInfoPointer()
@@ -367,6 +378,14 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         // relayouts its native ruler slots here.
         invalidateRulers()
         postNavigatorViewportChange()
+    }
+
+    private var needsScrollerRefit: Bool {
+        guard let fittedViewport else { return false }
+        let viewport = scrollView.contentSize
+        let image = rotationView.frame.size
+        return (viewport.width < fittedViewport.width && image.width > viewport.width)
+            || (viewport.height < fittedViewport.height && image.height > viewport.height)
     }
 
     /// The Navigator palette follows this window's viewport: scrolling,
@@ -389,6 +408,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     @objc private func canvasFrameChanged() {
+        fittedViewport = nil
         invalidateRulers()
         postNavigatorViewportChange()
     }
@@ -433,6 +453,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func zoom(to percent: Int) {
+        fittedViewport = nil
         let imageCenter = canvasCenter
         canvas.setZoom(percent: percent)
         rotationView.layoutCanvas()
@@ -598,6 +619,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     }
 
     func windowDidResize(_ notification: Notification) {
+        fittedViewport = nil
         refreshStatusInformationVisibility()
         postNavigatorViewportChange()
     }
@@ -897,6 +919,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
                                viewportWidth: Double(viewport.width), viewportHeight: Double(viewport.height),
                                backingFactor: Double(window?.backingScaleFactor ?? 1)))
         center(on: CGPoint(x: Double(imageDocument.info.width) / 2, y: Double(imageDocument.info.height) / 2))
+        fittedViewport = viewport
     }
 
     @objc func gaussianBlur(_ sender: Any?) { openGaussianBlur() }
@@ -1249,6 +1272,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// engine, so the toggle works while the engine is busy.
     @objc func toggleShowRulers(_ sender: Any?) {
         guard !imageDocument.isClosing else { return }
+        fittedViewport = nil
         rulerViewState.toggle()
         scrollView.rulersVisible = rulerViewState.showsRulers
         scrollView.tile()
