@@ -23,7 +23,7 @@ CI shell build is explicitly for interface verification only.
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | Pull requests and pushes to `main` (without the Mac job), manual dispatch | License and bundle-id assertions, script syntax, `swift build`, `swift test`, `.app` assembly with the notices check, a smoke launch, on a pinned Xcode toolchain. |
-| `.github/workflows/zai-code-review.yml` | Pull requests (opened / reopened / synchronize / ready for review) | Automated review pass with GLM 5.3 (deep) and StepFun step-5 (fast tier). |
+| `.github/workflows/zai-code-review.yml` | Pull requests (opened / reopened / synchronize / ready for review) | GoodPrompt review of non-draft, same-repository changes. |
 | `.github/workflows/engine-nightly.yml` | Nightly (02:17 UTC), manual dispatch | On a self-hosted Mac: `scripts/engine-matrix.sh` builds the pinned engine and upstream master, runs the adapter conformance tests, the interface diff, builds the app with each engine bundled and checks the bundle with the build trees unreadable. Never runs on pull requests. |
 | `.github/workflows/release.yml` | Pushing a `v*` tag (e.g. `v0.2.0`) | Check the tag against the committed versions, re-run tests, build the `.app`, package `.zip` + `.dmg`, check the notices inside both archives, publish a GitHub Release, then byte-compare the published assets. |
 
@@ -69,18 +69,19 @@ archive checks require both files.
 
 ## PR review (`zai-code-review.yml`)
 
-Identical to the workflow in the other repos in the family, including its
-hardening:
+The repository Actions policy allows `pull_request_target` for this
+workflow. GitHub reads it from the base branch, so a workflow change takes
+effect on subsequent pull request events after it lands. Drafts and forks
+are skipped. The pinned action reads diffs through GitHub’s API. Keep this
+job free of PR checkouts and never execute code from the proposed change
+with the gateway key or write-capable token.
 
-- It is a `pull_request_target` workflow, which exposes repository secrets and a
-  write-capable token, so it **only runs for branches in this repository**,
-  never for a fork's.
-- The third-party action is pinned to an immutable commit rather than a moving tag.
-- One review per PR at a time; a superseded review of an outdated diff is cancelled.
-- `ZAI_API_KEY` is required; `STEPFUN_API_KEY` is optional.
-  An empty StepFun key keeps the dedicated fast tier on Z.ai.
-- Because `pull_request_target` reads the workflow from the base branch, the PR
-  that introduces this file is not itself reviewed; reviews start with the next.
+Set the Actions secret `GOODPROMPT_API_KEY` for the GoodPrompt gateway at
+`prompt.pyramid-deliveries.ch`. A missing key produces a warning and skips
+review. The initial tier (`review-initial`) uses non-streaming JSON. The deep
+tier (`review-deep`) streams its response. Each request has a 31-minute
+inactivity timeout within the 170-minute review step. A new push cancels
+the superseded run for that PR.
 
 Findings are advice, not a gate. `CLAUDE.md` describes how to triage them.
 
