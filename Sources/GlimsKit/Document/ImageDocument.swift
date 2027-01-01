@@ -37,6 +37,18 @@ final class ImageDocument {
     private(set) var recorderDescriptions = RecorderDescriptionCatalog()
     private(set) var recorderBindingDescriptions: [Int: RecorderBindingDescription] = [:]
     private var recorderSymbols: [RecorderRuntimeTarget: UUID] = [:]
+    /// A successful layer-creating row names the symbol its new layer was
+    /// described under, keyed by row ordinal. Produced symbols are bound by
+    /// replay itself and are never offered for an install choice.
+    private var recorderProducedSymbols: [Int: UUID] = [:]
+    /// The installed file's explicit choices, keyed by symbol, kept so a
+    /// deferred row can resolve its non-produced inputs at replay time.
+    /// Symbol keys survive record removal unchanged, so unlike the
+    /// ordinal-keyed maps above this one needs no reindexing.
+    private var recorderInstalledTargets: [UUID: RecorderRuntimeTarget] = [:]
+    /// The layer each replayed producing step actually created, keyed by its
+    /// produced symbol. Filled only after that step's native work succeeds.
+    private var recorderProducedLayers: [UUID: Int32] = [:]
     private(set) var recorderLoadedFile: RecorderFileValue?
     private(set) var recorderFileMetadata: RecorderFileMetadata
     private var recorderRevision = UUID()
@@ -58,15 +70,26 @@ final class ImageDocument {
     private struct FilterPreviewRecord {
         let operation: String?
         let coverage: Coverage
+        /// How a Filter-menu apply joins Last Filter and Recently Used;
+        /// nil for previews that are not filter applies (Adjust entries,
+        /// existing-effect edits, any engine-level begin without a menu).
+        let lastFilter: LastFilterSpec?
         enum Coverage {
             /// A new filter on an ordinary layer: semantic capture coverage.
             case layer(Int32)
-            /// An existing-effect edit or a mask/channel/floating drawable:
+            /// A supported adjustment bound to the settled mask at session start.
+            case mask(RecorderTargetContext)
+            /// A captured-source filter: its Apply records the same explicit
+            /// unsupported row a record-less session always produced.
+            case capturedSource
+            /// An existing-effect edit or an unsupported drawable:
             /// recorded as an explicit unsupported row, never a layer adjustment.
             case unsupported(String)
         }
     }
     private var filterPreviewRecords: [Int32: FilterPreviewRecord] = [:]
+    /// The newest new-filter Apply on a layer, as Filter ▸ Fade sees it.
+    private var fadeCandidate: FadeTarget?
 
     private struct RecorderTargetContext {
         let layers: [Int32]
@@ -85,6 +108,11 @@ final class ImageDocument {
     private enum RecorderContext {
         case target(RecorderTargetContext)
         case layer(Int32)
+        /// A logical Lab root and its document-scoped native identity.
+        /// Nil exists only until the ordered native capture completes.
+        case labLayer(root: Int32, identity: UUID?)
+        /// Property changes target an explicit root without selecting it.
+        case labLayerProperty(root: Int32, identity: UUID?)
         /// An explicit source channel (Channel ▸ To Selection). It may differ
         /// from the active paint target, which is never substituted.
         case channel(Int32)
@@ -94,6 +122,10 @@ final class ImageDocument {
         case ink(channel: Int32, identity: RecorderInkIdentity?)
         case lab(axis: EngineSession.LabAxis, identity: RecorderLabIdentity?)
         case unavailable(String)
+        /// An installed row whose binding names a layer an earlier replayed
+        /// step produces. The input queue resolves it to a concrete context
+        /// through the produced layer map just before the command applies.
+        case deferred(RecorderBindingDescription)
     }
 
     private struct RecorderCapture {
@@ -150,12 +182,22 @@ final class ImageDocument {
         let descriptions: RecorderDescriptionCatalog
         let bindings: [Int: RecorderBindingDescription]
         let symbols: [RecorderRuntimeTarget: UUID]
+        let produced: [Int: UUID]
+        let targets: [UUID: RecorderRuntimeTarget]
     }
 
     private struct ConfirmedRecorderCapture {
         let context: RecorderContext?
         let binding: RecorderBindingDescription
         let descriptions: [UUID: RecorderDescriptionObservation]
+    }
+
+    /// The layer a successful layer-creating command just made, described
+    /// from fresh engine rows for the file's symbol table.
+    private struct ProducedLayerCapture {
+        let symbol: UUID
+        let layer: Int32
+        let description: RecorderTargetDescription
     }
 
     /// Lives only on inputQueue. AppKit and the semantic log never own
@@ -166,6 +208,7 @@ final class ImageDocument {
         let settings: RecorderStrokeCommand.Settings?
         var trace: RecorderStrokeAccumulator?
         var labSettings: RecorderLabStrokeCommand.Settings?
+        var labLayerSettings: RecorderStrokeCommand.Settings?
         var inkSettings: RecorderStrokeCommand.Settings?
         var tabletTrace: RecorderTabletStrokeAccumulator?
         var facts: EngineSession.StrokeCaptureFacts?
@@ -182,6 +225,15 @@ final class ImageDocument {
             if let failure { return .failure(failure) }
             if interleaved {
                 return .failure(RecorderReplayError(message: "Another edit was accepted before the stroke ended."))
+            }
+            if let labLayerSettings {
+                return Result {
+                    guard let facts, let result = tabletTrace?.finish() else {
+                        throw RecorderReplayError(message: "This Lab layer brush or stroke could not be recorded.")
+                    }
+                    return .completeLabLayerStroke(try RecorderLabLayerStrokeCommand(settings: labLayerSettings,
+                        trace: result.get(), facts: facts).validated())
+                }
             }
             if let labSettings {
                 return Result {
@@ -201,6 +253,15 @@ final class ImageDocument {
                         trace: result.get(), facts: facts).validated())
                 }
             }
+            if tabletTrace != nil {
+                return Result {
+                    guard let settings, let facts, let result = tabletTrace?.finish() else {
+                        throw RecorderReplayError(message: "This tablet stroke could not be recorded.")
+                    }
+                    return .completeTabletStroke(try RecorderTabletStrokeCommand(settings: settings,
+                        trace: result.get(), facts: facts).validated())
+                }
+            }
             guard let settings, let facts, let result = trace?.finish() else {
                 return .failure(RecorderReplayError(message: "This stroke's brush, paint settings or target cannot be recorded."))
             }
@@ -216,7 +277,17 @@ final class ImageDocument {
     }
 
     private(set) var info: EngineSession.ImageInfo
+    /// The image resolution last read with the rest of the state, or nil
+    /// when the adapter has no resolution slot. Image Information shows it;
+    /// Image Size needs it.
+    private(set) var resolution: EngineSession.ImageResolution?
     private(set) var layers: [EngineSession.Layer] = []
+    /// Every layer's clipping-group role, read once with the layer list
+    /// when the adapter has slot 259. Empty on older adapters and Lab
+    /// documents.
+    private(set) var layerClipping: [Int32: EngineSession.LayerClipping] = [:]
+    /// Identities captured in the same native read as the displayed Lab rows.
+    private(set) var labLayerIdentities: [Int32: UUID] = [:]
     private(set) var undoInfo = EngineSession.UndoInfo(undoCount: 0, redoCount: 0, nextUndo: "", nextRedo: "")
     /// The undo history last read with the rest of the state: the
     /// revision these rows and the current position were seen with, so a
@@ -285,15 +356,19 @@ final class ImageDocument {
     func toolIsAvailable(_ tool: ToolID) -> Bool {
         if storage.layout == .layeredLab {
             return [.hand, .zoom].contains(tool) || (tool == .paintbrush && storage.allowsLabLayerBrush && session.supportsLabLayerBrush) ||
+                (tool == .eyedropper && session.supportsLayeredLabSampling) ||
                 (storage.allowsLabSelections && session.supportsLabSelections &&
-                [.rectangleSelect, .ellipseSelect, .lasso].contains(tool))
+                [.rectangleSelect, .ellipseSelect, .lasso, .polygonLasso].contains(tool))
         }
         if storage.readOnly { return [.hand, .zoom].contains(tool) }
         guard tool.isAvailable(in: colorInfo.mode) else { return false }
+        if tool == .line {
+            return session.supportsDrawLine && (storage.layout == .ordinary || storage.layout == .legacyUnknown)
+        }
         guard colorInfo.mode == .lab else { return true }
         switch tool {
         case .paintbrush: return session.supportsLabBrush
-        case .rectangleSelect, .ellipseSelect, .lasso: return session.supportsLabSelections
+        case .rectangleSelect, .ellipseSelect, .lasso, .polygonLasso: return session.supportsLabSelections
         default: return true
         }
     }
@@ -303,6 +378,10 @@ final class ImageDocument {
         return selected[0]
     }
     private(set) var quickMaskState: EngineSession.QuickMaskState?
+    /// The box each selected channel's coverage fills, read with the state
+    /// when the engine can transform channels. An empty channel has none.
+    private(set) var channelBoxes: [Int32: CGRect] = [:]
+    var canTransformChannels: Bool { session.supportsChannelTransform }
     /// The image's color model, precision and effective profile, read
     /// with the rest of the state. The window title, the Mode checkmarks,
     /// the Precision form and the Image Information sheet all read this
@@ -511,28 +590,63 @@ final class ImageDocument {
             && !EngineActivity.shared.isBusy
     }
 
+    /// Sample the committed composite without blocking pointer handling. The
+    /// document owns the queued read until it finishes, so close drains it.
+    func sampleInfoColor(x: Int, y: Int,
+                         completion: @escaping @MainActor (Result<EngineSession.SampledColor, Error>) -> Void) {
+        guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        if EngineActivity.shared.isBusy || EngineActivity.shared.isRenderingTransformPreview {
+            // The sampler retains only its newest pending point. Wait for a
+            // temporary global operation rather than leaving a stationary
+            // pointer unavailable after that operation ends.
+            EngineActivity.shared.whenReadyForSynchronousRead { [weak self] in
+                guard let self else { return completion(.failure(DocumentError.closed)) }
+                self.sampleInfoColor(x: x, y: y, completion: completion)
+            }
+            return
+        }
+        guard acceptsImageReads, !strokeIsActive, pendingInput == 0, !targetCommandIsPending else {
+            return completion(.failure(DocumentError.busy))
+        }
+        guard x >= 0, y >= 0, x < info.width, y < info.height else {
+            return completion(.failure(DocumentError.targetChanged))
+        }
+        let layeredLab = storage.layout == .layeredLab
+        enqueue(on: inputQueue) { [session, image] in
+            let result = Result {
+                if layeredLab { return try session.sampleLayeredLabColor(image, x: x, y: y) }
+                return try session.sampleColor(image, x: x, y: y)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     var acceptsEdits: Bool { acceptsImageReads && !storage.readOnly && storage.layout != .layeredLab && !recorder.isReplaying }
     var acceptsLayerProperties: Bool {
-        acceptsEdits || (acceptsImageReads && storage.allowsLayerProperties && !recorder.isReplaying && !recorder.isRecording)
+        acceptsEdits || (acceptsImageReads && storage.allowsLayerProperties && !recorder.isReplaying &&
+                         (!recorder.isRecording || (session.supportsLabLayerSnapshot && session.supportsLabLayerPropertyChange)))
     }
     var acceptsLayerRename: Bool {
         acceptsEdits || (acceptsLayerProperties && storage.allowsLayerRename)
     }
+    var acceptsLayerHistory: Bool {
+        acceptsLayerProperties && !(storage.layout == .layeredLab && recorder.isRecording)
+    }
     var acceptsLayerDuplicate: Bool {
-        acceptsEdits || (acceptsLayerProperties && storage.allowsLayerDuplicate)
+        acceptsEdits || (acceptsLayerProperties && !recorder.isRecording && storage.allowsLayerDuplicate)
     }
     var acceptsLayerCreate: Bool {
-        acceptsEdits || (acceptsLayerProperties && storage.allowsLayerCreate)
+        acceptsEdits || (acceptsLayerProperties && !recorder.isRecording && storage.allowsLayerCreate)
     }
     var acceptsLayerDelete: Bool {
-        acceptsEdits || (acceptsLayerProperties && storage.allowsLayerDelete)
+        acceptsEdits || (acceptsLayerProperties && !recorder.isRecording && storage.allowsLayerDelete)
     }
     var acceptsLayerReorder: Bool {
-        acceptsEdits || (acceptsLayerProperties && storage.allowsLayerReorder)
+        acceptsEdits || (acceptsLayerProperties && !recorder.isRecording && storage.allowsLayerReorder)
     }
     var acceptsLabSelections: Bool {
         acceptsEdits || (storage.layout == .layeredLab && storage.allowsLabSelections &&
-                         session.supportsLabSelections && acceptsImageReads && !recorder.isReplaying && !recorder.isRecording)
+                         session.supportsLabSelections && acceptsImageReads && !recorder.isReplaying)
     }
     var acceptsLayerSelection: Bool {
         acceptsImageReads && !recorder.isReplaying && (acceptsEdits || storage.layout == .layeredLab)
@@ -581,6 +695,7 @@ final class ImageDocument {
         procedureSensitivity = nil
         stateVersion += 1
         info = try session.info(image)
+        resolution = session.supportsImageResolution ? try session.imageResolution(image) : nil
         fileState.syncDirty(info.isDirty)
         colorInfo = try session.colorInfo(image)
         storage = try session.imageStorage(image)
@@ -592,7 +707,26 @@ final class ImageDocument {
             throw EngineSession.EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
                                             message: "This image engine cannot edit Lab documents.")
         }
-        layers = try session.layers(image)
+        labLayerIdentities = [:]
+        if storage.layout == .layeredLab && session.supportsLabLayerSnapshot {
+            let snapshot = try session.labLayerSnapshot(image)
+            layers = snapshot.map(\.layer)
+            labLayerIdentities = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.layer.id, $0.identity) })
+        } else {
+            layers = try session.layers(image)
+        }
+        // One clipping report per reload; the palette reads it from the
+        // cached rows rather than calling per row.
+        layerClipping = [:]
+        if storage.layout != .layeredLab, session.supportsClipping,
+           let clipping = try? session.layerClipping(image) {
+            layerClipping = clipping
+            layers = layers.map { row in
+                var row = row
+                row.clipping = clipping[row.id] ?? .none
+                return row
+            }
+        }
         var locks: [Int32: EngineSession.LayerLockState] = [:]
         var masks: [Int32: EngineSession.MaskState] = [:]
         var effects: [Int32: [EngineSession.Effect]] = [:]
@@ -660,6 +794,13 @@ final class ImageDocument {
                 ?? channels.filter(\.isSelected).map(\.id),
             existing: existingChannelIDs)
         channels = channels.map { channelRow($0, selected: selectedChannelIDs.contains($0.id)) }
+        var boxes: [Int32: CGRect] = [:]
+        if session.supportsChannelTransform {
+            for id in selectedChannelIDs {
+                if let box = try? session.channelBounds(id, image: image) { boxes[id] = box }
+            }
+        }
+        channelBoxes = boxes
         undoInfo = try session.undoInfo(image)
         history = try session.history(image)
         // The ordered selected layers, primary first. While a pick or a
@@ -1237,6 +1378,9 @@ final class ImageDocument {
         var isV2: Bool { if case .tablet = self { return true }; return false }
     }
 
+    static let paintOptionsNeedRGB = "Blend modes, spacing, fade and patterns do not paint in Lab, CMYK or multichannel images. "
+        + "Set the tool back to Normal, Default spacing and no Fade to paint here."
+
     func beginStroke(at point: EngineSession.StrokePoint, brush: EngineSession.Brush = EngineSession.Brush()) {
         beginStroke(input: .v1(point), brush: brush)
     }
@@ -1247,6 +1391,13 @@ final class ImageDocument {
     }
 
     private func beginStroke(input: StrokeInput, brush: EngineSession.Brush) {
+        // Lab and ink-channel images paint through their own engine paths,
+        // which take no paint options: refuse rather than drop them.
+        if brush.hasPaintOptions, storage.layout == .layeredLab || colorInfo.mode == .lab || colorInfo.mode.usesInkChannels {
+            onError?(Self.paintOptionsNeedRGB)
+            NSSound.beep()
+            return
+        }
         if storage.layout == .layeredLab {
             beginLabLayerBrushStroke(input: input, brush: brush)
             return
@@ -1306,15 +1457,25 @@ final class ImageDocument {
                 let first = input.isV2 ? nil : try? RecorderStrokeTrace.Point(input.point)
                 self.strokeRecordingDraft = .init(capture: capture, confirmed: confirmed,
                     settings: .init(brush), trace: first.map(RecorderStrokeAccumulator.init(first:)))
+                if case .tablet(let sample) = input, let firstTablet = try? RecorderTabletStrokeTrace.Point(native: sample) {
+                    self.strokeRecordingDraft?.tabletTrace = RecorderTabletStrokeAccumulator(first: firstTablet)
+                }
             }
             do {
                 try self.requirePaintTarget()
                 try self.requireRasterizedPaintTarget(target)
                 self.currentStrokeUsesV2 = input.isV2
                 if case .tablet(let sample) = input {
-                    self.currentStroke = try session.beginTabletStroke(image: image, drawable: drawable, brush: brush, first: sample)
-                    self.strokeRecordingDraft?.refuse(RecorderReplayError(message:
-                        "Recorder does not yet save tablet rotation or tangential pressure."))
+                    if let draft = self.strokeRecordingDraft, case .layer = draft.confirmed.binding,
+                       draft.settings != nil, draft.tabletTrace != nil, session.supportsTabletStrokeCapture {
+                        let result = try session.beginTabletStrokeCapturing(image: image, drawable: drawable, brush: brush, first: sample)
+                        self.currentStroke = result.stroke
+                        self.strokeRecordingDraft?.facts = result.facts
+                    } else {
+                        self.currentStroke = try session.beginTabletStroke(image: image, drawable: drawable, brush: brush, first: sample)
+                        self.strokeRecordingDraft?.refuse(RecorderReplayError(message:
+                            "This tablet stroke's brush, target or image engine cannot be recorded."))
+                    }
                 } else if let draft = self.strokeRecordingDraft, case .layer = draft.confirmed.binding,
                    draft.settings != nil, draft.trace != nil {
                     let result = try session.beginStrokeCapturing(image: image, drawable: drawable, brush: brush, first: input.point)
@@ -1340,7 +1501,13 @@ final class ImageDocument {
             return "This image engine cannot paint a Lab layer."
         }
         if isClosing { return DocumentError.closed.localizedDescription }
-        if recorder.isRecording || recorder.isReplaying { return "Stop Recorder before painting this layer." }
+        if recorder.isReplaying { return "Cancel Recorder replay before painting this layer." }
+        if recorder.isRecording && !session.supportsLabLayerBrushEmptySelection {
+            return "This engine cannot verify the selection for a recorded Lab layer stroke."
+        }
+        if recorder.isRecording && selectionBounds != nil {
+            return "Deselect the image before recording a Lab layer stroke."
+        }
         guard acceptsImageReads, !strokeIsActive, pendingInput == 0, !targetCommandIsPending,
               !floatingState.isActive, !labLayerFillPreparationPending else {
             return "Finish the current operation before painting this layer."
@@ -1357,6 +1524,13 @@ final class ImageDocument {
         endPendingUserEdits()
         if let reason = labLayerBrushRefusal() { onError?(reason); return }
         guard let root = selectedLayerIDs.first else { onError?(DocumentError.targetChanged.localizedDescription); return }
+        let capture: RecorderCapture?
+        do {
+            capture = recorder.isRecording ? try reserveRecording(context: .labLayer(root: root, identity: nil)) : nil
+        } catch {
+            onError?("Recorder could not accept this stroke: \(error.localizedDescription)")
+            return
+        }
         // No earlier input is queued. Capture the native identity and begin
         // on the same serial queue before any later layer command can run.
         strokeIsActive = true
@@ -1372,13 +1546,45 @@ final class ImageDocument {
             }
             do {
                 let target = try session.labLayerFillTarget(image, root: root)
+                if let capture {
+                    let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image,
+                        confirmedContext: .labLayer(root: root, identity: target.uuid))
+                    var draft = StrokeRecordingDraft(capture: capture, confirmed: confirmed, settings: nil, trace: nil)
+                    var effective = brush
+                    effective.pressureSize = brush.pressureSize && session.supportsLabLayerBrushPressure
+                    // Lab layer strokes cannot serialize paint options:
+                    // GlimsLabLayerBrushSettings has no tail for them.
+                    draft.labLayerSettings = effective.hasPaintOptions ? nil : RecorderStrokeCommand.Settings(effective)
+                    do { draft.tabletTrace = .init(first: try .init(native: sample)) }
+                    catch { draft.refuse(error) }
+                    if case .layer = confirmed.binding {} else {
+                        draft.refuse(RecorderReplayError(message: "The Lab layer stroke's target could not be recorded."))
+                    }
+                    self.strokeRecordingDraft = draft
+                }
                 self.currentStrokeUsesV2 = true
                 self.currentCapturedStrokeKind = .labLayer
-                self.currentStroke = try session.beginLabLayerStroke(image: image, target: target, brush: brush, first: sample)
+                if capture != nil {
+                    let started = try session.beginLabLayerStrokeCapturing(image: image, target: target, brush: brush,
+                        first: sample, requireEmptySelection: true)
+                    self.currentStroke = started.stroke
+                    self.strokeRecordingDraft?.facts = started.facts
+                    if started.facts == nil {
+                        self.strokeRecordingDraft?.refuse(RecorderReplayError(message:
+                            "This brush's content or configuration cannot be replayed by Recorder."))
+                    }
+                } else {
+                    self.currentStroke = try session.beginLabLayerStroke(image: image, target: target, brush: brush, first: sample)
+                }
             } catch {
                 self.currentStroke = nil
                 self.currentStrokeUsesV2 = false
                 self.currentCapturedStrokeKind = nil
+                if self.strokeRecordingDraft == nil, let capture {
+                    let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+                    self.strokeRecordingDraft = .init(capture: capture, confirmed: confirmed, settings: nil, trace: nil)
+                }
+                self.strokeRecordingDraft?.refuse(error)
                 // Mouse-up may never arrive after an asynchronous failure.
                 // Finish only the gesture that scheduled this begin; a later
                 // gesture must not be cleared by an old completion.
@@ -1389,6 +1595,7 @@ final class ImageDocument {
                 self.report(error)
             }
         }
+        if capture != nil { notifyRecorderChanged() }
     }
 
     private func beginInkBrushStroke(input: StrokeInput, brush: EngineSession.Brush, channel: Int32) {
@@ -1622,7 +1829,7 @@ final class ImageDocument {
                 self.report(error)
                 return
             }
-            if self.currentCapturedStrokeKind != nil, self.strokeRecordingDraft?.facts != nil {
+            if self.strokeRecordingDraft?.tabletTrace != nil, self.strokeRecordingDraft?.facts != nil {
                 do {
                     let samples = try points.map { try RecorderTabletStrokeTrace.Point(native: $0) }
                     self.strokeRecordingDraft?.tabletTrace?.appendAccepted(samples)
@@ -1744,10 +1951,6 @@ final class ImageDocument {
     /// They change the root selection mask without interpreting Lab samples.
     private func runLabSelection(_ request: LabSelectionRequest) {
         let layered = storage.layout == .layeredLab && storage.allowsLabSelections
-        if layered && recorder.isRecording {
-            onError?("Stop recording before changing a layered Lab selection.")
-            return
-        }
         guard !isClosing, !refuseWhileEditingUnavailable(allowingLayerProperties: layered), !refuseWhileTargetPending() else { return }
         // Admission observers can synchronously start a stroke or close.
         guard !isClosing, acceptsLabSelections, !targetCommandIsPending else { return }
@@ -1818,6 +2021,7 @@ final class ImageDocument {
         // stroke instead of stroking on the committed image.
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
+        recordUnsupportedCommand("Stroke Selection")
         enqueue(on: inputQueue, input: true) { [session, image] in
             do {
                 try self.requirePaintTarget()
@@ -2321,7 +2525,7 @@ final class ImageDocument {
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
         pendingWork += 1
-        enqueueExclusive(label: "Editing a saved set", rejected: {
+        enqueueExclusive(label: "Editing a saved set", unsupported: "Saved Set Editing", rejected: {
             self.jobDidFinish(input: false)
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
@@ -2366,6 +2570,7 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        recordUnsupportedCommand("Saved Set Recall")
         let work: (EngineSession, Int32) throws -> Void = { session, image in
             let members = try session.itemSetMembers(image, token: token)
             guard !members.isEmpty else {
@@ -2396,7 +2601,7 @@ final class ImageDocument {
     /// touched, and pixel locks do not refuse them.
     func addGuide(_ orientation: EngineSession.GuideOrientation, at position: Int32) {
         guard !refuseWhileEditingUnavailable() else { return }
-        run { session, image in
+        run(unsupported: "Add Guide") { session, image in
             _ = try session.putGuide(EngineSession.Guide(id: 0, orientation: orientation,
                                                          position: position), image: image)
         }
@@ -2407,18 +2612,44 @@ final class ImageDocument {
     /// position it already holds is a no-op with no undo.
     func moveGuide(_ guide: EngineSession.Guide, to position: Int32) {
         guard !refuseWhileEditingUnavailable() else { return }
-        run { session, image in
-            _ = try session.putGuide(EngineSession.Guide(id: guide.id,
-                                                         orientation: guide.orientation,
-                                                         position: position), image: image)
+        // The caller's copy can be older than the engine, so only the engine
+        // proves that a move changed nothing.
+        let recording = UnsupportedAdmission()
+        let accepted = run(didAdmit: {
+            recording.capture = self.reserveUnsupportedCommand("Move Guide")
+        }) { session, image in
+            try self.performUndoableCommand(recording, "Move Guide", session: session, image: image,
+                                            reading: { try session.guides(image) }) {
+                _ = try session.putGuide(EngineSession.Guide(id: guide.id,
+                                                             orientation: guide.orientation,
+                                                             position: position), image: image)
+            }
         }
+        if accepted, recording.capture != nil { notifyRecorderChanged() }
     }
 
     /// Removes `guide` as one undo step; a stale, foreign or custom
     /// tool-owned id is refused.
     func removeGuide(_ guide: Int32) {
         guard !refuseWhileEditingUnavailable() else { return }
-        run { session, image in try session.removeGuide(guide, image: image) }
+        run(unsupported: "Remove Guide") { session, image in try session.removeGuide(guide, image: image) }
+    }
+
+    /// View ▸ Clear Guides: removes every ordinary guide as one undo step.
+    /// The engine adds no step when there is none, and the Recorder then
+    /// keeps no row.
+    func clearGuides() {
+        guard !refuseWhileEditingUnavailable() else { return }
+        let recording = UnsupportedAdmission()
+        let accepted = run(didAdmit: {
+            recording.capture = self.reserveUnsupportedCommand("Clear Guides")
+        }) { session, image in
+            try self.performUndoableCommand(recording, "Clear Guides", session: session, image: image,
+                                            reading: { try session.guides(image) }) {
+                try session.clearGuides(image)
+            }
+        }
+        if accepted, recording.capture != nil { notifyRecorderChanged() }
     }
 
     // MARK: Grid
@@ -2435,11 +2666,19 @@ final class ImageDocument {
         }
         endPendingUserEdits()
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        // As for guides, the cached grid can be older than the engine's.
+        let recording = UnsupportedAdmission()
+        recording.capture = reserveUnsupportedCommand("Grid")
         // Keep the deferred cache/completion stage alive through another
         // document's exclusive work as well as the native input job.
         pendingWork += 1
         enqueue(on: inputQueue, input: true) { [session, image] in
-            let result = Result { try session.setGrid(grid, image: image) }
+            let result = Result {
+                try self.performUndoableCommand(recording, "Grid", session: session, image: image,
+                                                reading: { try session.grid(image) }) {
+                    try session.setGrid(grid, image: image)
+                }
+            }
             self.dispatchReadWhenReady {
                 EngineActivity.shared.whenIdle {
                     defer { self.jobDidFinish(input: false) }
@@ -2451,6 +2690,7 @@ final class ImageDocument {
                 }
             }
         }
+        if recording.capture != nil { notifyRecorderChanged() }
     }
 
     // MARK: Image metadata
@@ -2586,6 +2826,7 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        recordUnsupportedCommand("Metadata")
         // Keep the deferred cache/completion stage alive through another
         // document's exclusive work as well as the native input job.
         pendingWork += 1
@@ -2640,6 +2881,7 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        recordUnsupportedCommand("Metadata Language")
         // Keep the deferred cache/completion stage alive through another
         // document's exclusive work as well as the native input job.
         pendingWork += 1
@@ -2755,12 +2997,20 @@ final class ImageDocument {
 
     private var labLayerFillPreparationPending = false
 
+    /// Cached admission for the sheet and live Fill. An accepted recording
+    /// must still reserve and settle its capture in `fillLabLayer`.
     func labLayerColorFillRefusal(root: Int32? = nil) -> String? {
         guard storage.layout == .layeredLab, storage.allowsLabLayerColorFill, session.supportsLabLayerColorFill else {
             return "This image engine cannot fill a Lab layer."
         }
         if isClosing { return DocumentError.closed.localizedDescription }
-        if recorder.isRecording || recorder.isReplaying { return "Stop Recorder before filling this layer." }
+        if recorder.isReplaying { return "Cancel Recorder replay before filling this layer." }
+        if recorder.isRecording && !session.supportsLabLayerColorFillEmptySelection {
+            return "This engine cannot verify the selection for a recorded Lab layer fill."
+        }
+        if recorder.isRecording && selectionBounds != nil {
+            return "Deselect the image before recording a Lab layer fill."
+        }
         guard acceptsImageReads, !strokeIsActive, pendingInput == 0, !targetCommandIsPending, !floatingState.isActive,
               !labLayerFillPreparationPending else {
             return "Finish the current operation before filling this layer."
@@ -2791,6 +3041,13 @@ final class ImageDocument {
         }
     }
 
+    private final class LabLayerFillAdmission: @unchecked Sendable {
+        // Set at main-thread admission before the ordered worker is enqueued.
+        var capture: RecorderCapture?
+        var value: RecorderLabLayerFillValue?
+        var error: Error?
+    }
+
     @discardableResult
     func fillLabLayer(_ target: EngineSession.LabLayerFillTarget, color: EngineSession.RGBAColor,
                       opacity: Double, completion: @escaping @MainActor (Result<Void, Error>) -> Void = { _ in }) -> Bool {
@@ -2803,13 +3060,40 @@ final class ImageDocument {
         endPendingUserEdits()
         if let reason = labLayerColorFillRefusal(root: target.root) { refuse(reason); return false }
         var rejection = "Finish the current operation before filling this layer."
-        return enqueueExclusive(label: "Fill Layer", admission: {
+        let admission = LabLayerFillAdmission()
+        let accepted = enqueueExclusive(label: "Fill Layer", admission: {
             if let reason = self.labLayerColorFillRefusal(root: target.root) { rejection = reason; return false }
             return true
+        }, didAdmit: {
+            guard self.recorder.isRecording else { return }
+            do {
+                let recordedColor = try RecorderColor(red: color.red, green: color.green, blue: color.blue, alpha: color.alpha)
+                admission.value = try RecorderLabLayerFillValue(color: recordedColor, opacity: opacity).validated()
+                admission.capture = try self.reserveRecording(context: .labLayer(root: target.root, identity: target.uuid))
+            } catch { admission.error = error }
         }, rejected: {
             refuse(self.isClosing ? DocumentError.closed.localizedDescription : rejection)
         }) { [session, image] in
-            let result = Result { try session.fillLabLayer(image, target: target, color: color, opacity: opacity) }
+            let confirmed = Self.confirmRecordingCapture(admission.capture, session: session, image: image)
+            let result = Result<Void, Error> {
+                if let error = admission.error { throw error }
+                if admission.capture != nil {
+                    guard case .layer = confirmed.binding else {
+                        throw RecorderReplayError(message: "The Lab layer Fill target could not be recorded.")
+                    }
+                }
+                try session.fillLabLayer(image, target: target, color: color, opacity: opacity,
+                                         requireEmptySelection: admission.capture != nil)
+            }
+            if let capture = admission.capture {
+                let recorded = result.flatMap { _ -> Result<SemanticImageCommand, Error> in
+                    guard let value = admission.value else {
+                        return .failure(RecorderReplayError(message: "The Lab layer Fill settings could not be recorded."))
+                    }
+                    return .success(.fillLabLayer(value))
+                }
+                self.settleRecording(capture, result: recorded, confirmed: confirmed)
+            }
             self.dispatchReadWhenReady {
                 if !self.isClosing {
                     do { try self.reload() }
@@ -2819,6 +3103,8 @@ final class ImageDocument {
                 completion(result)
             }
         }
+        if accepted, admission.capture != nil { notifyRecorderChanged() }
+        return accepted
     }
 
     /// Cached admission only; the native operation independently revalidates
@@ -2906,10 +3192,63 @@ final class ImageDocument {
         return accepted
     }
 
+    /// Cached admission only; the native operation independently revalidates
+    /// the CMYK plate storage, locks and selection after earlier input.
+    func trapRefusal() -> String? {
+        guard colorInfo.mode == .cmyk else { return "Trap is available for CMYK documents only." }
+        guard session.supportsTrap else { return "This image engine does not support Trap." }
+        if isClosing { return DocumentError.closed.localizedDescription }
+        guard acceptsEdits, !strokeIsActive else { return "Finish or cancel the current operation first." }
+        guard !targetCommandIsPending, pendingTargetPick == nil, pendingLayerSelection == nil,
+              pendingChannelSelection == nil, quickMaskIntent == nil, !rejectedTargetPick else {
+            return "Wait for the current selection to finish."
+        }
+        guard quickMaskState?.enabled != true, !floatingState.isActive else {
+            return "Anchor the floating selection and leave Quick Mask first."
+        }
+        return nil
+    }
+
+    @discardableResult
+    func trap(width: Int32, completion: @escaping @MainActor (Result<Void, Error>) -> Void = { _ in }) -> Bool {
+        func refuse(_ reason: String) {
+            let error = RecorderReplayError(message: reason)
+            onError?(reason)
+            completion(.failure(error))
+        }
+        guard (1...16).contains(width) else {
+            refuse("Trap width must be a whole number of pixels from 1 to 16.")
+            return false
+        }
+        if let reason = trapRefusal() { refuse(reason); return false }
+        endPendingUserEdits()
+        if let reason = trapRefusal() { refuse(reason); return false }
+        var rejection = "Wait for the current image operation to finish."
+        // The Recorder has no Trap row yet; like other unrecorded component
+        // commands the admitted queue records an explicit unsupported row.
+        let accepted = enqueueExclusive(label: "Trap", unsupported: "Trap", admission: {
+            if let reason = self.trapRefusal() { rejection = reason; return false }
+            return true
+        }, rejected: {
+            refuse(self.isClosing ? DocumentError.closed.localizedDescription : rejection)
+        }) { [session, image] in
+            let result = Result<Void, Error> { try session.trap(image: image, width: width) }
+            self.dispatchReadWhenReady {
+                if !self.isClosing {
+                    do { try self.reload() }
+                    catch { self.onError?("The document state could not be refreshed: \(error)") }
+                }
+                if case .failure(let error) = result { self.onError?(error.localizedDescription) }
+                completion(result)
+            }
+        }
+        return accepted
+    }
+
     func fill(at point: CGPoint, mode: EngineSession.FillMode, color: NSColor, threshold: Double,
               sampleMerged: Bool, opacity: Double = 1) {
         guard !refuseWhileEditingUnavailable() else { return }
-        runOnPaintTarget { session, image in
+        runOnPaintTarget("Fill") { session, image in
             try session.fill(image: image, at: point, mode: mode, color: color,
                              opacity: opacity, threshold: threshold, sampleMerged: sampleMerged)
         }
@@ -2917,7 +3256,7 @@ final class ImageDocument {
 
     func gradient(from: CGPoint, to: CGPoint, shape: EngineSession.GradientShape, fromColor: NSColor, toColor: NSColor) {
         guard !refuseWhileEditingUnavailable() else { return }
-        runOnPaintTarget { session, image in
+        runOnPaintTarget("Gradient") { session, image in
             try session.gradient(image: image, from: from, to: to, shape: shape, fromColor: fromColor, toColor: toColor)
         }
     }
@@ -2930,7 +3269,7 @@ final class ImageDocument {
     func fillPattern(_ identity: EngineSession.ResourceIdentity, at point: CGPoint,
                      _ settings: EngineSession.PatternFillSettings) {
         guard !refuseWhileEditingUnavailable() else { return }
-        runOnPaintTarget { session, image in
+        runOnPaintTarget("Pattern Fill") { session, image in
             let pattern = try session.resolveResource(identity, kind: .pattern)
             try session.fillPattern(image: image, pattern: pattern, seed: point, settings)
         }
@@ -2947,7 +3286,7 @@ final class ImageDocument {
                           from: CGPoint, to: CGPoint,
                           settings: EngineSession.ResourceGradientSettings) {
         guard !refuseWhileEditingUnavailable() else { return }
-        runOnPaintTarget { session, image in
+        runOnPaintTarget("Gradient Fill") { session, image in
             let handle = try session.resolveResource(identity, kind: .gradient)
             try session.gradient(image: image, resource: handle, from: from, to: to, settings: settings)
         }
@@ -2966,9 +3305,36 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        let command = captured.count == 1 ? SemanticImageCommand.duplicateLayers : nil
+        let capture: RecorderCapture?
+        if let command {
+            capture = reserveRecordedCommand(command, explicitLayer: captured[0], fallback: "Duplicate Layers")
+        } else {
+            recordUnsupportedCommand("Duplicate Layers", reason: Self.singleLayerSelectionReason)
+            capture = nil
+        }
         enqueueTargetCommand({ session, image in
-            _ = try session.duplicateLayers(image, layers: captured)
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try session.duplicateLayers(image, layers: captured) }
+            if let capture, let command {
+                var recorded = result.map { _ in command }
+                var produced: ProducedLayerCapture? = nil
+                if case .success(let copies) = result {
+                    // The new copy becomes a produced symbol for later rows.
+                    // The edit stays even when the description cannot be
+                    // captured; the row alone reports the failed capture.
+                    do {
+                        produced = try Self.producedLayerCapture(copies.first, session: session, image: image)
+                    } catch {
+                        recorded = .failure(error)
+                    }
+                }
+                self.settleRecording(capture, result: recorded, confirmed: confirmed, produced: produced)
+            }
+            // The target command reports the failure and completes with it.
+            _ = try result.get()
         }, completion: completion)
+        if capture != nil { notifyRecorderChanged() }
     }
 
     /// Capture the whole ordered vector before queued selection changes can
@@ -2985,9 +3351,24 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        let command = captured.count == 1 ? SemanticImageCommand.deleteLayers : nil
+        let capture: RecorderCapture?
+        if let command {
+            capture = reserveRecordedCommand(command, explicitLayer: captured[0], fallback: "Delete Layers")
+        } else {
+            recordUnsupportedCommand("Delete Layers", reason: Self.singleLayerSelectionReason)
+            capture = nil
+        }
         enqueueTargetCommand({ session, image in
-            try session.deleteLayers(image, layers: captured)
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try session.deleteLayers(image, layers: captured) }
+            if let capture, let command {
+                self.settleRecording(capture, result: result.map { _ in command }, confirmed: confirmed)
+            }
+            // The target command reports the failure and completes with it.
+            _ = try result.get()
         }, completion: completion)
+        if capture != nil { notifyRecorderChanged() }
     }
 
     /// Cached admission only; menu validation never reads the native engine.
@@ -3026,6 +3407,7 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        recordUnsupportedCommand("Layer to Image Size")
         enqueueTargetCommand({ session, image in
             try session.fitLayersToImage(image, layers: captured)
         }, completion: completion)
@@ -3084,6 +3466,7 @@ final class ImageDocument {
             NSSound.beep()
             return completion(.failure(error))
         }
+        recordUnsupportedCommand("Rasterize Layers")
         enqueueTargetCommand({ session, image in
             try session.rasterizeLayers(image, layers: captured)
         }, completion: completion)
@@ -3135,7 +3518,7 @@ final class ImageDocument {
         if strokeIsActive { endStroke() }
         if let error = restoreLayerSourcesError(captured, request: .explicitCommand) { return refuse(error) }
         var rejection: Error = DocumentError.busy
-        enqueueExclusive(label: "Restoring layer sources", admission: {
+        enqueueExclusive(label: "Restoring layer sources", unsupported: "Restore Layer Sources", admission: {
             if let error = self.restoreLayerSourcesError(captured, request: .explicitCommand) {
                 rejection = error
                 return false
@@ -3172,6 +3555,7 @@ final class ImageDocument {
                   !refuseWhileFloatingActive() else { return }
             endPendingUserEdits()
             guard !isClosing else { return }
+            recordUnsupportedCommand(LayerSelectionPolicy.actionTitle(for: command))
             enqueueTargetCommand { session, image in
                 _ = try session.layerCommand(command, image: image, layer: captured)
             }
@@ -3183,6 +3567,7 @@ final class ImageDocument {
                   !refuseWhileFloatingActive() else { return }
             endPendingUserEdits()
             guard !isClosing else { return }
+            recordUnsupportedCommand(LayerSelectionPolicy.actionTitle(for: command))
             enqueueTargetCommand { session, image in
                 _ = try session.layerCommand(.delete, image: image, layer: captured)
             }
@@ -3194,6 +3579,7 @@ final class ImageDocument {
             let captured = selectedLayerIDs.first ?? 0
             endPendingUserEdits()
             guard !isClosing else { return }
+            recordUnsupportedCommand(LayerSelectionPolicy.actionTitle(for: command))
             enqueueTargetCommand { session, image in
                 _ = try session.layerCommand(.new, image: image, layer: captured)
             }
@@ -3205,6 +3591,7 @@ final class ImageDocument {
                   !refuseWhileFloatingActive() else { return }
             endPendingUserEdits()
             guard !isClosing else { return }
+            recordUnsupportedCommand(LayerSelectionPolicy.actionTitle(for: command))
             enqueueTargetCommand { session, image in
                 _ = try session.layerCommand(.duplicate, image: image, layer: captured)
             }
@@ -3225,18 +3612,19 @@ final class ImageDocument {
         case .new, .duplicate, .delete, .mergeDown, .flatten:
             // The command's result becomes or replaces the paint target
             // once it lands; the engine selects it natively.
+            recordUnsupportedCommand(LayerSelectionPolicy.actionTitle(for: command))
             enqueueTargetCommand { session, image in
                 _ = try session.layerCommand(command, image: image)
             }
         case .raise, .lower, .toTop, .toBottom:
-            run { session, image in _ = try session.layerCommand(command, image: image) }
+            run(unsupported: LayerSelectionPolicy.actionTitle(for: command)) { session, image in _ = try session.layerCommand(command, image: image) }
         case .fitToImage, .trimToContent, .rasterize:
             // Pixel edits like the layer transforms: a mask or channel
             // paint target refuses them.
             guard !refuseWhileTargetPending() else { return }
             guard !isMaskTargetActive else { return refuseMaskEdit() }
             guard !isChannelTargetActive else { return refuseChannelTransform() }
-            run { session, image in _ = try session.layerCommand(command, image: image) }
+            run(unsupported: LayerSelectionPolicy.actionTitle(for: command)) { session, image in _ = try session.layerCommand(command, image: image) }
         case .restoreSource:
             // Restoration can reload a linked file and must use the
             // confirmed engine-wide exclusive route. Ordinary input
@@ -3244,6 +3632,46 @@ final class ImageDocument {
             onError?("Use the confirmed restore command.")
             NSSound.beep()
         }
+    }
+
+    /// Visible layers at the top level of the stack, the ones Layer ▸
+    /// Merge Visible combines (a visible group counts as one).
+    var visibleTopLevelLayerCount: Int {
+        layers.filter { $0.depth == 0 && $0.isVisible }.count
+    }
+
+    /// Layer ▸ Merge Visible: like Merge Down and Flatten Image it replaces
+    /// the paint target, so it waits behind queued target changes and its
+    /// merged result becomes the selected layer natively.
+    func mergeVisible() {
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else { return }
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileFloatingActive() else { return }
+        endPendingUserEdits()
+        let command = SemanticImageCommand.mergeVisible
+        let capture = reserveRecordedCommand(command, explicitLayer: nil, fallback: "Merge Visible")
+        enqueueTargetCommand({ session, image in
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try session.mergeVisible(image) }
+            if let capture {
+                var recorded = result.map { _ in command }
+                var produced: ProducedLayerCapture? = nil
+                if case .success(let merged) = result {
+                    // The merged layer becomes a produced symbol for later
+                    // rows. The edit stays even when the description cannot
+                    // be captured; the row alone reports the failed capture.
+                    do {
+                        produced = try Self.producedLayerCapture(merged, session: session, image: image)
+                    } catch {
+                        recorded = .failure(error)
+                    }
+                }
+                self.settleRecording(capture, result: recorded, confirmed: confirmed, produced: produced)
+            }
+            // The target command reports the failure and completes with it.
+            _ = try result.get()
+        })
+        if capture != nil { notifyRecorderChanged() }
     }
 
     /// Layer ▸ Rasterize Layer… after its confirmation sheet approved:
@@ -3284,6 +3712,7 @@ final class ImageDocument {
             onError?(DocumentError.targetChanged.localizedDescription)
             return completion(.failure(DocumentError.targetChanged))
         }
+        recordUnsupportedCommand("Rasterize Layer")
         enqueue(on: inputQueue, input: true) { [session, image] in
             let result = Result<Void, Error> { _ = try session.layerCommand(.rasterize, image: image, layer: layer) }
             self.dispatchReadWhenReady {
@@ -3335,7 +3764,7 @@ final class ImageDocument {
             onError?(DocumentError.targetChanged.localizedDescription)
             return completion(.failure(DocumentError.targetChanged))
         }
-        enqueueExclusive(label: "Restoring the layer's source", rejected: {
+        enqueueExclusive(label: "Restoring the layer's source", unsupported: "Restore Layer Source", rejected: {
             self.onError?(DocumentError.busy.localizedDescription)
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
@@ -3357,6 +3786,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
         endPendingUserEdits()
+        recordUnsupportedCommand("New Layer Group")
         enqueueTargetCommand { session, image in
             let fresh = try session.layers(image)
             let placement = LayerTree(layers: fresh)
@@ -3392,6 +3822,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable() else { return completion(.failure(DocumentError.busy)) }
         guard !refuseWhileFloatingActive() else { return completion(.failure(DocumentError.busy)) }
         endPendingUserEdits()
+        recordUnsupportedCommand("New Adjustment Layer")
         let created = CreatedAdjustmentBox()
         enqueueTargetCommand({ session, image in
             let fresh = try session.layers(image)
@@ -3445,7 +3876,7 @@ final class ImageDocument {
             return
         case .move(let parent, let index):
             endPendingUserEdits()
-            run { session, image in try session.reparentLayer(item, image: image, toParent: parent, index: index) }
+            run(unsupported: "Reorder Layer") { session, image in try session.reparentLayer(item, image: image, toParent: parent, index: index) }
         }
     }
 
@@ -3453,7 +3884,7 @@ final class ImageDocument {
     func setLayerLocks(_ item: Int32, _ lock: EngineSession.LayerLocks, to locked: Bool) {
         guard !refuseWhileEditingUnavailable() else { return }
         endPendingUserEdits()
-        run { session, image in
+        run(unsupported: "Layer Locks") { session, image in
             try session.setLayerLocks(item, image: image, mask: lock, values: locked ? lock : [])
         }
     }
@@ -3471,7 +3902,7 @@ final class ImageDocument {
         var value: Result<Void, Error>?
     }
 
-    func changeLayer(_ layer: Int32, _ change: EngineSession.LayerChange,
+    func changeLayer(_ layer: Int32, _ change: EngineSession.LayerChange, labIdentity: UUID? = nil,
                      completion: (@MainActor (Result<Void, Error>) -> Void)? = nil) {
         let limited = storage.layout == .layeredLab
         if limited {
@@ -3503,7 +3934,29 @@ final class ImageDocument {
         }
         let completion = completion ?? { _ in }
         let capture: RecorderCapture?
-        do { capture = try reserveRecording(semantic, explicitLayer: layer) }
+        let labTarget: EngineSession.LabLayerFillTarget?
+        if limited && recorder.isRecording {
+            guard let identity = labIdentity else {
+                let error = RecorderReplayError(message: "The displayed Lab layer could not be identified for recording.")
+                onError?(error.localizedDescription)
+                completion(.failure(error))
+                return
+            }
+            guard labLayerIdentities[layer] == identity else {
+                let error = RecorderReplayError(message: "The displayed Lab layer is no longer available for recording.")
+                onError?(error.localizedDescription)
+                completion(.failure(error))
+                return
+            }
+            labTarget = .init(root: layer, uuid: identity)
+        } else { labTarget = nil }
+        do {
+            if let labTarget {
+                capture = try reserveRecording(context: .labLayerProperty(root: layer, identity: labTarget.uuid))
+            } else {
+                capture = try reserveRecording(semantic, explicitLayer: layer)
+            }
+        }
         catch {
             assertionFailure("A recording log refused an admitted layer change: \(error)")
             completion(.failure(error))
@@ -3524,7 +3977,16 @@ final class ImageDocument {
             }
         }) { [session, image] in
             let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
-            let answer = Result { try session.changeLayer(layer, image: image, change) }
+            let answer = Result {
+                if let labTarget {
+                    guard case .layer = confirmed.binding else {
+                        throw RecorderReplayError(message: "The Lab layer property target could not be recorded.")
+                    }
+                    try session.changeLabLayer(image, target: labTarget, change: change)
+                } else {
+                    try session.changeLayer(layer, image: image, change)
+                }
+            }
             result.value = answer
             if case .failure(let error) = answer { self.report(error) }
             self.settleRecording(capture, result: answer.map { semantic }, confirmed: confirmed)
@@ -3547,7 +4009,10 @@ final class ImageDocument {
         guard !refuseSingleLayerCommand("Move Layer") else { return }
         guard !isMaskTargetActive else { return refuseMaskEdit() }
         guard !isChannelTargetActive else { return refuseChannelTransform() }
-        run { session, image in try session.moveLayer(layer, image: image, by: offset) }
+        let semantic = SemanticImageCommand.moveLayer(offset: offset)
+        run(semantic: semantic, recorderLayer: layer) { session, image in
+            try session.moveLayer(layer, image: image, by: offset)
+        }
     }
 
     /// Existing target-route versions identify the owner of a transient Move
@@ -3706,7 +4171,7 @@ final class ImageDocument {
             onError?(DocumentError.targetChanged.localizedDescription)
             return
         }
-        run { session, image in
+        run(unsupported: "Move Layer") { session, image in
             guard try session.floatingSelection(image) == expected else {
                 throw DocumentError.targetChanged
             }
@@ -3758,6 +4223,7 @@ final class ImageDocument {
             onError?(DocumentError.targetChanged.localizedDescription)
             return
         }
+        recordUnsupportedCommand("Anchor Floating Selection")
         enqueueTargetCommand({ session, image in
             try Self.requireFloatingGestureState(expected, operation: operation, session: session, image: image)
             _ = try session.floatingCommand(.anchor, image: image, expected: expected.floating)
@@ -3789,21 +4255,22 @@ final class ImageDocument {
         guard !refuseSingleLayerCommand("Transform Layer", on: layer) else { return }
         guard !isMaskTargetActive else { return refuseMaskEdit() }
         guard !isChannelTargetActive else { return refuseChannelTransform() }
-        run { session, image in try session.transformLayer(layer, image: image, transform) }
+        run(unsupported: "Transform Layer") { session, image in try session.transformLayer(layer, image: image, transform) }
     }
 
     // MARK: Channels
 
     func setComponentActive(_ component: EngineSession.Components, to enabled: Bool) {
         guard !refuseWhileFloatingActive() else { return }
-        changeComponents(component, enabled: enabled, editing: true)
+        changeComponents(component, enabled: enabled, editing: true, name: "Component Editing")
     }
 
     func setComponentVisible(_ component: EngineSession.Components, to enabled: Bool) {
-        changeComponents(component, enabled: enabled, editing: false)
+        changeComponents(component, enabled: enabled, editing: false, name: "Component Visibility")
     }
 
-    private func changeComponents(_ component: EngineSession.Components, enabled: Bool, editing: Bool) {
+    private func changeComponents(_ component: EngineSession.Components, enabled: Bool, editing: Bool,
+                                   name: String) {
         guard !refuseWhileEditingUnavailable(), let state = components else { return }
         let mask = component.intersection(state.supported)
         guard !mask.isEmpty else { return }
@@ -3814,6 +4281,7 @@ final class ImageDocument {
             visibleMask: editing ? [] : mask, visibleValues: !editing && enabled ? mask : [])
         componentIntents.append(intent)
         mirrorChannelIntents()
+        recordUnsupportedCommand(name)
         let work: (EngineSession, Int32) throws -> Void = { session, image in
             try session.setComponents(image, activeMask: intent.activeMask, activeValues: intent.activeValues,
                                       visibleMask: intent.visibleMask, visibleValues: intent.visibleValues)
@@ -3842,6 +4310,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
         endPendingUserEdits()
+        recordUnsupportedCommand("Save Selection to Channel")
         enqueueTargetCommand({ session, image in
             _ = try session.channelFromSelection(image, name: name)
         }, completion: completion)
@@ -3851,6 +4320,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable(), !refuseWhileFloatingActive(),
               channels.contains(where: { $0.id == id }) else { return }
         endPendingUserEdits()
+        recordUnsupportedCommand("Duplicate Channel")
         enqueueTargetCommand { session, image in
             _ = try session.channelCommand(.duplicate, channel: id, image: image)
         }
@@ -3864,6 +4334,7 @@ final class ImageDocument {
             return
         }
         endPendingUserEdits()
+        recordUnsupportedCommand("Delete Channel")
         enqueueTargetCommand { session, image in
             _ = try session.channelCommand(.delete, channel: id, image: image)
         }
@@ -3874,6 +4345,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable(), !refuseWhileFloatingActive(),
               channels.contains(where: { $0.id == id }) else { return }
         endPendingUserEdits()
+        recordUnsupportedCommand("Channel Properties")
         nextChannelIntent += 1
         let version = nextChannelIntent
         if let visible = change.isVisible {
@@ -3912,6 +4384,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
         endPendingUserEdits()
+        recordUnsupportedCommand("Quick Mask")
         nextChannelIntent += 1
         let version = nextChannelIntent
         quickMaskIntent = (version, enabled)
@@ -3930,6 +4403,7 @@ final class ImageDocument {
     func addText(_ text: String, settings: EngineSession.TextSettings, at position: CGPoint) {
         guard !text.isEmpty, !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
+        recordUnsupportedCommand("Text")
         enqueueTargetCommand { session, image in
             _ = try session.addTextLayer(image: image, text: text, settings: settings, at: position)
         }
@@ -3941,6 +4415,7 @@ final class ImageDocument {
     func addText(_ text: String, settings: EngineSession.TextSettings, at position: CGPoint,
                  expectedFloating: EngineSession.FloatingState) {
         guard !text.isEmpty, !refuseWhileEditingUnavailable(), !refuseWhileTargetPending() else { return }
+        recordUnsupportedCommand("Text")
         enqueueTargetCommand { session, image in
             _ = try session.addTextLayer(image: image, text: text, settings: settings, at: position,
                                         expectedFloating: expectedFloating)
@@ -3953,6 +4428,7 @@ final class ImageDocument {
     func updateText(_ layer: Int32, text: String?, settings: EngineSession.TextSettings?) {
         guard text != nil || settings != nil, !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
+        recordUnsupportedCommand("Text")
         if text?.isEmpty == true {
             enqueueTargetCommand { session, image in
                 _ = try session.layerCommand(.delete, image: image, layer: layer)
@@ -4057,6 +4533,49 @@ final class ImageDocument {
         if capture != nil { notifyRecorderChanged() }
     }
 
+    /// Free Transform on the one active channel, the Quick Mask's or a
+    /// saved selection's: `matrix` maps the box its coverage fills, which
+    /// the engine checks again in its own dispatch. This moves a selection
+    /// as Quick Mask > Free Transform > Quick Mask did in 1996. The
+    /// Recorder cannot save it yet, so a recording keeps a failed row.
+    func transformChannel(_ channel: Int32, matrix: ProjectiveTransform, expectedBounds: CGRect,
+                          interpolation: EngineSession.Interpolation,
+                          completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        guard !refuseWhileEditingUnavailable(), !refuseWhileTargetPending() else {
+            return completion(.failure(isClosing ? DocumentError.closed : DocumentError.busy))
+        }
+        guard session.supportsChannelTransform, !refuseWhileFloatingActive(),
+              isChannelTargetActive, activeDrawable == channel,
+              channelBoxes[channel] == expectedBounds else {
+            return completion(.failure(DocumentError.targetChanged))
+        }
+        guard matrix.projectedBounds(forSource: expectedBounds) != nil else {
+            return completion(.failure(RecorderReplayError(message: "The channel transform exceeds its supported bounds.")))
+        }
+        let result = LayerChangeResult()
+        pendingWork += 1 // Cache reconciliation and completion also hold close.
+        recordUnsupportedCommand("Transform Channel")
+        enqueue(on: inputQueue, input: true, afterFinish: {
+            self.countedReadWhenReady {
+                if !self.isClosing {
+                    do { try self.reload() }
+                    catch { self.onError?("The transformed channel could not be refreshed: \(error)") }
+                }
+                self.jobDidFinish(input: false)
+                completion(result.value ?? .failure(DocumentError.busy))
+            }
+        }) { [session, image] in
+            let answer = Result {
+                guard try session.selectedItems(.channel, image: image) == [channel],
+                      try !session.floatingSelection(image).isActive else { throw DocumentError.targetChanged }
+                try session.transformChannel(channel, image: image, matrix: matrix,
+                                             expectedBounds: expectedBounds, interpolation: interpolation)
+            }
+            result.value = answer
+            if case .failure(let error) = answer { self.report(error) }
+        }
+    }
+
     private nonisolated static func requireLayerTransformTarget(_ layer: Int32,
                                                                 session: EngineSession, image: Int32) throws {
         let selectedLayers = try session.selectedLayers(image)
@@ -4072,10 +4591,52 @@ final class ImageDocument {
         }
     }
 
+    /// Image Size with the engine's preferred resampling method.
     func scale(toWidth width: Int, height: Int) {
+        scale(.scale(width: width, height: height))
+    }
+
+    /// Image Size with an explicit method, recorded and replayed with the
+    /// image. Deliberately non-optional: `.none` (Nearest Neighbor) must
+    /// never be read as "no method".
+    func scale(toWidth width: Int, height: Int, interpolation: EngineSession.Interpolation) {
+        scale(.scaleWithInterpolation(width: width, height: height, interpolation: interpolation))
+    }
+
+    private func scale(_ command: SemanticImageCommand) {
         guard !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
-        let command = SemanticImageCommand.scale(width: width, height: height)
+        run(semantic: command, command.apply)
+    }
+
+    /// Image > Image Size: why the resolution-aware sheet cannot run now, or
+    /// nil. The pixel-only fallback for older adapters does not use this.
+    var imageSizeRefusal: String? {
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Image Size is available for ordinary layered images only."
+        }
+        guard !isClosing, acceptsEdits else { return "Wait for the current operation to finish." }
+        return nil
+    }
+
+    /// Image > Image Size with Resample off: a new resolution, the pixel
+    /// dimensions unchanged, as one queued command and one undo step.
+    func setResolution(_ resolution: EngineSession.ImageResolution) {
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileFloatingActive() else { return }
+        let command = SemanticImageCommand.setResolution(x: resolution.x, y: resolution.y)
+        run(semantic: command, command.apply)
+    }
+
+    /// Image > Image Size with Resample on: a new resolution and pixel
+    /// size as one queued command and one undo step, using `interpolation`.
+    func resize(toWidth width: Int, height: Int, resolution: EngineSession.ImageResolution,
+                interpolation: EngineSession.Interpolation) {
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileFloatingActive() else { return }
+        let command = SemanticImageCommand.resize(width: width, height: height,
+                                                  xResolution: resolution.x, yResolution: resolution.y,
+                                                  interpolation: interpolation)
         run(semantic: command, command.apply)
     }
 
@@ -4089,11 +4650,681 @@ final class ImageDocument {
         }
     }
 
+    /// Why Layer ▸ Align or Distribute cannot run now, or nil. Align
+    /// moves the selected layers to the selection when there is one, as
+    /// Photoshop's Align Layers to Selection does, and otherwise to the
+    /// active layer; Distribute needs three selected layers.
+    func alignmentRefusal(_ alignment: EngineSession.LayerAlignment) -> String? {
+        guard session.supportsAlignLayers, storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Align and Distribute are not available for this image."
+        }
+        if floatingState.isActive { return "Anchor or cancel the floating selection first." }
+        let count = selectedLayerIDs.count
+        if alignment.isDistribute {
+            return count >= 3 ? nil : "Select three or more layers to distribute."
+        }
+        if selectionBounds != nil { return count >= 1 ? nil : "Select a layer to align." }
+        guard count >= 2 else { return "Select two or more layers, or make a selection, to align." }
+        if let reference = layers.firstIndex(where: { $0.id == activeLayer }) {
+            var parent = layers[reference].parent
+            // Engine rows are depth-first. Each parent precedes its children.
+            for layer in layers[..<reference].reversed() {
+                if parent == 0 { break }
+                if layer.id == parent {
+                    if selectedLayerIDs.contains(parent) {
+                        return "Deselect the group containing the reference layer before aligning."
+                    }
+                    parent = layer.parent
+                }
+            }
+        }
+        return nil
+    }
+
+    func alignLayers(_ alignment: EngineSession.LayerAlignment) {
+        guard !refuseWhileEditingUnavailable(), !refuseWhileTargetPending() else { return }
+        if let reason = alignmentRefusal(alignment) {
+            onError?(reason)
+            return
+        }
+        let layers = selectedLayerIDs
+        let reference: Int32? = alignment.isDistribute || selectionBounds != nil ? nil : activeLayer
+        run(unsupported: alignment.isDistribute ? "Distribute Layers" : "Align Layers") { session, image in try session.alignLayers(layers, image: image, reference: reference, alignment) }
+    }
+
+    /// Image ▸ Rotate ▸ Arbitrary is offered for ordinary layered images
+    /// on adapters with slot 242.
+    var canRotateArbitrary: Bool {
+        session.supportsRotateArbitrary && (storage.layout == .ordinary || storage.layout == .legacyUnknown)
+    }
+
+    /// Turns the whole image `degrees` clockwise around its center; the
+    /// canvas grows to fit and the background's new corners take `fill`,
+    /// as in classic editors. Replay uses the signed angle and the same sRGB fill.
+    func rotateCanvas(degrees: Double, fill: NSColor) {
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileFloatingActive() else { return }
+        guard canRotateArbitrary else {
+            onError?("Arbitrary rotation is not available for this image.")
+            return
+        }
+        let capturedFill = (fill.copy() as? NSColor) ?? fill
+        runDeferredImageCommand { session, image in
+            let command = SemanticImageCommand.rotateCanvas(degrees: degrees, fill: try EngineSession.recorderColor(capturedFill))
+            try command.apply(session: session, image: image)
+            return command
+        }
+    }
+
     func crop(to rect: CGRect) {
         guard !refuseWhileEditingUnavailable() else { return }
         guard !refuseWhileFloatingActive() else { return }
         let command = SemanticImageCommand.crop(rect)
         run(semantic: command, command.apply)
+    }
+
+    /// The Crop tool's Fixed Target Size: crops to `rect`, then resamples
+    /// to the target's pixel size and resolution, as one queued command
+    /// and one undo step. A target without a resolution keeps the
+    /// image's own.
+    func crop(to rect: CGRect, target: CropTarget) {
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileFloatingActive() else { return }
+        // No resolution keeps the image's own, read when the command runs,
+        // in the recording too.
+        let command = SemanticImageCommand.cropResize(rect: rect, width: target.width,
+                                                      height: target.height, xResolution: target.resolution?.x,
+                                                      yResolution: target.resolution?.y,
+                                                      interpolation: target.interpolation)
+        run(semantic: command, command.apply)
+    }
+
+    // MARK: One-click adjustments
+
+    /// Image > Adjust's one-click commands: why `adjustment` cannot run
+    /// now, or nil. Reads only cached state, so menu validation never
+    /// calls the engine. The engine revalidates the same gates and the
+    /// alpha-state and selection-intersection refusals, which the cache
+    /// cannot see.
+    func adjustmentRefusal(_ adjustment: EngineSession.Adjustment) -> String? {
+        guard session.supportsAdjustment else {
+            return "This image engine cannot apply \(adjustment.title)."
+        }
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "\(adjustment.title) is available for ordinary layered images only."
+        }
+        guard colorInfo.mode != .lab else {
+            return "\(adjustment.title) is unavailable for Lab documents."
+        }
+        guard !colorInfo.mode.usesInkChannels else {
+            return "\(adjustment.title) is unavailable for ink-channel documents."
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        guard activeDrawable != nil else { return "Select a layer first." }
+
+        let layer: Int32?
+        switch paintTarget {
+        case .layer(let id): layer = id
+        case .mask(let id, _): layer = id
+        case .channel: layer = nil
+        case nil: layer = nil
+        }
+
+        switch adjustment {
+        case .autoLevels, .desaturate:
+            guard layer != nil else {
+                return "\(adjustment.title) works on a layer; return to Layers first."
+            }
+            guard !isMaskTargetActive else {
+                return "\(adjustment.title) works on a layer; stop editing its mask first."
+            }
+            guard colorInfo.mode == .rgb else {
+                return "\(adjustment.title) operates only on RGB color layers."
+            }
+        case .addAlpha, .removeAlpha:
+            guard let layer, !isMaskTargetActive, !isChannelTargetActive else {
+                return "\(adjustment.title) works on a layer; stop editing the mask or channel first."
+            }
+        case .equalize:
+            break
+        }
+
+        guard let layer else { return nil }
+        if let row = layers.first(where: { $0.id == layer }), row.kind == .group {
+            return "\(adjustment.title) works on a layer, not a group."
+        }
+        if let source = layerSources[layer], !source.isRasterized,
+           source.kind == .text || source.kind == .link || source.kind == .vector {
+            return "Rasterize the \(source.kind) layer before using \(adjustment.title)."
+        }
+        if layerLocks[layer]?.effective.contains(.pixels) == true {
+            return "Unlock the layer's pixels before using \(adjustment.title)."
+        }
+        return nil
+    }
+
+    /// Applies a one-click adjustment to the active paint target as one
+    /// queued command and one undo step. `background` is the tool
+    /// background color Remove Alpha composites on; the other commands
+    /// ignore it. Recorder captures the adjustment and the exact color.
+    func applyAdjustment(_ adjustment: EngineSession.Adjustment, background: NSColor,
+                         completion: (@MainActor (Result<Void, Error>) -> Void)? = nil) {
+        if let reason = adjustmentRefusal(adjustment) {
+            onError?(reason)
+            NSSound.beep()
+            completion?(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue),
+                                                            message: reason)))
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else {
+            completion?(.failure(DocumentError.busy))
+            return
+        }
+        guard !refuseWhileTargetPending() else {
+            completion?(.failure(DocumentError.busy))
+            return
+        }
+        endPendingUserEdits()
+        let captured = (background.copy() as? NSColor) ?? background
+        let recorderBackground: RecorderColor
+        do { recorderBackground = try EngineSession.recorderColor(captured) }
+        catch {
+            onError?(error.localizedDescription)
+            completion?(.failure(error))
+            return
+        }
+        let command = SemanticImageCommand.adjustment(adjustment, background: recorderBackground)
+        let capture: RecorderCapture?
+        do { capture = try reserveRecording(command) }
+        catch {
+            onError?(error.localizedDescription)
+            completion?(.failure(error))
+            return
+        }
+        enqueueTargetCommand({ session, image in
+            // The adjustment binds the record's captured paint target, so
+            // confirm that context on the input queue and settle with it.
+            // A `.none` binding would make the saved row unencodable and
+            // unreplayable (see RecorderFileCodec.snapshot).
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let answer = Result {
+                try session.applyAdjustment(image, adjustment,
+                                            background: GlimsColor(red: recorderBackground.red,
+                                                                   green: recorderBackground.green,
+                                                                   blue: recorderBackground.blue,
+                                                                   alpha: recorderBackground.alpha))
+            }
+            self.settleRecording(capture, result: answer.map { command }, confirmed: confirmed)
+            // The target command reports a failure and completes with it.
+            try answer.get()
+        }, completion: { result in
+            completion?(result)
+        })
+        if capture != nil { notifyRecorderChanged() }
+    }
+
+    // MARK: Layer matting
+
+    /// Layer > Matting: why `operation` cannot run now, or nil. Reads only
+    /// cached state, so menu validation never calls the engine. The engine
+    /// revalidates the same gates and the alpha and partial-pixel
+    /// refusals, which the cache cannot see. The command is layer-wide and
+    /// ignores the selection, so no selection check appears here.
+    func mattingRefusal(_ operation: EngineSession.Matting) -> String? {
+        guard session.supportsMatting else {
+            return "This image engine cannot apply \(operation.title)."
+        }
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "\(operation.title) is available for ordinary layered images only."
+        }
+        guard colorInfo.mode != .lab else {
+            return "\(operation.title) is unavailable for Lab documents."
+        }
+        guard !colorInfo.mode.usesInkChannels else {
+            return "\(operation.title) is unavailable for ink-channel documents."
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if let reason = LayerSelectionPolicy.refusal(count: selectedLayerIDs.count, action: operation.title) {
+            return reason
+        }
+        guard activeDrawable != nil else { return "Select a layer first." }
+        guard let layer = activeLayer, !isMaskTargetActive, !isChannelTargetActive else {
+            return "\(operation.title) works on a layer; stop editing the mask or channel first."
+        }
+        if let row = layers.first(where: { $0.id == layer }), row.kind == .group {
+            return "\(operation.title) works on a layer, not a group."
+        }
+        if let source = layerSources[layer], !source.isRasterized,
+           source.kind == .text || source.kind == .link || source.kind == .vector {
+            return "Rasterize the \(source.kind) layer before using \(operation.title)."
+        }
+        if layerLocks[layer]?.effective.contains(.pixels) == true {
+            return "Unlock the layer's pixels before using \(operation.title)."
+        }
+        return nil
+    }
+
+    /// Layer > Matting: applies `operation` to the active layer as one
+    /// queued command and one undo step. `width` is 1 ... 200 for Defringe
+    /// and 0 for the matte commands. Recorder captures the operation and
+    /// width and binds the explicit layer.
+    func applyMatting(_ operation: EngineSession.Matting, width: Int) {
+        if let reason = mattingRefusal(operation) {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileTargetPending() else { return }
+        endPendingUserEdits()
+        guard let layer = activeLayer else { return }
+        let command = SemanticImageCommand.matting(operation, width: width)
+        run(semantic: command, recorderLayer: layer) { session, image in
+            try session.applyMatting(image, layer: layer, operation: operation, width: width)
+        }
+    }
+
+    // MARK: Clipping groups
+
+    /// Layer > Group with Previous, Ungroup and Merge Group: why
+    /// `command` cannot run on `layer` (nil: the active layer) now, or
+    /// nil. Reads only cached state, so menu validation never calls the
+    /// engine. The engine revalidates the fresh target, locks and the
+    /// structural rules, which the cache cannot see. Without an explicit
+    /// layer the single-selection policy gates the command.
+    func clippingRefusal(_ command: EngineSession.ClippingCommand, layer: Int32? = nil) -> String? {
+        guard session.supportsClipping else {
+            return "This image engine cannot edit clipping groups."
+        }
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "\(command.title) is available for ordinary layered images only."
+        }
+        guard colorInfo.mode != .indexed else {
+            return "Convert the image to RGB or grayscale before changing clipping groups."
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if floatingState.isActive {
+            return "Anchor or cancel the floating selection first."
+        }
+        let target: Int32
+        if let layer {
+            guard layers.contains(where: { $0.id == layer }) else { return "Select a layer first." }
+            target = layer
+        } else {
+            if let reason = LayerSelectionPolicy.refusal(count: selectedLayerIDs.count, action: command.title) {
+                return reason
+            }
+            guard let active = activeLayer ?? selectedLayerIDs.first else { return "Select a layer first." }
+            target = active
+        }
+        return ClippingCommandRules.refusal(command: command, layerID: target, layers: layers)
+    }
+
+    /// Layer > Group with Previous, Ungroup or Merge Group on `layer`
+    /// (nil: the active layer), as one queued command and one undo step.
+    /// Merge Group's merged layer becomes a produced symbol for later
+    /// recorded rows. Recorder captures the owned command tag and binds
+    /// the explicit layer.
+    func clippingEdit(_ command: EngineSession.ClippingCommand, layer: Int32? = nil) {
+        if let reason = clippingRefusal(command, layer: layer) {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileTargetPending() else { return }
+        endPendingUserEdits()
+        guard let target = layer ?? activeLayer ?? selectedLayerIDs.first else { return }
+        let semantic = SemanticImageCommand.clipping(command)
+        let capture = reserveRecordedCommand(semantic, explicitLayer: target, fallback: command.title)
+        enqueueTargetCommand({ session, image in
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try session.clippingEdit(image, layer: target, command: command) }
+            if case .failure(let error) = result { self.report(error) }
+            var recorded = result.map { _ in semantic }
+            var produced: ProducedLayerCapture? = nil
+            if case .success(let created) = result, command == .mergeGroup {
+                // The merged layer becomes a produced symbol for later
+                // rows; the edit stays even when the capture fails.
+                do {
+                    produced = try Self.producedLayerCapture(created, session: session, image: image)
+                } catch {
+                    recorded = .failure(error)
+                }
+            }
+            self.settleRecording(capture, result: recorded, confirmed: confirmed, produced: produced)
+        })
+        if capture != nil { notifyRecorderChanged() }
+    }
+
+    // MARK: Variations
+
+    /// Image > Adjust > Variations: why the command cannot run now, or
+    /// nil. Reads only cached state, so menu validation never calls the
+    /// engine. Only RGB documents qualify; grayscale, indexed, Lab, CMYK
+    /// and ink-channel documents all take the same refusal. The engine
+    /// revalidates the fresh target, locks and selection states.
+    func variationsRefusal() -> String? {
+        guard session.supportsVariations else {
+            return "This image engine cannot apply Variations."
+        }
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Variations is available for ordinary layered images only."
+        }
+        guard colorInfo.mode == .rgb else {
+            return "Variations is available for RGB images only."
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if floatingState.isActive { return "Anchor or cancel the floating selection first." }
+        if let reason = LayerSelectionPolicy.refusal(count: selectedLayerIDs.count, action: "Variations") {
+            return reason
+        }
+        guard activeDrawable != nil else { return "Select a layer first." }
+        guard let layer = activeLayer, !isMaskTargetActive, !isChannelTargetActive else {
+            return "Variations works on a layer; stop editing the mask or channel first."
+        }
+        if let row = layers.first(where: { $0.id == layer }), row.kind == .group {
+            return "Variations works on a layer, not a group."
+        }
+        if let source = layerSources[layer], !source.isRasterized,
+           source.kind == .text || source.kind == .link || source.kind == .vector {
+            return "Rasterize the \(source.kind) layer before using Variations."
+        }
+        if layerLocks[layer]?.effective.contains(.pixels) == true {
+            return "Unlock the layer's pixels before using Variations."
+        }
+        return nil
+    }
+
+    /// Image > Adjust > Variations: applies `settings` to `previewed`,
+    /// the layer the sheet rendered its thumbnails from, as one queued
+    /// command and one undo step. The Layers palette stays usable while
+    /// the sheet is open, so a different active layer at OK is refused
+    /// rather than edited unseen. The Recorder binds the explicit layer;
+    /// Cancel never reaches this method.
+    func applyVariations(_ settings: EngineSession.VariationsSettings, layer previewed: Int32) {
+        if let reason = variationsRefusal() {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard !refuseWhileTargetPending() else { return }
+        endPendingUserEdits()
+        guard let layer = activeLayer else { return }
+        guard layer == previewed else {
+            onError?("The active layer changed while Variations was open. Open Variations again.")
+            NSSound.beep()
+            return
+        }
+        let command = SemanticImageCommand.applyVariations(settings)
+        run(semantic: command, recorderLayer: layer) { session, image in
+            try session.applyVariations(image, layer: layer, settings: settings)
+        }
+    }
+
+    /// Renders one Variations thumbnail off the main thread, through the
+    /// document's counted read queue, and delivers it on the main thread.
+    /// A refused read delivers nil; the form drops stale generations itself.
+    func variationsPreview(layer: Int32,
+                           settings: EngineSession.VariationsSettings, maxSize: Int32,
+                           deliver: @escaping @MainActor (EngineSession.VariationsPreview?) -> Void) {
+        let accepted = run(effect: .readsPixels) { session, documentImage in
+            let preview = try? session.variationsPreview(documentImage, layer: layer,
+                                                         settings: settings, maxSize: maxSize)
+            DispatchQueue.main.async { deliver(preview) }
+        }
+        if !accepted { deliver(nil) }
+    }
+
+    // MARK: Color Range
+
+    /// Select > Color Range: why the command cannot run now, or nil. Reads
+    /// only cached state, so menu validation never calls the engine. The
+    /// merged projection is evaluated, so any ordinary target qualifies;
+    /// indexed documents and component layouts refuse, as does an active
+    /// floating selection.
+    func colorRangeRefusal() -> String? {
+        guard session.supportsColorRange else {
+            return "This image engine cannot select a color range."
+        }
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Color Range is available for ordinary layered images only."
+        }
+        guard colorInfo.mode != .indexed else {
+            return "Color Range is available for RGB and grayscale images only."
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if floatingState.isActive { return "Anchor or cancel the floating selection first." }
+        return nil
+    }
+
+    /// Image > Adjust > Replace Color: why the command cannot run now, or
+    /// nil. Reads only cached state, so menu validation never calls the
+    /// engine. Only ordinary RGB documents with a raster pixel layer
+    /// qualify (a legacy layout counts as ordinary): a component layout
+    /// takes the layout refusal, grayscale and indexed documents the RGB
+    /// refusal, and an active floating selection refuses.
+    func replaceColorRefusal() -> String? {
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Replace Color is available for ordinary layered images only."
+        }
+        guard colorInfo.mode == .rgb else {
+            return "Replace Color is available for RGB images only."
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if floatingState.isActive { return "Anchor or cancel the floating selection first." }
+        if let reason = LayerSelectionPolicy.refusal(count: selectedLayerIDs.count, action: "Replace Color") {
+            return reason
+        }
+        guard !isMaskTargetActive, !isChannelTargetActive,
+              let layer = activeLayer,
+              layers.first(where: { $0.id == layer })?.kind == .pixel else {
+            return "Choose a pixel layer."
+        }
+        return nil
+    }
+
+    /// Select > Color Range: replaces the whole-image selection through one
+    /// queued command and one undo step. The command reads the merged
+    /// projection, so it carries no layer binding. Cancel never reaches
+    /// this method.
+    func selectColorRange(_ settings: EngineSession.ColorRangeSettings) {
+        if let reason = colorRangeRefusal() {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        let command = SemanticImageCommand.colorRange(settings)
+        run(semantic: command, command.apply)
+    }
+
+    /// Renders the color-range mask off the main thread, through the
+    /// document's counted read queue, and delivers it on the main thread.
+    /// A refused read delivers nil; the panel drops stale generations.
+    func colorRangePreview(settings: EngineSession.ColorRangeSettings,
+                           maxSize: Int32,
+                           deliver: @escaping @MainActor ((width: Int, height: Int, mask: [UInt8])?) -> Void) {
+        let accepted = run(effect: .readsPixels) { session, documentImage in
+            let preview = try? session.colorRangePreview(documentImage, settings: settings, maxSize: maxSize)
+            DispatchQueue.main.async { deliver(preview) }
+        }
+        if !accepted { deliver(nil) }
+    }
+
+    /// Color Range's eyedropper: reads one merged-image color off the main
+    /// thread through the counted read queue (the panel holds the
+    /// filter-preview gate, which the canvas sampler's path refuses), and
+    /// delivers it on the main thread; nil when the read is refused or fails.
+    func colorRangeSample(x: Int, y: Int,
+                          deliver: @escaping @MainActor (EngineSession.SampledColor?) -> Void) {
+        let accepted = run(effect: .readsPixels) { session, documentImage in
+            let sample = try? session.sampleColor(documentImage, x: x, y: y)
+            DispatchQueue.main.async { deliver(sample) }
+        }
+        if !accepted { deliver(nil) }
+    }
+
+    /// Color Range's Image preview: renders the merged image at `scale`
+    /// through the counted read queue, so closing the document drains it.
+    func colorRangeThumbnail(scale: Double, area: CGRect,
+                             deliver: @escaping @MainActor (CGImage?) -> Void) {
+        let accepted = run(effect: .readsPixels) { session, documentImage in
+            let rendered = try? session.render(documentImage, scale: scale, area: area)
+            DispatchQueue.main.async { deliver(rendered) }
+        }
+        if !accepted { deliver(nil) }
+    }
+
+    // MARK: Blend With Image and Blend Channels
+
+    /// Image > Blend With Image: why the command cannot run now, or nil.
+    /// Reads only cached state, so menu validation never calls the engine.
+    /// The target must be a raster layer or saved channel: groups, editable
+    /// text, link and vector layers and an editing mask refuse, as do
+    /// indexed and component documents and a floating selection.
+    func blendImageRefusal() -> String? {
+        guard session.supportsBlendImage else {
+            return "This image engine cannot blend with another image."
+        }
+        if let reason = EngineSession.blendDocumentRefusal(.withImage, layout: storage.layout,
+                                                          mode: colorInfo.mode) {
+            return reason
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if floatingState.isActive { return "Anchor or cancel the floating selection first." }
+        switch paintTarget {
+        case .mask:
+            return "Blend With Image works on a layer or channel; stop editing the mask first."
+        case .channel:
+            break
+        case .layer(let id):
+            if layers.first(where: { $0.id == id })?.kind == .group {
+                return "Blend With Image works on a layer, not a group."
+            }
+            if let source = layerSources[id], !source.isRasterized,
+               source.kind == .text || source.kind == .link || source.kind == .vector {
+                return "Rasterize the \(source.kind) layer before using Blend With Image."
+            }
+        case nil:
+            return "Choose a layer or channel first."
+        }
+        return nil
+    }
+
+    /// Image > Blend Channels: why the command cannot run now, or nil. Both
+    /// inputs and the destination come from open documents of one pixel
+    /// size, so only the document mode, busyness and a floating selection
+    /// are checked here.
+    func blendChannelsRefusal() -> String? {
+        guard session.supportsBlendChannels else {
+            return "This image engine cannot blend channels."
+        }
+        if let reason = EngineSession.blendDocumentRefusal(.channels, layout: storage.layout,
+                                                          mode: colorInfo.mode) {
+            return reason
+        }
+        guard !isClosing, acceptsEdits, !targetCommandIsPending else {
+            return "Wait for the current operation to finish."
+        }
+        if floatingState.isActive { return "Anchor or cancel the floating selection first." }
+        return nil
+    }
+
+    /// Image > Blend With Image: blends `settings`'s source into the active
+    /// layer or saved channel through one queued command and one undo step
+    /// named "Blend With Image". Cancel never reaches this method. Neither
+    /// blend command is recorded yet, so the Recorder gets an explicit
+    /// unsupported row.
+    func blendImage(_ settings: EngineSession.BlendImageSettings) {
+        if let reason = blendImageRefusal() {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        guard let target = activeDrawable else {
+            onError?("Choose a layer or channel first.")
+            NSSound.beep()
+            return
+        }
+        endPendingUserEdits()
+        run(unsupported: "Blend With Image") { session, image in
+            try session.blendImage(image: image, target: target, settings: settings)
+        }
+    }
+
+    /// Image > Blend Channels: blends `settings`'s two channels through one
+    /// queued command and one undo step named "Blend Channels", then tells
+    /// the app to adopt a `.newImage` result as a new untitled document. The
+    /// Recorder gets an explicit unsupported row because neither blend
+    /// command is recorded yet.
+    func blendChannels(_ settings: EngineSession.BlendChannelsSettings) {
+        if let reason = blendChannelsRefusal() {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        if let reason = settings.validationError {
+            onError?(reason)
+            NSSound.beep()
+            return
+        }
+        endPendingUserEdits()
+        run(unsupported: "Blend Channels") { session, image in
+            let result = try session.blendChannels(settings: settings)
+            DispatchQueue.main.async {
+                guard case .newImage = settings.destination, result.image != 0 else { return }
+                if let adopt = self.blendChannelsHandler {
+                    adopt(self, result.image)
+                } else {
+                    // Nothing adopts the new image as a document, so close it
+                    // instead of leaving it open in the engine.
+                    EngineActivity.shared.closeImage(result.image, session: session) { _ in }
+                }
+            }
+        }
+    }
+
+    /// Renders Blend With Image's result off the main thread, through the
+    /// document's counted read queue, and delivers it on the main thread.
+    /// A refused read delivers nil; the panel drops stale generations.
+    func blendImagePreview(target: Int32, settings: EngineSession.BlendImageSettings,
+                            maxSize: Int32,
+                            deliver: @escaping @MainActor ((rgba: [UInt8], width: Int, height: Int)?) -> Void) {
+        let accepted = run(effect: .readsPixels) { session, documentImage in
+            let preview = try? session.blendImagePreview(image: documentImage, target: target,
+                                                         settings: settings, maxSide: maxSize)
+            DispatchQueue.main.async { deliver(preview) }
+        }
+        if !accepted { deliver(nil) }
+    }
+
+    /// Renders Blend Channels' gray result off the main thread, through the
+    /// document's counted read queue, and delivers it on the main thread.
+    func blendChannelsPreview(settings: EngineSession.BlendChannelsSettings, maxSize: Int32,
+                              deliver: @escaping @MainActor ((gray: [UInt8], width: Int, height: Int)?) -> Void) {
+        let accepted = run(effect: .readsPixels) { session, _ in
+            let preview = try? session.blendChannelsPreview(settings: settings, maxSide: maxSize)
+            DispatchQueue.main.async { deliver(preview) }
+        }
+        if !accepted { deliver(nil) }
     }
 
     /// Resolve the selection behind preceding input, then crop and record
@@ -4130,7 +5361,7 @@ final class ImageDocument {
         guard !refuseFloatingForCompletion(completion) else { return }
         guard colorInfo.mode != mode else { return completion(.success(())) }
         endPendingUserEdits()
-        enqueueExclusive(label: "Converting to \(mode.title)", rejected: {
+        enqueueExclusive(label: "Converting to \(mode.title)", unsupported: "Color Mode", rejected: {
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
             let result = Result { try session.convertMode(image, to: mode) }
@@ -4159,7 +5390,7 @@ final class ImageDocument {
             return completion(.success(()))
         }
         endPendingUserEdits()
-        enqueueExclusive(label: "Converting precision", rejected: {
+        enqueueExclusive(label: "Converting precision", unsupported: "Precision", rejected: {
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
             let result = Result { try session.convertPrecision(image, component: component, trc: trc) }
@@ -4188,7 +5419,7 @@ final class ImageDocument {
         guard !refuseFloatingForCompletion(completion) else { return }
         guard colorInfo.mode != .indexed else { return completion(.success(())) }
         endPendingUserEdits()
-        enqueueExclusive(label: "Converting to indexed", rejected: {
+        enqueueExclusive(label: "Converting to indexed", unsupported: "Indexed Mode", rejected: {
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
             let result = Result { try session.convertToIndexed(image, settings: settings) }
@@ -4220,7 +5451,7 @@ final class ImageDocument {
         endPendingUserEdits()
         let label = path.map { "Assigning \(URL(fileURLWithPath: $0).lastPathComponent)" }
             ?? "Discarding the color profile"
-        enqueueExclusive(label: label, rejected: {
+        enqueueExclusive(label: label, unsupported: "Assign Color Profile", rejected: {
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
             let result = Result { try session.assignProfile(image, path: path) }
@@ -4254,7 +5485,7 @@ final class ImageDocument {
         endPendingUserEdits()
         let label = path.map { "Converting to \(URL(fileURLWithPath: $0).lastPathComponent)" }
             ?? "Converting to the built-in profile"
-        enqueueExclusive(label: label, rejected: {
+        enqueueExclusive(label: label, unsupported: "Convert Color Profile", rejected: {
             completion(.failure(DocumentError.busy))
         }) { [session, image] in
             let result = Result {
@@ -4289,6 +5520,7 @@ final class ImageDocument {
                  completion: @escaping @MainActor (Result<Int32, Error>) -> Void) {
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
         guard !refuseWhileEditingUnavailable() else { return completion(.failure(DocumentError.busy)) }
+        recordUnsupportedCommand("Add Path")
         enqueue(on: inputQueue, input: true) { [session, image] in
             let result = Result { () throws -> Int32 in
                 let id = try session.setPath(nil, image: image, shape)
@@ -4308,6 +5540,7 @@ final class ImageDocument {
     @discardableResult
     func addPath(_ shape: VectorPath) -> Int32? {
         guard !refuseWhileEditingUnavailable() else { return nil }
+        recordUnsupportedCommand("Add Path")
         let result = inputQueue.sync { [session, image] in
             Result { () -> Int32 in
                 let id = try session.setPath(nil, image: image, shape)
@@ -4339,6 +5572,7 @@ final class ImageDocument {
         }
         pathShapes[id] = shape
         pendingPathEdits[id, default: 0] += 1
+        recordUnsupportedCommand("Update Path")
         enqueue(on: inputQueue, input: true) { [session, image] in
             let result = Result { try session.setPath(id, image: image, shape) }
             self.dispatchReadWhenReady {
@@ -4354,17 +5588,17 @@ final class ImageDocument {
 
     func renamePath(_ id: Int32, to name: String) {
         guard !name.isEmpty, !refuseWhileEditingUnavailable() else { return }
-        run { session, image in try session.changePath(id, image: image, name: name) }
+        run(unsupported: "Rename Path") { session, image in try session.changePath(id, image: image, name: name) }
     }
 
     func setPathVisible(_ id: Int32, _ visible: Bool) {
         guard !refuseWhileEditingUnavailable() else { return }
-        run { session, image in try session.changePath(id, image: image, visible: visible) }
+        run(unsupported: "Path Visibility") { session, image in try session.changePath(id, image: image, visible: visible) }
     }
 
     func deletePath(_ id: Int32) {
         guard !refuseWhileEditingUnavailable() else { return }
-        run { session, image in try session.deletePath(id, image: image) }
+        run(unsupported: "Delete Path") { session, image in try session.deletePath(id, image: image) }
     }
 
     /// Select ▸ From Path: the active path's area, combined by `operation`.
@@ -4372,7 +5606,7 @@ final class ImageDocument {
         guard !refuseWhileEditingUnavailable() else { return }
         var options = EngineSession.SelectOptions()
         options.operation = operation
-        run { session, image in try session.selectPath(id, image: image, options: options) }
+        run(unsupported: "Select From Path") { session, image in try session.selectPath(id, image: image, options: options) }
     }
 
     /// Layer ▸ Mask ▸ Add… on `layer` — the menus pass the active layer,
@@ -4387,17 +5621,30 @@ final class ImageDocument {
             guard !isClosing, !refuseWhileEditingUnavailable() else { return }
             guard !refuseWhileFloatingActive() else { return }
             endPendingUserEdits()
-            enqueueTargetCommand { session, image in
-                // addLayerMask sets the mask's EDITING flag but does not
-                // select the layer; without selecting it first the new
-                // target could land on a layer the engine selected last.
-                try session.channelCommand(.select, channel: 0, image: image)
-                try session.selectLayer(layer, image: image)
-                _ = try session.addLayerMask(layer, image: image, source: source, edit: true)
-            }
+            let command = SemanticImageCommand.addLayerMask(source: source, edit: true)
+            let capture = reserveRecordedCommand(command, explicitLayer: layer, fallback: "Add Layer Mask")
+            enqueueTargetCommand({ session, image in
+                let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+                let result = Result {
+                    // addLayerMask sets the mask's EDITING flag but does not
+                    // select the layer; without selecting it first the new
+                    // target could land on a layer the engine selected last.
+                    try session.channelCommand(.select, channel: 0, image: image)
+                    try session.selectLayer(layer, image: image)
+                    _ = try session.addLayerMask(layer, image: image, source: source, edit: true)
+                }
+                if let capture {
+                    self.settleRecording(capture, result: result.map { _ in command }, confirmed: confirmed)
+                }
+                // The target command reports the failure and completes with it.
+                _ = try result.get()
+            })
+            if capture != nil { notifyRecorderChanged() }
         } else {
             guard !refuseWhileFloatingActive() else { return }
-            runMaskCommand { session, image in
+            runMaskCommand(named: "Add Layer Mask",
+                           semantic: .addLayerMask(source: source, edit: false),
+                           explicitLayer: layer) { session, image in
                 _ = try session.addLayerMask(layer, image: image, source: source, edit: false)
             }
         }
@@ -4410,7 +5657,7 @@ final class ImageDocument {
     func applyMask() {
         guard let layer = activeLayer, !refuseWhileFloatingActive() else { return }
         guard !refuseSingleLayerCommand("Apply Mask", on: layer) else { return }
-        runMaskTargetCommand { session, image in
+        runMaskTargetCommand(named: "Apply Layer Mask") { session, image in
             try session.applyLayerMask(layer, image: image, mode: .apply)
         }
     }
@@ -4418,7 +5665,7 @@ final class ImageDocument {
     func deleteMask() {
         guard let layer = activeLayer, !refuseWhileFloatingActive() else { return }
         guard !refuseSingleLayerCommand("Delete Mask", on: layer) else { return }
-        runMaskTargetCommand { session, image in
+        runMaskTargetCommand(named: "Delete Layer Mask") { session, image in
             try session.applyLayerMask(layer, image: image, mode: .discard)
         }
     }
@@ -4429,7 +5676,7 @@ final class ImageDocument {
         guard let layer = activeLayer, !refuseWhileFloatingActive(),
               layers.first(where: { $0.id == layer })?.hasMask == true else { return }
         guard !refuseSingleLayerCommand("Enable Mask", on: layer) else { return }
-        runMaskCommand { session, image in
+        runMaskCommand(named: "Enable Layer Mask") { session, image in
             let state = try session.layerMask(layer, image: image)
             try session.setLayerMask(layer, image: image, flags: [.enabled], values: state.enabled ? [] : [.enabled])
         }
@@ -4457,7 +5704,7 @@ final class ImageDocument {
         if layer == nil {
             guard !refuseSingleLayerCommand("Show Mask", on: id) else { return }
         }
-        runMaskCommand { session, image in
+        runMaskCommand(named: "Show Layer Mask") { session, image in
             let state = try session.layerMask(id, image: image)
             try session.setLayerMask(id, image: image, flags: [.showing], values: state.showing ? [] : [.showing])
         }
@@ -4468,7 +5715,7 @@ final class ImageDocument {
     func maskToSelection(_ operation: EngineSession.SelectOperation) {
         guard let layer = activeLayer else { return }
         guard !refuseSingleLayerCommand("Mask to Selection", on: layer) else { return }
-        runMaskCommand { session, image in
+        runMaskCommand(named: "Mask to Selection") { session, image in
             try session.layerMaskToSelection(layer, image: image, operation: operation)
         }
     }
@@ -4477,24 +5724,57 @@ final class ImageDocument {
     /// pending work and reload afterwards — mask flag changes report no
     /// engine event of their own (EDITING has no undo record at all), so
     /// the reload is what makes `maskStates` authoritative again.
-    private func runMaskCommand(_ work: @escaping (EngineSession, Int32) throws -> Void) {
+    private func runMaskCommand(named name: String, semantic: SemanticImageCommand? = nil,
+                                explicitLayer: Int32? = nil,
+                                _ work: @escaping (EngineSession, Int32) throws -> Void) {
         guard !isClosing else { return }
         guard !refuseWhileEditingUnavailable() else { return }
         endPendingUserEdits()
+        let capture: RecorderCapture?
+        if let semantic {
+            capture = reserveRecordedCommand(semantic, explicitLayer: explicitLayer, fallback: name)
+        } else {
+            recordUnsupportedCommand(name)
+            capture = nil
+        }
         enqueue(on: inputQueue, input: true) { [session, image] in
-            do { try work(session, image) } catch { self.report(error) }
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try work(session, image) }
+            if case .failure(let error) = result { self.report(error) }
+            if let capture, let semantic {
+                self.settleRecording(capture, result: result.map { _ in semantic }, confirmed: confirmed)
+            }
             self.dispatchReadWhenReady { try? self.reload() }
         }
+        if capture != nil { notifyRecorderChanged() }
     }
 
     /// Mask commands that remove the target drawable queue as target
     /// commands: the gate keeps an edit accepted meanwhile from
     /// capturing the drawable about to disappear.
-    private func runMaskTargetCommand(_ work: @escaping (EngineSession, Int32) throws -> Void) {
+    private func runMaskTargetCommand(named name: String, semantic: SemanticImageCommand? = nil,
+                                      explicitLayer: Int32? = nil,
+                                      _ work: @escaping (EngineSession, Int32) throws -> Void) {
         guard !isClosing else { return }
         guard !refuseWhileEditingUnavailable() else { return }
         endPendingUserEdits()
-        enqueueTargetCommand(work)
+        let capture: RecorderCapture?
+        if let semantic {
+            capture = reserveRecordedCommand(semantic, explicitLayer: explicitLayer, fallback: name)
+        } else {
+            recordUnsupportedCommand(name)
+            capture = nil
+        }
+        enqueueTargetCommand({ session, image in
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try work(session, image) }
+            if let capture, let semantic {
+                self.settleRecording(capture, result: result.map { _ in semantic }, confirmed: confirmed)
+            }
+            // The target command reports the failure and completes with it.
+            _ = try result.get()
+        })
+        if capture != nil { notifyRecorderChanged() }
     }
 
     /// Edit ▸ Stroke Path: draws the path on the active layer. The
@@ -4508,7 +5788,7 @@ final class ImageDocument {
             NSSound.beep()
             return
         }
-        runOnPaintTarget { session, image in try session.strokePath(id, image: image, settings: settings) }
+        runOnPaintTarget("Stroke Path") { session, image in try session.strokePath(id, image: image, settings: settings) }
     }
 
     /// Edit ▸ Fill Path / the Paths palette's Fill: fills the path's area
@@ -4539,7 +5819,7 @@ final class ImageDocument {
             NSSound.beep()
             return
         }
-        runOnPaintTarget { session, image in
+        runOnPaintTarget("Fill Path") { session, image in
             try session.fillPath(id, image: image, drawable: drawable, settings: settings)
         }
     }
@@ -4562,6 +5842,7 @@ final class ImageDocument {
             return
         }
         endPendingUserEdits()
+        recordUnsupportedCommand("To Vector Layer")
         enqueueTargetCommand { session, image in
             _ = try session.toVectorLayer(id, image: image, name: name)
         }
@@ -4591,7 +5872,7 @@ final class ImageDocument {
         }
         guard !change.properties.isEmpty else { return }
         endPendingUserEdits()
-        run { session, image in try session.changeVectorLayerStyle(layer, image: image, change) }
+        run(unsupported: "Vector Layer Style") { session, image in try session.changeVectorLayerStyle(layer, image: image, change) }
     }
 
     /// Re-reads the outline; the engine caches it until the selection changes.
@@ -4599,6 +5880,7 @@ final class ImageDocument {
         selectionOutline = (try? session.selectionOutline(image: image)) ?? []
         selectionBounds = try? session.selectionBounds(image: image)
         onSelectionChange?()
+        NotificationCenter.default.post(name: .glimsSelectionChanged, object: self)
     }
 
     // MARK: Committed effects
@@ -4617,7 +5899,121 @@ final class ImageDocument {
     func changeEffect(_ effect: Int32, on drawable: Int32, _ change: EngineSession.EffectChange) {
         guard canChangeEffect(effect, on: drawable), !refuseWhileEditingUnavailable() else { return }
         endPendingUserEdits()
-        run { session, image in try session.changeEffect(effect, on: drawable, image: image, change) }
+        run(unsupported: "Effect Properties") { session, image in try session.changeEffect(effect, on: drawable, image: image, change) }
+    }
+
+    /// The filter Filter ▸ Fade can blend back: the newest new-filter
+    /// Apply on a layer, only while its step is still the newest undo
+    /// step and its effect is still on that layer. Undoing a Fade
+    /// offers it again, as Photoshop does.
+    struct FadeTarget: Equatable {
+        let layer: Int32
+        let effect: Int32
+        let title: String
+        let undoCount: Int
+        let nextUndo: String
+    }
+
+    var fadeTarget: FadeTarget? {
+        guard let candidate = fadeCandidate, undoInfo.undoCount == candidate.undoCount,
+              undoInfo.nextUndo == candidate.nextUndo,
+              canChangeEffect(candidate.effect, on: candidate.layer) else { return nil }
+        return candidate
+    }
+
+    /// The opacity the Fade sheet starts from: the effect's own.
+    func fadeOpacity(_ target: FadeTarget) -> Double? {
+        layerEffects[target.layer]?.first(where: { $0.id == target.effect })?.opacity
+    }
+
+    static let fadeRecordingGap = "Recorder does not yet save Fade."
+
+    /// Sets the faded filter's effect opacity (0 ... 1) as one undo step.
+    /// While recording, the Recorder gets an explicit unsupported row,
+    /// never a silent gap. The cached history can trail queued work, so
+    /// the queued job checks the engine's own history again and refuses a
+    /// filter that is no longer the newest step.
+    func fade(_ target: FadeTarget, opacity: Double) {
+        guard !isClosing, !refuseWhileEditingUnavailable() else { return }
+        guard fadeTarget == target, opacity.isFinite, (0...1).contains(opacity) else {
+            onError?(DocumentError.targetChanged.localizedDescription)
+            NSSound.beep()
+            return
+        }
+        // The same opacity changes nothing and adds no history step.
+        if let current = fadeOpacity(target), abs(current - opacity) < 0.000_5 { return }
+        endPendingUserEdits()
+        let capture: RecorderCapture?
+        do { capture = recorder.isRecording ? try reserveRecording(context: .unavailable(Self.fadeRecordingGap)) : nil }
+        catch { assertionFailure("A recording log refused an admitted Fade: \(error)"); return }
+        enqueue(on: inputQueue, input: true) { [session, image] in
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result {
+                let undo = try session.undoInfo(image)
+                guard undo.undoCount == target.undoCount, undo.nextUndo == target.nextUndo,
+                      try session.effects(on: target.layer, image: image).first?.id == target.effect else {
+                    throw DocumentError.targetChanged
+                }
+                try session.changeEffect(target.effect, on: target.layer, image: image,
+                                         EngineSession.EffectChange(opacity: opacity))
+            }
+            let recording: Result<SemanticImageCommand, Error>
+            switch result {
+            case .failure(let error):
+                self.report(error)
+                recording = .failure(error)
+            case .success:
+                recording = .failure(RecorderReplayError(message: Self.fadeRecordingGap))
+            }
+            self.settleRecording(capture, result: recording, confirmed: confirmed)
+        }
+        if capture != nil { notifyRecorderChanged() }
+    }
+
+    static let lineRecordingGap = "Recorder does not yet save the Line tool."
+
+    /// The Line tool: a straight line on the layer being painted, inside
+    /// the selection, as one undo step. Masks and channels refuse, since
+    /// the engine draws on layer pixels. While recording, the Recorder
+    /// gets an explicit unsupported row, never a silent gap.
+    func drawLine(from start: CGPoint, to end: CGPoint, settings: EngineSession.LineDrawSettings) {
+        guard !isClosing, !refuseWhileEditingUnavailable() else { return }
+        guard toolIsAvailable(.line) else {
+            onError?("The Line tool is not available for this image.")
+            return
+        }
+        guard !refuseWhileTargetPending(), !refuseSingleLayerCommand("Line"),
+              !refuseMultiChannelCommand("Line") else { return }
+        guard activeDrawable != nil, let target = paintTarget else {
+            onError?(DocumentError.targetChanged.localizedDescription)
+            return
+        }
+        guard case .layer(let layer) = target else {
+            onError?("The Line tool draws on layer pixels. Select the layer, not its mask or a channel.")
+            return
+        }
+        guard !refuseStructuredPaint(on: target) else { return }
+        let capture: RecorderCapture?
+        do { capture = recorder.isRecording ? try reserveRecording(context: .unavailable(Self.lineRecordingGap)) : nil }
+        catch { assertionFailure("A recording log refused an admitted line: \(error)"); return }
+        enqueue(on: inputQueue, input: true) { [session, image] in
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result {
+                try self.requirePaintTarget()
+                try self.requireRasterizedPaintTarget(target)
+                try session.drawLine(image: image, layer: layer, from: start, to: end, settings: settings)
+            }
+            let recording: Result<SemanticImageCommand, Error>
+            switch result {
+            case .failure(let error):
+                self.report(error)
+                recording = .failure(error)
+            case .success:
+                recording = .failure(RecorderReplayError(message: Self.lineRecordingGap))
+            }
+            self.settleRecording(capture, result: recording, confirmed: confirmed)
+        }
+        if capture != nil { notifyRecorderChanged() }
     }
 
     /// A stack command — remove, merge or reorder — on the committed
@@ -4627,7 +6023,7 @@ final class ImageDocument {
     func effectCommand(_ command: EngineSession.EffectCommand, effect: Int32, on drawable: Int32) {
         guard canChangeEffect(effect, on: drawable), !refuseWhileEditingUnavailable() else { return }
         endPendingUserEdits()
-        run { session, image in try session.effectCommand(command, effect: effect, on: drawable, image: image) }
+        run(unsupported: "Effect Stack") { session, image in try session.effectCommand(command, effect: effect, on: drawable, image: image) }
     }
 
     // MARK: Undo
@@ -4637,14 +6033,28 @@ final class ImageDocument {
     /// target commands and edits accepted meanwhile are refused instead
     /// of landing on the drawable the move is about to leave behind.
     func undo() {
+        if storage.layout == .layeredLab && recorder.isRecording {
+            onError?("Stop recording before undoing a Lab layer edit."); return
+        }
         guard !refuseWhileEditingUnavailable(allowingLayerProperties: storage.allowsLayerProperties) else { return }
         endPendingUserEdits()
+        guard !(storage.layout == .layeredLab && recorder.isRecording) else {
+            onError?("Stop recording before undoing a Lab layer edit."); return
+        }
+        recordUnsupportedCommand("Undo")
         enqueueTargetCommand { session, image in try session.undo(image) }
     }
 
     func redo() {
+        if storage.layout == .layeredLab && recorder.isRecording {
+            onError?("Stop recording before redoing a Lab layer edit."); return
+        }
         guard !refuseWhileEditingUnavailable(allowingLayerProperties: storage.allowsLayerProperties) else { return }
         endPendingUserEdits()
+        guard !(storage.layout == .layeredLab && recorder.isRecording) else {
+            onError?("Stop recording before redoing a Lab layer edit."); return
+        }
+        recordUnsupportedCommand("Redo")
         enqueueTargetCommand { session, image in try session.redo(image) }
     }
 
@@ -4654,12 +6064,32 @@ final class ImageDocument {
     /// by whoever owns document lifetime; nil without one.
     var snapshotHandler: ((ImageDocument) -> Void)?
 
+    /// Image ▸ Duplicate's entry point: the source, the new document's
+    /// name and whether only the merged visible layers are copied. Wired
+    /// by the same owner as snapshotHandler; nil without one.
+    var duplicateHandler: ((ImageDocument, String, Bool) -> Void)?
+
     /// App-owned adoption keeps separate copy results counted through Quit.
     var labCopyHandler: ((ImageDocument, EngineSession.LabCopyDestination) -> Void)?
+    /// Same owner contract for the CMYK copy: destination, precision and the
+    /// CMYK profile bytes the CMYK direction requires (nil for RGB output).
+    var cmykCopyHandler: ((ImageDocument, EngineSession.CmykCopyDestination,
+                           EngineSession.ColorComponent, Data?) -> Void)?
+
+    /// Image > Blend Channels' NEW_IMAGE result adoption entry point, wired
+    /// by whoever owns document lifetime; nil without one.
+    var blendChannelsHandler: ((ImageDocument, Int32) -> Void)?
 
     func labCopyRefusal(_ destination: EngineSession.LabCopyDestination) -> String? {
-        guard session.supportsLabConvertedCopy else { return "This image engine cannot create converted Lab copies." }
-        guard acceptsEdits, !targetCommandIsPending, !strokeIsActive else {
+        let layered = storage.layout == .layeredLab
+        if layered && destination == .lab {
+            return "Layered Lab documents can only be copied to RGB."
+        }
+        guard layered ? session.supportsLayeredLabConvertedCopy : session.supportsLabConvertedCopy else {
+            return "This image engine cannot create converted Lab copies."
+        }
+        guard (layered ? acceptsImageReads && !recorder.isReplaying : acceptsEdits),
+              !targetCommandIsPending, !strokeIsActive else {
             return "Finish the current edit before creating a converted copy."
         }
         guard quickMaskState?.enabled != true, !floatingState.isActive else {
@@ -4678,7 +6108,9 @@ final class ImageDocument {
 
     func newLabCopy(_ destination: EngineSession.LabCopyDestination) {
         guard let handler = labCopyHandler else { return }
-        guard !refuseWhileEditingUnavailable() else { return }
+        // This read-only exception also admits layered storage; the separate
+        // refusal check still prevents a copy while Recorder is replaying.
+        guard !refuseWhileEditingUnavailable(allowingReplayRead: storage.layout == .layeredLab) else { return }
         if let reason = labCopyRefusal(destination) { onError?(reason); return }
         handler(self, destination)
     }
@@ -4694,10 +6126,61 @@ final class ImageDocument {
         if let reason = labCopyRefusal(destination) {
             return completion(.failure(RecorderReplayError(message: reason)))
         }
+        let layered = storage.layout == .layeredLab
         enqueueExclusive(effect: .readsPixels, label: "Creating a converted copy",
-                         admission: { self.labCopyRefusal(destination) == nil },
+                         admission: { self.labCopyRefusal(destination) == nil && (self.storage.layout == .layeredLab) == layered },
                          rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
-            let result = Result { try session.convertedLabCopy(image: image, destination: destination) }
+            let result = Result { try session.convertedLabCopy(image: image, destination: destination, layered: layered) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func cmykCopyRefusal(_ destination: EngineSession.CmykCopyDestination) -> String? {
+        guard session.supportsCmykCopy else {
+            return "This image engine cannot create converted CMYK copies."
+        }
+        guard acceptsEdits, !targetCommandIsPending, !strokeIsActive else {
+            return "Finish the current edit before creating a converted copy."
+        }
+        guard quickMaskState?.enabled != true, !floatingState.isActive else {
+            return "Anchor the floating selection and leave Quick Mask first."
+        }
+        switch destination {
+        case .cmyk:
+            guard colorInfo.mode == .rgb, [.u8, .u16, .float].contains(colorInfo.component) else {
+                return "Choose an 8-bit, 16-bit or 32-bit RGB document."
+            }
+        case .rgb:
+            guard colorInfo.mode == .cmyk else { return "Choose a CMYK document." }
+        }
+        return nil
+    }
+
+    func newCmykCopy(_ destination: EngineSession.CmykCopyDestination,
+                     component: EngineSession.ColorComponent, profile: Data?) {
+        guard let handler = cmykCopyHandler else { return }
+        guard !refuseWhileEditingUnavailable() else { return }
+        if let reason = cmykCopyRefusal(destination) { onError?(reason); return }
+        handler(self, destination, component, profile)
+    }
+
+    /// The source stays unchanged; close drains the accepted read before freeing
+    /// its image. The app owns either adopting or closing every successful result.
+    func convertedCmykCopy(_ destination: EngineSession.CmykCopyDestination,
+                           component: EngineSession.ColorComponent,
+                           profile: Data?,
+                           completion: @escaping @MainActor (Result<Int32, Error>) -> Void) {
+        if let reason = cmykCopyRefusal(destination) {
+            return completion(.failure(RecorderReplayError(message: reason)))
+        }
+        endPendingUserEdits()
+        if let reason = cmykCopyRefusal(destination) {
+            return completion(.failure(RecorderReplayError(message: reason)))
+        }
+        enqueueExclusive(effect: .readsPixels, label: "Creating a converted copy",
+                         admission: { self.cmykCopyRefusal(destination) == nil },
+                         rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
+            let result = Result { try session.convertedCmykCopy(image: image, destination: destination, component: component, profile: profile) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -4716,20 +6199,50 @@ final class ImageDocument {
         snapshotHandler(self)
     }
 
+    /// The one layer of a Merged Layers Only duplicate.
+    static let mergedLayerName = "Merged Layers"
+
+    /// Image ▸ Duplicate's default name, as Photoshop suggests it.
+    var duplicateName: String { "\(name) copy" }
+
+    /// Merged Layers Only needs slot 241 and an ordinary layered image.
+    var canDuplicateMergedLayers: Bool {
+        session.supportsImageDuplicateMerged && storage.layout == .ordinary
+    }
+
+    /// Image ▸ Duplicate: like New Snapshot, under `name`; with
+    /// `mergedLayersOnly` the copy holds only the visible composite.
+    func duplicate(as name: String, mergedLayersOnly: Bool) {
+        guard colorInfo.mode != .lab else { return }
+        guard !refuseWhileEditingUnavailable(allowingReplayRead: true), let duplicateHandler else { return }
+        if mergedLayersOnly, !canDuplicateMergedLayers {
+            onError?("Merged Layers Only is not available for this image.")
+            return
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        duplicateHandler(self, trimmed.isEmpty ? duplicateName : trimmed, mergedLayersOnly)
+    }
+
     /// Queues a native duplicate behind pending input — in-flight
     /// strokes and text edits are part of the copy. The callback runs on
     /// the main actor bound to this document with the new engine image
     /// or the error, whoever is front document then. The work is counted,
     /// so a close waits for it before freeing this image.
-    func snapshot(completion: @escaping @MainActor (Result<Int32, Error>) -> Void) {
+    /// With `mergedLayerName` the copy holds one layer of that name with
+    /// the visible composite (Image ▸ Duplicate, Merged Layers Only).
+    func snapshot(mergedLayerName: String? = nil, completion: @escaping @MainActor (Result<Int32, Error>) -> Void) {
         guard colorInfo.mode != .lab else {
             return completion(.failure(RecorderReplayError(message: "Lab snapshots are not available.")))
         }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
         guard acceptsImageReads else { return completion(.failure(DocumentError.busy)) }
         if !recorder.isReplaying { endPendingUserEdits() }
-        enqueueExclusive(effect: .readsPixels, label: "Creating a snapshot", rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
-            let result = Result { try session.duplicateImage(image) }
+        enqueueExclusive(effect: .readsPixels, label: mergedLayerName == nil ? "Creating a snapshot" : "Duplicating",
+                         rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
+            let result = Result {
+                if let mergedLayerName { return try session.duplicateImageMerged(image, layerName: mergedLayerName) }
+                return try session.duplicateImage(image)
+            }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -4743,6 +6256,7 @@ final class ImageDocument {
     func moveToHistoryState(_ position: Int32, revision: UInt64) {
         guard !refuseWhileEditingUnavailable() else { return }
         endPendingUserEdits()
+        recordUnsupportedCommand("History")
         // A history move can remove the layers and masks the interface
         // paints through — its target ids are replaced like a delete's.
         enqueueTargetCommand { session, image in
@@ -4836,7 +6350,11 @@ final class ImageDocument {
                                                      action: procedure.label.trimmingCharacters(in: CharacterSet(charactersIn: "…"))) {
             return completion(.failure(DocumentError.multipleLayersSelected(reason)))
         }
-        enqueueExclusive(label: procedure.label, rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
+        let action = procedure.label.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+        // A cancelled plug-in keeps its row: Cancel kills it where it is,
+        // and GIMP rolls back nothing it had already changed.
+        enqueueExclusive(label: procedure.label, unsupported: action.isEmpty ? "this plug-in" : action,
+                         rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
             let result = Result { try session.runProcedure(procedure.name, image: image, mode: mode) }
             self.dispatchReadWhenReady {
                 try? self.reload()
@@ -4907,6 +6425,7 @@ final class ImageDocument {
         }
         isTransferringClipboard = true
         let cutting = operation == .cutLayer
+        if cutting { recordUnsupportedCommand("Cut") }
         // Track the encoding/main-actor stage independently of the short
         // pixel-read job; it must also drain before destroying the image.
         pendingWork += 1
@@ -4972,6 +6491,7 @@ final class ImageDocument {
             return completion(.failure(DocumentError.multipleLayersSelected(reason)))
         }
         endPendingUserEdits()
+        recordUnsupportedCommand("Paste")
         enqueueTargetCommand({ session, image in
             let pixels = try payload.decoded()
             _ = try session.pastePixels(image, pixels: pixels, at: origin(pixels))
@@ -5028,6 +6548,7 @@ final class ImageDocument {
             return completion(.failure(FloatingError.refused(readiness.reason ?? DocumentError.busy.localizedDescription)))
         }
         endPendingUserEdits()
+        recordUnsupportedCommand("Paste Into")
         enqueueTargetCommand({ session, image in
             let pixels = try payload.decoded()
             _ = try session.pasteInto(image, target: drawable, pixels: pixels)
@@ -5052,6 +6573,13 @@ final class ImageDocument {
                 ?? "The floating selection cannot be resolved now.")))
         }
         endPendingUserEdits()
+        let action: String
+        switch command {
+        case .anchor: action = "Anchor Floating Selection"
+        case .toLayer: action = "Floating Selection to New Layer"
+        case .discard: action = "Discard Floating Selection"
+        }
+        recordUnsupportedCommand(action)
         enqueueTargetCommand({ session, image in
             _ = try session.floatingCommand(command, image: image, expected: expected)
         }, completion: completion)
@@ -5091,6 +6619,7 @@ final class ImageDocument {
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        recordUnsupportedCommand("Move Floating Selection")
         pendingWork += 1 // Include the deferred cache/completion stage in close drain.
         enqueue(on: inputQueue, input: true) { [session, image] in
             let result = Result<Void, Error> {
@@ -5194,9 +6723,207 @@ final class ImageDocument {
         }
         endPendingUserEdits()
         if strokeIsActive { endStroke() }
+        recordUnsupportedCommand(Self.floatActionTitle(mode))
         enqueueTargetCommand({ session, image in
             _ = try session.floatSelection(image, target: drawable, mode: mode)
         }, completion: completion)
+    }
+
+    nonisolated static func layerViaTitle(_ mode: EngineSession.FloatMode) -> String {
+        mode == .move ? "Layer via Cut" : "Layer via Copy"
+    }
+
+    /// Whether Layer ▸ Layer via Copy (`.copy`) / Layer via Cut (`.move`)
+    /// may run, from cached state only: the float's readiness for `mode`
+    /// on an ordinary image, plus a layer target (a mask or channel
+    /// target is refused, as the engine refuses it).
+    func layerViaReadiness(_ mode: EngineSession.FloatMode) -> FloatingControlsLogic.FloatTarget {
+        let title = Self.layerViaTitle(mode)
+        guard session.supportsSelectionToNewLayer else {
+            return .init(drawable: nil, reason: "This image engine cannot make a layer from the selection.")
+        }
+        guard storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return .init(drawable: nil, reason: "\(title) is available for ordinary layered images only.")
+        }
+        if let reason = LayerSelectionPolicy.refusal(count: selectedLayerIDs.count, action: title) {
+            return .init(drawable: nil, reason: reason)
+        }
+        let readiness = FloatingControlsLogic.floatTarget(activeDrawable, mode: mode,
+                                                          hasSelection: selectionBounds != nil, state: floatingState,
+                                                          layers: layers, maskStates: maskStates, channels: channels,
+                                                          sources: layerSources, locks: layerLocks, acceptsEdits: acceptsEdits,
+                                                          pendingTarget: !pendingTargetCommands.isEmpty)
+        guard let drawable = readiness.drawable else { return readiness }
+        guard layers.contains(where: { $0.id == drawable }) else {
+            return .init(drawable: nil, reason: "\(title) works on a layer; stop editing the mask or channel first.")
+        }
+        return readiness
+    }
+
+    /// Layer ▸ Layer via Copy / Layer via Cut: the selected pixels of the
+    /// explicit layer `target` become a new layer directly above it, as
+    /// one serial target command and one undo step. Like the float, the
+    /// document, target and mode are captured at command time, pending
+    /// edits and an active stroke drain first, and the engine revalidates
+    /// every gate.
+    func layerViaSelection(mode: EngineSession.FloatMode, target: Int32,
+                           completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        guard !refuseWhileEditingUnavailable() else { return completion(.failure(DocumentError.busy)) }
+        guard !refuseWhileTargetPending() else { return completion(.failure(DocumentError.busy)) }
+        let readiness = layerViaReadiness(mode)
+        guard let drawable = readiness.drawable, drawable == target else {
+            return completion(.failure(FloatingError.refused(readiness.reason ?? DocumentError.busy.localizedDescription)))
+        }
+        endPendingUserEdits()
+        if strokeIsActive { endStroke() }
+        recordUnsupportedCommand(Self.layerViaTitle(mode))
+        enqueueTargetCommand({ session, image in
+            _ = try session.selectionToNewLayer(image, target: drawable, mode: mode)
+        }, completion: completion)
+    }
+
+    // MARK: Smooth Selection
+
+    /// Select ▸ Modify ▸ Smooth…: why it is unavailable now, or nil.
+    var smoothSelectionRefusal: String? {
+        guard session.supportsSelectionSmooth else { return "This image engine cannot smooth the selection." }
+        guard colorInfo.mode != .lab,
+              storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Smooth is available for ordinary layered images only."
+        }
+        guard selectionBounds != nil else { return "Make a selection to smooth first." }
+        guard !isClosing, acceptsEdits else { return "Wait for the current operation to finish." }
+        return nil
+    }
+
+    /// Smooths the selection with `radius` (1 ... 100) as one queued
+    /// command and one undo step. Recorder captures the radius at admission.
+    func smoothSelection(radius: Int, completion: (@MainActor (Result<Void, Error>) -> Void)? = nil) {
+        if let reason = smoothSelectionRefusal {
+            onError?(reason)
+            completion?(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: reason)))
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        endPendingUserEdits()
+        let command = SemanticImageCommand.smoothSelection(radius: radius)
+        let capture: RecorderCapture?
+        do { capture = try reserveRecording(command) }
+        catch {
+            onError?(error.localizedDescription)
+            completion?(.failure(error))
+            return
+        }
+        enqueueTargetCommand(command.apply) { result in
+            if let capture {
+                let resolution: RecorderLog<SemanticImageCommand>.Resolution
+                switch result {
+                case .success: resolution = .success(command)
+                case .failure(let error): resolution = .failure(String(describing: error))
+                }
+                self.resolveRecording(capture.reservation, with: resolution,
+                                      confirmed: .init(context: nil, binding: .none, descriptions: [:]))
+            }
+            completion?(result)
+        }
+        if capture != nil { notifyRecorderChanged() }
+    }
+
+    // MARK: Select Similar
+
+    /// Select ▸ Similar: why it is unavailable now, or nil.
+    var selectSimilarRefusal: String? {
+        guard session.supportsSelectionSimilar else { return "This image engine cannot select similar colors." }
+        guard colorInfo.mode != .lab,
+              storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Similar is available for ordinary layered images only."
+        }
+        guard selectionBounds != nil else { return "Make a selection to match first." }
+        guard !isClosing, acceptsEdits else { return "Wait for the current operation to finish." }
+        return nil
+    }
+
+    /// Adds the pixels similar to the selected ones as one queued command
+    /// and one undo step, using `options`' threshold, antialiasing and
+    /// sample-merged settings; pending edits end first. The Recorder captures
+    /// those three values at admission.
+    func selectSimilar(options: EngineSession.SelectOptions,
+                       completion: (@MainActor (Result<Void, Error>) -> Void)? = nil) {
+        if let reason = selectSimilarRefusal {
+            onError?(reason)
+            completion?(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: reason)))
+            return
+        }
+        guard !refuseWhileEditingUnavailable() else { return }
+        endPendingUserEdits()
+        let command = SemanticImageCommand.selectSimilar(threshold: options.threshold,
+                                                        antialias: options.antialias,
+                                                        sampleMerged: options.sampleMerged)
+        let capture = reserveRecordedCommand(command, explicitLayer: nil, fallback: "Select Similar")
+        enqueueTargetCommand({ session, image in
+            let confirmed = Self.confirmRecordingCapture(capture, session: session, image: image)
+            let result = Result { try session.selectSimilar(image, options: options) }
+            if let capture {
+                self.settleRecording(capture, result: result.map { _ in command }, confirmed: confirmed)
+            }
+            // The target command reports the failure and completes with it.
+            _ = try result.get()
+        }, completion: completion)
+        if capture != nil { notifyRecorderChanged() }
+    }
+
+    // MARK: Histogram
+
+    /// Image ▸ Histogram…: why it is unavailable now, or nil. The engine
+    /// reads the active layer, mask or channel, as GIMP's Histogram
+    /// dockable does.
+    var histogramRefusal: String? {
+        guard session.supportsDrawableHistogram else { return "This image engine cannot show a histogram." }
+        guard colorInfo.mode != .lab,
+              storage.layout == .ordinary || storage.layout == .legacyUnknown else {
+            return "Histogram is available for ordinary layered images only."
+        }
+        if let reason = LayerSelectionPolicy.refusal(count: selectedLayerIDs.count, action: "Histogram") {
+            return reason
+        }
+        guard activeDrawable != nil else { return "Select a layer, mask or channel to show its histogram." }
+        guard !isClosing, acceptsImageReads else { return "Wait for the current operation to finish." }
+        return nil
+    }
+
+    /// What the histogram describes, for the sheet's caption.
+    var histogramSubject: String {
+        guard let drawable = activeDrawable else { return "" }
+        let base: String
+        if let channel = channels.first(where: { $0.id == drawable }) {
+            base = "Channel \u{201C}\(channel.name)\u{201D}"
+        } else if let layer = layers.first(where: { $0.id == drawable }) {
+            base = "Layer \u{201C}\(layer.name)\u{201D}"
+        } else if let owner = maskStates.first(where: { $0.value.mask == drawable })?.key,
+                  let layer = layers.first(where: { $0.id == owner }) {
+            base = "Mask of \u{201C}\(layer.name)\u{201D}"
+        } else {
+            base = "The active drawable"
+        }
+        return selectionBounds == nil ? base : base + ", within the selection"
+    }
+
+    /// Reads the active drawable's histogram on the engine queue. Pending
+    /// user edits end first so the histogram reflects them. Read-only: no
+    /// history step and no dirty change.
+    func readHistogram(completion: @escaping @MainActor (Result<EngineSession.InputHistogram, Error>) -> Void) {
+        guard !isClosing else { return completion(.failure(DocumentError.closed)) }
+        if let reason = histogramRefusal {
+            return completion(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_FAILED.rawValue), message: reason)))
+        }
+        endPendingUserEdits()
+        guard let drawable = activeDrawable else { return completion(.failure(DocumentError.noLayer)) }
+        enqueueExclusive(effect: .readsPixels, label: "Reading the histogram",
+                         rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
+            let result = Result { try session.drawableHistogram(image, drawable: drawable) }
+            DispatchQueue.main.async { completion(result) }
+        }
     }
 
     // MARK: Files
@@ -5329,7 +7056,11 @@ final class ImageDocument {
             return completion(.failure(DocumentError.busy))
         }
         let label = asLink ? "Placing \(url.lastPathComponent)" : "Opening \(url.lastPathComponent) as layers"
-        enqueueExclusive(label: label, rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
+        let recorded = asLink ? "Place" : "Open as Layers"
+        let recording = UnsupportedAdmission()
+        let accepted = enqueueExclusive(label: label, didAdmit: {
+            recording.capture = self.reserveUnsupportedCommand(recorded)
+        }, rejected: { completion(.failure(DocumentError.busy)) }) { [session, image] in
             let result = Result<ImportOutcome, Error> {
                 if asLink {
                     _ = try session.placeLink(image: image, path: url.path)
@@ -5350,6 +7081,9 @@ final class ImageDocument {
                 self.inputQueue.sync { self.paintTargetIsValid = true }
             }
             self.dispatchReadWhenReady {
+                var cancelled = false
+                if case .failure(let error) = result { cancelled = Self.isLoaderCancellation(error) }
+                self.settleUnsupportedCommand(recording, recorded, changedNothing: cancelled)
                 if case .success = result { self.rejectedTargetPick = false }
                 // The reload mirrors the engine's native selection — the
                 // imported top layer or the placed link — as the target.
@@ -5367,6 +7101,7 @@ final class ImageDocument {
                 }
             }
         }
+        if accepted, recording.capture != nil { notifyRecorderChanged() }
     }
 
     /// The facade reports a loader's cancel as CANCELLED with no engine
@@ -5927,6 +7662,8 @@ final class ImageDocument {
     /// startPreview has already reserved the document's preview gate.
     func beginFilterPreview(operation: String, properties: [EngineSession.FilterProperty],
                             target: Int32, source: Int32?,
+                            preset: CommittedFilterSettings? = nil,
+                            lastFilter: LastFilterSpec? = nil,
                             completion: @escaping @MainActor (Result<FilterPreviewStart, Error>) -> Void) {
         guard !recorder.isReplaying else { return completion(.failure(DocumentError.busy)) }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
@@ -5940,6 +7677,7 @@ final class ImageDocument {
             let result = Result<FilterPreviewStart, Error> {
                 try self.requirePaintTarget()
                 let filter = try session.beginFilter(image: image, drawable: target, operation: operation, source: source)
+                try Self.applyPreset(preset, to: filter, session: session)
                 var values: [String: EngineSession.FilterValue] = [:]
                 for property in properties where property.kind.isEditable {
                     values[property.name] = try? session.filterProperty(filter, property.name)
@@ -5948,6 +7686,10 @@ final class ImageDocument {
             }
             DispatchQueue.main.async {
                 defer { self.jobDidFinish(input: false) }
+                if case .success(let start) = result {
+                    self.filterPreviewRecords[start.filter] = .init(operation: operation,
+                                                                   coverage: .capturedSource, lastFilter: lastFilter)
+                }
                 completion(result)
             }
         }
@@ -5957,6 +7699,8 @@ final class ImageDocument {
     /// single-source filters. Native169 freshly validates all three identities.
     func beginDisplacePreview(properties: [EngineSession.FilterProperty], target: Int32,
                               xSource: Int32, ySource: Int32,
+                              preset: CommittedFilterSettings? = nil,
+                              lastFilter: LastFilterSpec? = nil,
                               completion: @escaping @MainActor (Result<FilterPreviewStart, Error>) -> Void) {
         guard !recorder.isReplaying else { return completion(.failure(DocumentError.busy)) }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
@@ -5970,6 +7714,7 @@ final class ImageDocument {
             let result = Result<FilterPreviewStart, Error> {
                 try self.requirePaintTarget()
                 let filter = try session.beginDisplace(image: image, drawable: target, xSource: xSource, ySource: ySource)
+                try Self.applyPreset(preset, to: filter, session: session)
                 var values: [String: EngineSession.FilterValue] = [:]
                 for property in properties where property.kind.isEditable {
                     values[property.name] = try? session.filterProperty(filter, property.name)
@@ -5978,6 +7723,10 @@ final class ImageDocument {
             }
             DispatchQueue.main.async {
                 defer { self.jobDidFinish(input: false) }
+                if case .success(let start) = result {
+                    self.filterPreviewRecords[start.filter] = .init(operation: "gegl:displace",
+                                                                   coverage: .capturedSource, lastFilter: lastFilter)
+                }
                 completion(result)
             }
         }
@@ -5987,6 +7736,8 @@ final class ImageDocument {
     /// Native Oilify validates and snapshots the supplied maps before attaching.
     func beginOilifyPreview(properties: [EngineSession.FilterProperty], target: Int32,
                             radiusSource: Int32?, exponentSource: Int32?,
+                            preset: CommittedFilterSettings? = nil,
+                            lastFilter: LastFilterSpec? = nil,
                             completion: @escaping @MainActor (Result<FilterPreviewStart, Error>) -> Void) {
         guard !recorder.isReplaying else { return completion(.failure(DocumentError.busy)) }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
@@ -6001,10 +7752,15 @@ final class ImageDocument {
                 try self.requirePaintTarget()
                 let filter = try session.beginOilify(image: image, drawable: target,
                                                      radiusSource: radiusSource, exponentSource: exponentSource)
+                try Self.applyPreset(preset, to: filter, session: session)
                 return try Self.previewStart(filter, operation: "gegl:oilify", properties: properties, session: session)
             }
             DispatchQueue.main.async {
                 defer { self.jobDidFinish(input: false) }
+                if case .success(let start) = result {
+                    self.filterPreviewRecords[start.filter] = .init(operation: "gegl:oilify",
+                                                                   coverage: .capturedSource, lastFilter: lastFilter)
+                }
                 completion(result)
             }
         }
@@ -6078,6 +7834,8 @@ final class ImageDocument {
     /// job counts down, so a stale completion that aborts the session it
     /// just created still keeps the close drain waiting.
     func beginFilterPreview(operation: String, properties: [EngineSession.FilterProperty],
+                            preset: CommittedFilterSettings? = nil,
+                            lastFilter: LastFilterSpec? = nil,
                             completion: @escaping @MainActor (Result<FilterPreviewStart, Error>) -> Void) {
         guard !recorder.isReplaying else { return completion(.failure(DocumentError.busy)) }
         guard !isClosing else { return completion(.failure(DocumentError.closed)) }
@@ -6095,8 +7853,16 @@ final class ImageDocument {
         switch paintTarget {
         case .layer(let layer)? where !floatingState.isActive:
             coverage = .layer(layer)
-        case .mask?:
-            coverage = .unsupported("Recorder does not yet save a filter applied to a layer mask.")
+        case .mask(let layer, let mask)?:
+            if ["gimp:levels", "gimp:curves", "gimp:brightness-contrast"].contains(operation), !floatingState.isActive,
+               case .target(let target) = captureRecorderPaintTarget(),
+               target.target == .mask(layer: layer, drawable: mask),
+               target.layers == [layer], target.channels.isEmpty, !target.quickMask.enabled,
+               mask == drawable {
+                coverage = .mask(target)
+            } else {
+                coverage = .unsupported("Recorder cannot safely save this filter applied to a layer mask.")
+            }
         case .channel?:
             coverage = .unsupported("Recorder does not yet save a filter applied to a channel.")
         default:
@@ -6107,11 +7873,13 @@ final class ImageDocument {
             let result = Result<FilterPreviewStart, Error> {
                 try self.requirePaintTarget()
                 let filter = try session.beginFilter(image: image, drawable: drawable, operation: operation)
+                try Self.applyPreset(preset, to: filter, session: session)
                 return try Self.previewStart(filter, operation: operation, properties: properties, session: session)
             }
             DispatchQueue.main.async {
                 if case .success(let start) = result {
-                    self.filterPreviewRecords[start.filter] = .init(operation: operation, coverage: coverage)
+                    self.filterPreviewRecords[start.filter] = .init(operation: operation, coverage: coverage,
+                                                                   lastFilter: lastFilter)
                 }
                 completion(result)
                 self.jobDidFinish(input: false)
@@ -6145,13 +7913,20 @@ final class ImageDocument {
             DispatchQueue.main.async {
                 if case .success(let start) = result {
                     self.filterPreviewRecords[start.filter] = .init(operation: operation,
-                        coverage: .unsupported("Recorder does not yet save an edit to an existing effect."))
+                        coverage: .unsupported("Recorder does not yet save an edit to an existing effect."),
+                        lastFilter: nil)
                 }
                 completion(result)
                 self.jobDidFinish(input: false)
             }
         }
     }
+
+    /// The filter operations whose new Apply Recorder can replay.
+    private static let recordedFilterOperations: Set<String> = [
+        "gimp:levels", "gimp:curves", "gimp:color-balance", "gimp:hue-saturation", "gimp:brightness-contrast",
+        EngineSession.gaussianBlurOperation, EngineSession.unsharpMaskOperation,
+        ReplaceColorPanel.operation]
 
     /// Aborting a preview is cleanup, so clipboard/save edit gates must
     /// never suppress it; it also runs while the image closes, so a
@@ -6164,13 +7939,22 @@ final class ImageDocument {
             guard !isClosing else { return completion(false) }
             if refuseWhileEditingUnavailable(forPreviewWork: true) { return completion(false) }
             record = filterPreviewRecords[filter]
-            // An admitted Apply of a supported session reserves its Recorder row
-            // now; preview writes, Cancel and refused admissions never do.
-            if ["gimp:levels", "gimp:curves", "gimp:color-balance", "gimp:hue-saturation", "gimp:brightness-contrast"].contains(record?.operation ?? ""), recorder.isRecording {
+            // Every admitted Apply while recording reserves its Recorder row
+            // now; preview writes, Cancel and refused admissions never do. A
+            // filter Recorder cannot replay becomes an explicit unsupported
+            // row, so a recording never silently omits an applied step.
+            if recorder.isRecording {
                 let context: RecorderContext?
                 switch record?.coverage {
-                case .layer(let layer)?: context = .layer(layer)
+                case .capturedSource?:
+                    let title = record?.operation.flatMap { NativeFilterCatalog.shared.operation(named: $0)?.title }
+                    context = .unavailable("Recorder does not yet save \(title ?? "this filter") with a captured source.")
                 case .unsupported(let reason)?: context = .unavailable(reason)
+                case _ where !Self.recordedFilterOperations.contains(record?.operation ?? ""):
+                    let title = record?.operation.flatMap { NativeFilterCatalog.shared.operation(named: $0)?.title }
+                    context = .unavailable("Recorder does not yet save \(title ?? "this filter").")
+                case .layer(let layer)?: context = .layer(layer)
+                case .mask(let target)?: context = .target(target)
                 case nil: context = nil
                 }
                 do { capture = try reserveRecording(context: context) }
@@ -6185,9 +7969,14 @@ final class ImageDocument {
             var command: SemanticImageCommand?
             var settingsFailure: Error?
             // The final whole settings are read behind every queued preview
-            // write, only while a supported layer capture is active; a read
+            // write, only while a supported layer or mask capture is active; a read
             // failure never suppresses the live commit below.
-            if commit, case .layer = capture?.context {
+            let readsSettings: Bool
+            switch capture?.context {
+            case .layer?, .target?: readsSettings = true
+            default: readsSettings = false
+            }
+            if commit, readsSettings {
                 do {
                     if record?.operation == "gimp:curves" {
                         command = .applyCurves(try session.curvesSettings(filter))
@@ -6197,11 +7986,29 @@ final class ImageDocument {
                         command = .applyHueSaturation(try session.hueSaturationSettings(filter))
                     } else if record?.operation == "gimp:brightness-contrast" {
                         command = .applyBrightnessContrast(try session.brightnessContrastSettings(filter))
+                    } else if record?.operation == EngineSession.gaussianBlurOperation {
+                        command = .applyGaussianBlur(try session.gaussianBlurSettings(filter))
+                    } else if record?.operation == EngineSession.unsharpMaskOperation {
+                        command = .applyUnsharpMask(try session.unsharpMaskSettings(filter))
+                    } else if record?.operation == ReplaceColorPanel.operation {
+                        command = .applyReplaceColor(try session.replaceColorSettings(filter))
                     } else {
                         command = .applyLevels(try session.levelsSettings(filter))
                     }
                 }
                 catch { settingsFailure = error }
+            }
+            // The committed settings of a Filter-menu apply, read behind
+            // every queued preview write, so Last Filter and Last Filter
+            // Settings replay exactly what Apply committed.
+            var lastFilterEntry: AppliedNativeFilter?
+            if commit, let operation = record?.operation, let spec = record?.lastFilter {
+                let settings = Self.committedSettings(spec: spec, operation: operation,
+                                                      filter: filter, session: session)
+                lastFilterEntry = AppliedNativeFilter(operation: operation, variant: spec.variant,
+                                                      title: spec.title, capture: spec.capture,
+                                                      isRepeatable: spec.isRepeatable && settings != nil,
+                                                      settings: settings)
             }
             var success = false
             var commitError: Error?
@@ -6212,13 +8019,22 @@ final class ImageDocument {
                 commitError = error
                 if commit { self.report(error) }
             }
+            // A new filter on a layer commits as the top effect of its
+            // stack; Fade remembers it with the history it produced.
+            var fade: FadeTarget?
+            if commit, success, case .layer(let layer)? = record?.coverage, let operation = record?.operation,
+               let top = try? session.effects(on: layer, image: image).first, top.operation == operation,
+               let undo = try? session.undoInfo(image) {
+                fade = FadeTarget(layer: layer, effect: top.id, title: top.name,
+                                  undoCount: undo.undoCount, nextUndo: undo.nextUndo)
+            }
             if commit, capture != nil {
                 let result: Result<SemanticImageCommand, Error>
                 if let commitError {
                     result = .failure(commitError)
                 } else if let settingsFailure {
                     result = .failure(settingsFailure)
-                } else if case .unsupported(let reason)? = record?.coverage {
+                } else if case .unavailable(let reason)? = capture?.context {
                     result = .failure(RecorderReplayError(message: reason))
                 } else if let command {
                     result = .success(command)
@@ -6229,11 +8045,64 @@ final class ImageDocument {
             }
             DispatchQueue.main.async {
                 if success { self.filterPreviewRecords[filter] = nil }
+                if success && commit {
+                    self.fadeCandidate = fade
+                    if let lastFilterEntry { FilterCommands.record(.native(lastFilterEntry)) }
+                }
                 completion(success)
             }
         }
         // Notify only after queue admission/counting, like every reservation.
         if capture != nil { notifyRecorderChanged() }
+    }
+
+    /// Writes committed settings into the session a begin just opened. The
+    /// caller never learns that session's id when this throws, so a refused
+    /// write aborts it here.
+    private nonisolated static func applyPreset(_ preset: CommittedFilterSettings?, to filter: Int32,
+                                                session: EngineSession) throws {
+        guard let preset else { return }
+        do { try preset.apply(to: session, filter: filter) }
+        catch {
+            try? session.abortFilter(filter)
+            throw error
+        }
+    }
+
+    /// The committed settings a `LastFilterSpec` asks for: the operation's
+    /// whole-settings read for the closed-schema editors, or every named
+    /// property's current value. `.names` is all-or-nothing, a partial
+    /// snapshot would replay a different filter than the one applied.
+    private nonisolated static func committedSettings(spec: LastFilterSpec, operation: String,
+                                                      filter: Int32, session: EngineSession) -> CommittedFilterSettings? {
+        switch spec.capture {
+        case .whole:
+            switch operation {
+            case "gimp:brightness-contrast":
+                return (try? session.brightnessContrastSettings(filter)).map(CommittedFilterSettings.brightnessContrast)
+            case "gimp:color-balance":
+                return (try? session.colorBalanceSettings(filter)).map(CommittedFilterSettings.colorBalance)
+            case "gimp:curves":
+                return (try? session.curvesSettings(filter)).map(CommittedFilterSettings.curves)
+            case "gimp:hue-saturation":
+                return (try? session.hueSaturationSettings(filter)).map(CommittedFilterSettings.hueSaturation)
+            case "gimp:levels":
+                return (try? session.levelsSettings(filter)).map(CommittedFilterSettings.levels)
+            case EngineSession.gaussianBlurOperation:
+                return (try? session.gaussianBlurSettings(filter)).map(CommittedFilterSettings.gaussianBlur)
+            case EngineSession.unsharpMaskOperation:
+                return (try? session.unsharpMaskSettings(filter)).map(CommittedFilterSettings.unsharpMask)
+            default:
+                return nil
+            }
+        case .names(let names):
+            var values: [String: EngineSession.FilterValue] = [:]
+            for name in names {
+                guard let value = try? session.filterProperty(filter, name) else { return nil }
+                values[name] = value
+            }
+            return .properties(values)
+        }
     }
 
     /// A live-preview property write through the typed setter, behind
@@ -6518,7 +8387,7 @@ final class ImageDocument {
     /// multi-selection gates them all with the same reason instead of
     /// painting only the primary layer.
     @discardableResult
-    func runOnPaintTarget(_ work: @escaping (EngineSession, Int32) throws -> Void) -> Bool {
+    func runOnPaintTarget(_ action: String, _ work: @escaping (EngineSession, Int32) throws -> Void) -> Bool {
         guard !refuseWhileTargetPending() else { return false }
         guard !refuseSingleLayerCommand("Paint") else { return false }
         guard !refuseMultiChannelCommand("Paint") else { return false }
@@ -6527,7 +8396,10 @@ final class ImageDocument {
             return false
         }
         guard let target = paintTarget, !refuseStructuredPaint(on: target) else { return false }
-        return run { session, image in
+        // The caller always names its command, so an admitted paint lands
+        // in the recording as an explicit unsupported row rather than a
+        // silent gap.
+        return run(unsupported: action) { session, image in
             try self.requirePaintTarget()
             try self.requireRasterizedPaintTarget(target)
             try work(session, image)
@@ -6582,7 +8454,8 @@ final class ImageDocument {
         guard paintTargetIsValid else { throw DocumentError.targetChanged }
     }
 
-    /// Recorder-specific UI subscriptions leave the existing single callback
+    /// Recorder callbacks run on the main actor. Recorder-specific UI
+    /// subscriptions leave the existing single callback
     /// intact. A snapshot permits listeners to detach or retarget reentrantly.
     func addRecorderObserver(scope: RecorderObserverScope = .commands, _ observer: @escaping () -> Void) -> UUID {
         let token = UUID()
@@ -6635,6 +8508,9 @@ final class ImageDocument {
         recorderSymbols.removeAll()
         recorderDescriptions = RecorderDescriptionCatalog()
         recorderBindingDescriptions.removeAll()
+        recorderProducedSymbols.removeAll()
+        recorderInstalledTargets.removeAll()
+        recorderProducedLayers.removeAll()
         recorderLoadedFile = nil
         recorderFileMetadata = RecorderFileMetadata(origin: .init(imageLabel: name,
             initialWidth: info.width, initialHeight: info.height))
@@ -6657,6 +8533,51 @@ final class ImageDocument {
     /// Identifies the current content even when accepted commands are still settling.
     func recorderContentCheckpoint() -> RecorderInstallCheckpoint {
         RecorderInstallCheckpoint(owner: recoveryID, revision: recorderRevision)
+    }
+
+    /// Remove a stopped recording's selected row and its capture sidecars as
+    /// one main-actor transaction. A stale palette selection cannot identify
+    /// a different row after another edit or a file installation.
+    func removeRecordedStep(at index: Int, checkpoint: RecorderInstallCheckpoint) throws {
+        try requireRecorderReadiness(checkpoint, holding: 0)
+        let count = recorder.records.count
+        var updatedLog = recorder
+        try updatedLog.removeSettledRecord(at: index)
+
+        func removing<Value>(_ values: [Int: Value]) throws -> [Int: Value] {
+            guard values.keys.allSatisfy({ $0 >= 0 && $0 < count }) else {
+                throw RecorderFileError.invalid("The recording's target information is inconsistent.")
+            }
+            var result: [Int: Value] = [:]
+            for (ordinal, value) in values where ordinal != index {
+                result[ordinal > index ? ordinal - 1 : ordinal] = value
+            }
+            return result
+        }
+
+        let contexts = try removing(recorderTargetContexts)
+        let bindings = try removing(recorderBindingDescriptions)
+        let produced = try removing(recorderProducedSymbols)
+        let editedFile: RecorderFileValue?
+        if let loaded = recorderLoadedFile {
+            guard loaded.records.count == count else {
+                throw RecorderFileError.invalid("The loaded recording no longer matches its steps.")
+            }
+            editedFile = try loaded.removingRecord(at: index)
+        } else {
+            editedFile = nil
+        }
+
+        recorder = updatedLog
+        recorderTargetContexts = contexts
+        recorderBindingDescriptions = bindings
+        recorderProducedSymbols = produced
+        recorderLoadedFile = editedFile
+        recorderRevision = UUID()
+        recorderReplayGeneration = UUID()
+        recorderReplayWaitingGeneration = nil
+        recorderReplayEngineWaitingGeneration = nil
+        notifyRecorderChanged()
     }
 
     /// Identifies the owning document and current settled, stopped recording.
@@ -6704,6 +8625,7 @@ final class ImageDocument {
         let log = recorder
         let descriptions = recorderDescriptions
         let bindings = recorderBindingDescriptions
+        let produced = recorderProducedSymbols
         let loaded = recorderLoadedFile
         pendingWork += 1
         Self.recorderFileQueue.async {
@@ -6715,7 +8637,8 @@ final class ImageDocument {
                     // recording keeps accepting commands while the file writes.
                     let stopped = log.isRecording ? try RecorderLog(settledRecords: log.records) : log
                     file = try RecorderFileCodec.snapshot(stopped, recordingID: metadata.recordingID, name: metadata.name,
-                                                          origin: metadata.origin, descriptions: descriptions, bindings: bindings)
+                                                          origin: metadata.origin, descriptions: descriptions, bindings: bindings,
+                                                          produced: produced)
                 }
                 try RecorderFileStore.save(file, to: url)
             }
@@ -6763,6 +8686,9 @@ final class ImageDocument {
                     self.recorderDescriptions = installation.descriptions
                     self.recorderBindingDescriptions = installation.bindings
                     self.recorderSymbols = installation.symbols
+                    self.recorderInstalledTargets = installation.targets
+                    self.recorderProducedSymbols = installation.produced
+                    self.recorderProducedLayers = [:]
                     self.recorderLoadedFile = installation.file
                     self.recorderFileMetadata = RecorderFileMetadata(file: installation.file)
                     self.recorderRevision = UUID()
@@ -6833,12 +8759,21 @@ final class ImageDocument {
                                                   choices: [UUID: RecorderInstallChoice],
                                                   session: EngineSession, image: Int32) throws -> RecorderInstallation {
         let file = prepared.file
+        // Failure and cancelled rows never carry `produces` (the codec and
+        // settleRecording both leave it nil there), so this collects only
+        // the producing success rows.
+        let producedByRow = file.records.reduce(into: [Int: UUID]()) { result, row in
+            if let symbol = row.produces { result[row.ordinal] = symbol }
+        }
+        let produced = Set(producedByRow.values)
         var required: Set<UUID> = []
         for row in file.records {
             if case .success(_, let binding) = row.outcome {
                 required.formUnion(try RecorderFileCodec.referencedSymbols(binding))
             }
         }
+        // Produced symbols are bound by replay itself, never by a load choice.
+        required.subtract(produced)
         guard Set(choices.keys) == required else { throw RecorderInstallError.incompleteChoices }
         _ = try session.info(image)
 
@@ -6846,6 +8781,13 @@ final class ImageDocument {
         let needsChannels = choices.values.contains { if case .channel = $0 { return true }; return false }
         let needsQuickMask = choices.values.contains { if case .quickMask = $0 { return true }; return false }
         let layerIDs = needsLayers ? Set(try session.layers(image).map(\.id)) : []
+        let hasLayerProperties = file.records.contains {
+            if case .success(.layerProperties, .layer) = $0.outcome { return true }
+            return false
+        }
+        let layeredLab: Bool
+        if needsLayers && hasLayerProperties { layeredLab = try session.imageStorage(image).layout == .layeredLab }
+        else { layeredLab = false }
         let channelIDs: Set<Int32>
         if needsChannels, try session.colorInfo(image).mode == .lab {
             channelIDs = Set(try session.labAxes(image).axes.map(\.id))
@@ -6894,12 +8836,33 @@ final class ImageDocument {
         var contexts: [Int: RecorderContext] = [:]
         var liveMasks: [Int32: Int32] = [:]
         for row in file.records {
-            guard case .success(_, let binding) = row.outcome else { continue }
+            guard case .success(let command, let binding) = row.outcome else { continue }
             bindings[row.ordinal] = binding
+            // A binding that names a produced layer resolves on the input
+            // queue at replay, where the created runtime id is known.
+            if !produced.isDisjoint(with: try RecorderFileCodec.referencedSymbols(binding)) {
+                contexts[row.ordinal] = .deferred(binding)
+                continue
+            }
             switch binding {
             case .none: break
             case .unavailable(let reason): throw RecorderFileError.invalid(reason)
-            case .layer(let symbol): contexts[row.ordinal] = .layer(try layer(symbol))
+            case .layer(let symbol):
+                let id = try layer(symbol)
+                switch command {
+                case .completeLabLayerStroke, .fillLabLayer:
+                    let target = try session.labLayerFillTarget(image, root: id)
+                    contexts[row.ordinal] = .labLayer(root: id, identity: target.uuid)
+                case .layerProperties(let properties) where layeredLab:
+                    let change = EngineSession.LayerChange(name: properties.name, isVisible: properties.visible,
+                                                           opacity: properties.opacity, mode: properties.mode?.name)
+                    guard change.isLimitedLayerPropertyChange else {
+                        throw RecorderFileError.invalid("A Lab layer property recording must change only its name, visibility or opacity.")
+                    }
+                    let target = try session.labLayerPropertyTarget(image, root: id)
+                    contexts[row.ordinal] = .labLayerProperty(root: id, identity: target.uuid)
+                default: contexts[row.ordinal] = .layer(id)
+                }
             case .channel(let symbol): contexts[row.ordinal] = .channel(try channel(symbol))
             case .ink(let symbol, let recorded):
                 let id = try channel(symbol)
@@ -6964,7 +8927,8 @@ final class ImageDocument {
         // A prepared candidate can be reused. Each install needs its own epoch.
         let log = try RecorderLog(settledRecords: prepared.log.records)
         return RecorderInstallation(log: log, file: file, contexts: contexts,
-                                    descriptions: descriptions, bindings: bindings, symbols: symbols)
+                                    descriptions: descriptions, bindings: bindings, symbols: symbols,
+                                    produced: producedByRow, targets: targets)
     }
 
     /// Replay uses this document's current native image only. Each step keeps
@@ -6974,6 +8938,7 @@ final class ImageDocument {
         endPendingUserEdits()
         if let reason = recorderReplayBlockReason() { throw RecorderReplayError(message: reason) }
         try recorder.beginReplay()
+        recorderProducedLayers = [:]
         recorderReplayGeneration = UUID()
         recorderReplayWaitingGeneration = nil
         recorderReplayEngineWaitingGeneration = nil
@@ -7057,9 +9022,23 @@ final class ImageDocument {
                 guard let context else { throw RecorderReplayError(message: "This command has no captured target context; record it again.") }
                 switch context {
                 case .unavailable(let reason): throw RecorderReplayError(message: reason)
+                case .deferred:
+                    // The input queue resolves a produced symbol to the layer
+                    // this document actually created for it.
+                    break
                 case .layer(let layer):
                     guard layers.contains(where: { $0.id == layer }) else {
                         throw RecorderReplayError(message: "The recorded layer is no longer in this image.")
+                    }
+                case .labLayer(let root, let identity):
+                    guard identity != nil, storage.layout == .layeredLab,
+                          selectedLayerIDs == [root], layers.contains(where: { $0.id == root }) else {
+                        throw RecorderReplayError(message: "Select the bound Lab layer before replaying this edit.")
+                    }
+                case .labLayerProperty(let root, let identity):
+                    guard root > 0, identity != nil, storage.layout == .layeredLab,
+                          layers.contains(where: { $0.id == root }) else {
+                        throw RecorderReplayError(message: "The bound Lab layer is no longer available for this property change.")
                     }
                 case .channel(let channel):
                     guard channels.contains(where: { $0.id == channel }) else {
@@ -7078,28 +9057,39 @@ final class ImageDocument {
                         throw RecorderReplayError(message: "Select the bound Lab channel before replaying this command.")
                     }
                 case .target:
-                    guard captureRecorderContext(for: step.command).map({ Self.recorderContextsMatch($0, context) }) == true else {
+                    guard Self.recorderContextsMatch(captureRecorderPaintTarget(), context) else {
                         throw RecorderReplayError(message: "The recorded layer, channel, mask or Quick Mask target has changed.")
                     }
                 }
             }
         } catch {
-            settleRecorderReplay(step.token, generation: generation, result: .failure(error))
+            settleRecorderReplay(step.token, generation: generation, index: step.index, result: .failure(error))
             return
         }
         // This private route bypasses only the live-edit replay gate. All other
         // admission gates above and native target checks below remain in force.
+        // A deferred row reads the produced map as it stands just before its
+        // own step; each continuation captures the next step's current state.
+        let installedTargets = recorderInstalledTargets
+        let producedLayers = recorderProducedLayers
         enqueue(on: inputQueue, input: true, afterFinish: { [weak self] in
             DispatchQueue.main.async { self?.continueRecorderReplay(generation: generation) }
         }) { [session, image] in
-            let result = Result {
+            let result = Result<Int32?, Error> {
+                let effectiveContext: RecorderContext?
+                if case .deferred(let binding)? = context {
+                    effectiveContext = try Self.resolveDeferredContext(binding, installed: installedTargets,
+                                                                       produced: producedLayers,
+                                                                       session: session, image: image)
+                } else { effectiveContext = context }
                 if step.command.requiresResolvedFloatingSelection,
                    let reason = FloatingControlsLogic.resolveFirstGate(try session.floatingSelection(image)) {
                     throw RecorderReplayError(message: reason)
                 }
-                if let context { try Self.requireRecorderContext(context, session: session, image: image) }
-                if case .layer(let layer)? = context {
-                    if case .completeStroke = step.command {
+                if let effectiveContext { try Self.requireRecorderContext(effectiveContext, session: session, image: image) }
+                var createdLayer: Int32? = nil
+                if case .layer(let layer)? = effectiveContext {
+                    if step.command.isOrdinaryRecordedStroke {
                         try self.requireRasterizedPaintTarget(.layer(layer))
                         let selectedLayers = try session.selectedLayers(image)
                         let editingMask = try selectedLayers.contains {
@@ -7136,6 +9126,9 @@ final class ImageDocument {
                         guard mode == .rgb || mode == .grayscale else {
                             throw RecorderReplayError(message: "Convert the image to RGB or grayscale before replaying this \(step.command.title) adjustment.")
                         }
+                        if case .applyReplaceColor = step.command, mode != .rgb {
+                            throw RecorderReplayError(message: "Replace Color is available for RGB images only.")
+                        }
                         guard try session.layerState(layer, image: image).effective.isDisjoint(with: [.pixels]) else {
                             throw RecorderReplayError(message: "Unlock the recorded layer's pixels before replaying this \(step.command.title) adjustment.")
                         }
@@ -7148,30 +9141,45 @@ final class ImageDocument {
                             throw RecorderReplayError(message: "Finish editing the channel or layer mask before replaying this \(step.command.title) adjustment.")
                         }
                     }
-                    try step.command.apply(session: session, image: image, layer: layer)
-                } else if case .channel(let channel)? = context {
+                    createdLayer = try step.command.applyCreating(session: session, image: image, layer: layer)
+                } else if case .target(let target)? = effectiveContext,
+                          case .mask(_, let drawable) = target.target,
+                          step.command.isMaskAdjustment {
+                    try step.command.applyMaskAdjustment(session: session, image: image, drawable: drawable)
+                } else if case .labLayer(let root, let identity)? = effectiveContext, let identity {
+                    try step.command.apply(session: session, image: image,
+                        labLayerTarget: .init(root: root, uuid: identity))
+                } else if case .labLayerProperty(let root, let identity)? = effectiveContext, let identity {
+                    try step.command.apply(session: session, image: image,
+                        labLayerTarget: .init(root: root, uuid: identity))
+                } else if case .channel(let channel)? = effectiveContext {
                     try step.command.apply(session: session, image: image, channel: channel)
-                } else if case .ink(let channel, let identity)? = context {
+                } else if case .ink(let channel, let identity)? = effectiveContext {
                     guard let identity else { throw RecorderReplayError(message: "The bound ink identity is missing.") }
                     try step.command.apply(session: session, image: image, channel: channel, inkIdentity: identity)
-                } else if case .lab(let axis, _)? = context {
+                } else if case .lab(let axis, _)? = effectiveContext {
                     try step.command.apply(session: session, image: image, labAxis: axis)
                 } else {
-                    try step.command.apply(session: session, image: image)
+                    createdLayer = try step.command.applyCreating(session: session, image: image)
                 }
+                return createdLayer
             }
             DispatchQueue.main.async {
-                self.settleRecorderReplay(step.token, generation: generation, result: result)
+                self.settleRecorderReplay(step.token, generation: generation, index: step.index, result: result)
             }
         }
     }
 
     private func settleRecorderReplay(_ token: RecorderLog<SemanticImageCommand>.ReplayToken,
-                                      generation: UUID, result: Result<Void, Error>) {
+                                      generation: UUID, index: Int, result: Result<Int32?, Error>) {
         // Cancellation/close do not interrupt already accepted native work.
         // Its result still reaches the error channel but cannot restart replay.
         if case .failure(let error) = result { onError?(String(describing: error)) }
         guard generation == recorderReplayGeneration, recorder.isReplaying, !isClosing else { return }
+        if case .success(.some(let created)) = result, created > 0,
+           let symbol = recorderProducedSymbols[index] {
+            recorderProducedLayers[symbol] = created
+        }
         let outcome: RecorderLog<SemanticImageCommand>.ReplayOutcome
         switch result {
         case .success: outcome = .success
@@ -7190,7 +9198,8 @@ final class ImageDocument {
         case .selectColor(_, let options): return !options.sampleMerged
         case .selectCommand(.fromAlpha, _): return true
         case .channelToSelection, .editInk, .applyInkLevels, .applyInkCurves, .completeInkStroke, .fillLab, .applyLabCurves, .applyLabLevels, .completeLabStroke: return true
-        case .layerProperties, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .completeStroke: return true
+        case .layerProperties, .transformLayer, .transformProjectiveLayer, .applyLevels, .applyCurves, .applyColorBalance, .applyHueSaturation, .applyBrightnessContrast, .applyGaussianBlur, .applyUnsharpMask, .applyReplaceColor, .completeStroke, .completeTabletStroke, .completeLabLayerStroke, .fillLabLayer, .adjustment, .applyVariations, .moveLayer, .duplicateLayers, .deleteLayers, .addLayerMask, .matting, .clipping: return true
+        case .selectSimilar(_, _, let sampleMerged): return !sampleMerged
         default: return false
         }
     }
@@ -7232,6 +9241,16 @@ final class ImageDocument {
             }
             return .layer(layer)
         }
+        switch command {
+        case .moveLayer, .duplicateLayers, .deleteLayers, .addLayerMask, .matting, .clipping:
+            guard let layer = explicitLayer, layer > 0 else {
+                return .unavailable("The explicit layer could not be identified when this \(command.title) was recorded.")
+            }
+            // These commands bind the explicit layer they were invoked on
+            // and never fall through to the implicit paint target.
+            return .layer(layer)
+        default: break
+        }
         if command.isLayerAdjustment {
             guard let layer = explicitLayer, layer > 0 else {
                 return .unavailable("The explicit layer could not be identified when this \(command.title) adjustment was recorded.")
@@ -7249,6 +9268,10 @@ final class ImageDocument {
             }
             return .channel(channel)
         }
+        return captureRecorderPaintTarget()
+    }
+
+    private func captureRecorderPaintTarget() -> RecorderContext {
         guard pendingTargetPick == nil, pendingLayerSelection == nil, pendingChannelSelection == nil,
               pendingTargetCommands.isEmpty, quickMaskIntent == nil,
               let target = paintTarget, let quickMask = quickMaskState else {
@@ -7322,6 +9345,21 @@ final class ImageDocument {
             }
             return
         }
+        if case .labLayer(let root, let expected) = context {
+            guard let expected, root > 0, try session.selectedLayers(image) == [root],
+                  try session.labLayerFillTarget(image, root: root).uuid == expected else {
+                throw RecorderReplayError(message: "The recorded Lab layer identity or selection changed.")
+            }
+            return
+        }
+        if case .labLayerProperty(let root, let expected) = context {
+            // The native identity entry revalidates the current Lab layout;
+            // the guarded mutation rechecks that identity on its own call.
+            guard let expected, root > 0, try session.labLayerPropertyTarget(image, root: root).uuid == expected else {
+                throw RecorderReplayError(message: "The recorded Lab layer identity changed.")
+            }
+            return
+        }
         if case .layer(let layer) = context {
             guard layer > 0, try session.layers(image).contains(where: { $0.id == layer }) else {
                 throw RecorderReplayError(message: "The recorded layer no longer belongs to this native image.")
@@ -7358,11 +9396,176 @@ final class ImageDocument {
         }
     }
 
+    /// Resolve an installed row whose binding names a layer an earlier replayed
+    /// step created. Every other symbol comes from the load-time choices; the
+    /// produced map holds only layers whose producing steps have succeeded.
+    private nonisolated static func resolveDeferredContext(_ binding: RecorderBindingDescription,
+                                                           installed: [UUID: RecorderRuntimeTarget],
+                                                           produced: [UUID: Int32],
+                                                           session: EngineSession, image: Int32) throws -> RecorderContext {
+        func layer(_ symbol: UUID) throws -> Int32 {
+            if let id = produced[symbol], id > 0 { return id }
+            guard case .layer(let id)? = installed[symbol], id > 0 else {
+                throw RecorderReplayError(message: "The layer an earlier step created is not available.")
+            }
+            return id
+        }
+        func channel(_ symbol: UUID) throws -> Int32 {
+            guard case .channel(let id)? = installed[symbol], id > 0 else {
+                throw RecorderInstallError.incompleteChoices
+            }
+            return id
+        }
+        switch binding {
+        case .layer(let symbol):
+            return .layer(try layer(symbol))
+        case .context(let saved):
+            var masks: [Int32: EngineSession.MaskState] = [:]
+            for mask in saved.masks {
+                let owner = try layer(mask.owner)
+                var id: Int32 = 0
+                if mask.isPresent {
+                    id = try session.layerMask(owner, image: image).mask
+                    guard id > 0 else { throw RecorderInstallError.missingMask("recorded layer") }
+                }
+                masks[owner] = .init(mask: id, enabled: mask.enabled, editing: mask.editing, showing: mask.showing)
+            }
+            let target: PaintTarget
+            switch saved.target {
+            case .layer(let symbol): target = .layer(try layer(symbol))
+            case .channel(let symbol), .quickMask(let symbol): target = .channel(try channel(symbol))
+            case .mask(let symbol):
+                let owner = try layer(symbol)
+                guard let mask = masks[owner], mask.mask > 0 else {
+                    throw RecorderInstallError.missingMask("recorded layer")
+                }
+                target = .mask(layer: owner, drawable: mask.mask)
+            }
+            let color = saved.quickMask.color
+            let quickMask = EngineSession.QuickMaskState(enabled: saved.quickMask.enabled,
+                channel: try saved.quickMask.symbol.map(channel) ?? 0, inverted: saved.quickMask.inverted,
+                color: NSColor(srgbRed: CGFloat(color.red), green: CGFloat(color.green),
+                               blue: CGFloat(color.blue), alpha: CGFloat(color.alpha)))
+            return .target(.init(layers: try saved.layers.map(layer),
+                channels: try saved.channels.map(channel), target: target, masks: masks, quickMask: quickMask))
+        case .channel(let symbol):
+            return .channel(try channel(symbol))
+        default:
+            throw RecorderReplayError(message: "This recording has no executable target binding.")
+        }
+    }
+
+    /// Reserves and settles the explicit unsupported Recorder row for one
+    /// admitted command this slice does not capture. One failed row makes
+    /// replay refuse the whole log, so this runs at admission, below every
+    /// check that can still refuse: inside `run`, at exclusive admission, or
+    /// just before an enqueue that refuses only a closing document.
+    ///
+    /// The command is not queued yet, and an observer may close the document
+    /// or restart recording, so observers hear of the row on the next turn.
+    private static let singleLayerSelectionReason = "Recorder saves Duplicate and Delete for one selected layer only."
+
+    private func recordUnsupportedCommand(_ action: String, reason: String? = nil) {
+        guard let capture = reserveUnsupportedCommand(action) else { return }
+        let text = reason ?? Self.unsupportedReason(action)
+        resolveRecording(capture.reservation, with: .failure(text),
+                         confirmed: .init(context: capture.context, binding: .unavailable(text), descriptions: [:]),
+                         notifies: false)
+        DispatchQueue.main.async { self.notifyRecorderChanged() }
+    }
+
+    private func reserveUnsupportedCommand(_ action: String) -> RecorderCapture? {
+        guard recorder.isRecording, !isClosing else { return nil }
+        do {
+            return try reserveRecording(context: .unavailable(Self.unsupportedReason(action)))
+        } catch {
+            assertionFailure("A recording log refused an admitted \(action): \(error)")
+            return nil
+        }
+    }
+
+    private func resolveUnsupportedCommand(_ capture: RecorderCapture, _ action: String, notifies: Bool = true) {
+        let reason = Self.unsupportedReason(action)
+        resolveRecording(capture.reservation, with: .failure(reason),
+                         confirmed: .init(context: capture.context, binding: .unavailable(reason),
+                                          descriptions: [:]),
+                         notifies: notifies)
+    }
+
+    /// Runs, on the worker, a command that can change only `state`, and
+    /// settles its row. A success changed nothing if it left both the
+    /// history revision and that state alone. The revision is not enough:
+    /// with undo frozen, as a plug-in can leave it, GIMP changes the image
+    /// without an undo step. The state is not enough either: a grid color
+    /// outside sRGB reads back clamped. Anything unproven keeps the row.
+    private nonisolated func performUndoableCommand<State: Equatable>(_ admission: UnsupportedAdmission, _ action: String,
+                                                                      session: EngineSession, image: Int32,
+                                                                      reading state: () throws -> State,
+                                                                      _ work: () throws -> Void) throws {
+        let revision = try? session.historyRevision(image)
+        let before = try? state()
+        let result = Result { try work() }
+        var changedNothing = false
+        if case .success = result, let revision, let before,
+           let newRevision = try? session.historyRevision(image), let after = try? state() {
+            changedNothing = revision == newRevision && before == after
+        }
+        dispatchReadWhenReady { [changedNothing] in
+            self.settleUnsupportedCommand(admission, action, changedNothing: changedNothing)
+        }
+        try result.get()
+    }
+
+    /// Settles a reserved row: proof that nothing changed withdraws it,
+    /// any other outcome keeps it as the failed row.
+    private func settleUnsupportedCommand(_ admission: UnsupportedAdmission, _ action: String, changedNothing: Bool) {
+        guard let capture = admission.capture else { return }
+        if changedNothing, withdrawRecording(capture) {
+            notifyRecorderChanged()
+        } else {
+            resolveUnsupportedCommand(capture, action)
+        }
+    }
+
+    /// Takes back the row of a command that ended without changing anything.
+    /// False when a later row follows it or the recording was cleared.
+    private func withdrawRecording(_ capture: RecorderCapture) -> Bool {
+        guard (try? recorder.withdraw(capture.reservation)) == true else { return false }
+        recorderTargetContexts[capture.reservation.ordinal] = nil
+        recorderRevision = UUID()
+        return true
+    }
+
+    private static func unsupportedReason(_ action: String) -> String {
+        "Recorder does not yet save \(action)."
+    }
+
+    private final class UnsupportedAdmission: @unchecked Sendable {
+        // Written on main at admission, read on main at completion.
+        var capture: RecorderCapture?
+    }
+
     private func reserveRecording(_ command: SemanticImageCommand?, explicitLayer: Int32? = nil,
                                   explicitChannel: Int32? = nil) throws -> RecorderCapture? {
         guard let command, recorder.isRecording else { return nil }
+        // The context is captured before reserve() runs (it is this call's
+        // argument), so a capture failure throws before any row exists and
+        // can never strand an unsettled reservation.
         return try reserveRecording(context: captureRecorderContext(for: command, explicitLayer: explicitLayer,
                                                                    explicitChannel: explicitChannel))
+    }
+
+    /// Reserves a recorded command's row before its counted work is
+    /// admitted. A reservation the log refuses falls back to the explicit
+    /// unsupported row, so an admitted edit can never silently vanish.
+    private func reserveRecordedCommand(_ command: SemanticImageCommand, explicitLayer: Int32?,
+                                        fallback action: String) -> RecorderCapture? {
+        do { return try reserveRecording(command, explicitLayer: explicitLayer) }
+        catch {
+            assertionFailure("A recording log refused an admitted \(action): \(error)")
+            recordUnsupportedCommand(action)
+            return nil
+        }
     }
 
     private func reserveRecording(context: RecorderContext?) throws -> RecorderCapture {
@@ -7371,7 +9574,7 @@ final class ImageDocument {
         if let context { recorderTargetContexts[reservation.ordinal] = context }
         var targets: [RecorderRuntimeTarget] = []
         switch context {
-        case .layer(let layer)?: targets = [.layer(layer)]
+        case .layer(let layer)?, .labLayer(let layer, _)?, .labLayerProperty(let layer, _)?: targets = [.layer(layer)]
         case .channel(let channel)?, .ink(let channel, _)?: targets = [.channel(channel)]
         case .lab(let axis, _)?: targets = [.channel(axis.id)]
         case .target(let target)?:
@@ -7381,7 +9584,7 @@ final class ImageDocument {
             case .channel(let channel): targets.append(.channel(channel))
             }
             if target.quickMask.enabled { targets.append(.channel(target.quickMask.channel)) }
-        case .unavailable?, nil: break
+        case .deferred?, .unavailable?, nil: break
         }
         var symbols: [RecorderRuntimeTarget: UUID] = [:]
         for target in targets {
@@ -7397,7 +9600,11 @@ final class ImageDocument {
         guard let context else { return nil }
         do {
             let confirmed: RecorderContext
-            if case .ink(let channel, nil) = context {
+            if case .labLayer(let root, nil) = context {
+                confirmed = .labLayer(root: root, identity: try session.labLayerFillTarget(image, root: root).uuid)
+            } else if case .labLayerProperty(let root, nil) = context {
+                confirmed = .labLayerProperty(root: root, identity: try session.labLayerPropertyTarget(image, root: root).uuid)
+            } else if case .ink(let channel, nil) = context {
                 confirmed = .ink(channel: channel,
                     identity: try RecorderInkIdentity(session.inkChannelIdentity(image, channel: channel)))
             } else if case .lab(let axis, nil) = context {
@@ -7483,6 +9690,18 @@ final class ImageDocument {
         }
     }
 
+    /// The layer a recorded Duplicate Layers or Merge Visible just created
+    /// becomes a produced symbol: a fresh UUID described right after the
+    /// command from the engine's layer rows, like any captured target.
+    private nonisolated static func producedLayerCapture(_ layer: Int32?, session: EngineSession,
+                                                         image: Int32) throws -> ProducedLayerCapture {
+        guard let layer, layer > 0 else {
+            throw RecorderReplayError(message: "The engine did not report the layer this command created.")
+        }
+        return ProducedLayerCapture(symbol: UUID(), layer: layer,
+            description: try describeRecordedLayer(layer, in: session.layers(image)))
+    }
+
     private nonisolated static func describeRecordedLayer(_ id: Int32, in layers: [EngineSession.Layer]) throws -> RecorderTargetDescription {
         guard let row = layers.first(where: { $0.id == id }) else {
             throw RecorderReplayError(message: "The original layer description was unavailable.")
@@ -7527,7 +9746,14 @@ final class ImageDocument {
         }
         switch context {
         case .unavailable(let reason): return .unavailable(reason)
+        case .deferred(let binding): return binding
         case .layer(let layer): return .layer(try symbol(.layer(layer)))
+        case .labLayer(let root, let identity):
+            guard identity != nil else { throw RecorderReplayError(message: "The original Lab layer identity was unavailable.") }
+            return .layer(try symbol(.layer(root)))
+        case .labLayerProperty(let root, let identity):
+            guard identity != nil else { throw RecorderReplayError(message: "The original Lab layer identity was unavailable.") }
+            return .layer(try symbol(.layer(root)))
         case .channel(let channel): return .channel(try symbol(.channel(channel)))
         case .ink(let channel, let identity):
             guard let identity else { throw RecorderReplayError(message: "The original ink identity was unavailable.") }
@@ -7561,7 +9787,8 @@ final class ImageDocument {
     }
 
     private nonisolated func settleRecording(_ capture: RecorderCapture?, result: Result<SemanticImageCommand, Error>,
-                                             confirmed: ConfirmedRecorderCapture) {
+                                             confirmed: ConfirmedRecorderCapture,
+                                             produced: ProducedLayerCapture? = nil) {
         guard let capture else { return }
         let resolution: RecorderLog<SemanticImageCommand>.Resolution
         switch result {
@@ -7569,7 +9796,7 @@ final class ImageDocument {
         case .failure(let error): resolution = .failure(String(describing: error))
         }
         DispatchQueue.main.async {
-            self.resolveRecording(capture.reservation, with: resolution, confirmed: confirmed)
+            self.resolveRecording(capture.reservation, with: resolution, confirmed: confirmed, produced: produced)
         }
     }
 
@@ -7596,6 +9823,8 @@ final class ImageDocument {
     func run(effect: CommandEffect = .changesImage, semantic: SemanticImageCommand? = nil, recorderLayer: Int32? = nil,
              recorderChannel: Int32? = nil,
              recordingFailure: String? = nil,
+             unsupported: String? = nil,
+             didAdmit: (@MainActor () -> Void)? = nil,
              _ work: @escaping (EngineSession, Int32) throws -> Void) -> Bool {
         guard !isClosing else { return false }
         guard colorInfo.mode != .lab || effect == .readsPixels else {
@@ -7605,6 +9834,8 @@ final class ImageDocument {
         if effect != .readsPixels && refuseWhileEditingUnavailable(forPreviewWork: effect == .changesPreview) {
             return false
         }
+        if let unsupported { recordUnsupportedCommand(unsupported) }
+        didAdmit?()
         let capture: RecorderCapture?
         do { capture = try reserveRecording(semantic, explicitLayer: recorderLayer, explicitChannel: recorderChannel) }
         catch {
@@ -7633,7 +9864,8 @@ final class ImageDocument {
 
     private func resolveRecording(_ reservation: RecorderLog<SemanticImageCommand>.Reservation,
                                   with resolution: RecorderLog<SemanticImageCommand>.Resolution,
-                                  confirmed: ConfirmedRecorderCapture) {
+                                  confirmed: ConfirmedRecorderCapture,
+                                  produced: ProducedLayerCapture? = nil, notifies: Bool = true) {
         do {
             try recorder.resolve(reservation, with: resolution)
             // Resolve verifies the epoch first; stale callbacks must never
@@ -7641,8 +9873,15 @@ final class ImageDocument {
             if let context = confirmed.context { recorderTargetContexts[reservation.ordinal] = context }
             recorderDescriptions.acceptFirst(confirmed.descriptions)
             recorderBindingDescriptions[reservation.ordinal] = confirmed.binding
+            if let produced, case .success = resolution {
+                // Later rows bind the created layer under this symbol, and
+                // the row records it as its produced output.
+                recorderDescriptions.acceptFirst([produced.symbol: .available(produced.description)])
+                recorderSymbols[.layer(produced.layer)] = produced.symbol
+                recorderProducedSymbols[reservation.ordinal] = produced.symbol
+            }
             recorderRevision = UUID()
-            notifyRecorderChanged()
+            if notifies { notifyRecorderChanged() }
         } catch RecorderLog<SemanticImageCommand>.Refusal.staleReservation {
             // Clear/start deliberately invalidate older callbacks.
         } catch {
@@ -7696,6 +9935,7 @@ final class ImageDocument {
     /// so a close cannot destroy the image while a file call is waiting.
     @discardableResult
     private func enqueueExclusive(effect: CommandEffect = .changesImage, label: String,
+                                  unsupported: String? = nil,
                                   admission: (() -> Bool)? = nil,
                                   didAdmit: (@MainActor () -> Void)? = nil,
                                   rejected: @escaping @MainActor () -> Void,
@@ -7715,8 +9955,12 @@ final class ImageDocument {
         // defer that read beyond the original exclusive completion.
         let changesImage = effect == .changesImage
         if changesImage { pendingInput += 1 }
+        let reserveAdmitted: @MainActor () -> Void = {
+            if let unsupported { self.recordUnsupportedCommand(unsupported) }
+            didAdmit?()
+        }
         let accepted = EngineActivity.shared.perform(label: label, document: self,
-                                                     didAdmit: didAdmit, work: work) {
+                                                     didAdmit: reserveAdmitted, work: work) {
             if changesImage {
                 EngineActivity.shared.whenReadyForSynchronousRead {
                     if !self.isClosing {
@@ -7769,4 +10013,17 @@ final class ImageDocument {
         let message = String(describing: error)
         DispatchQueue.main.async { self.onError?(message) }
     }
+}
+
+/// Edit > Purge's engine step: runs off the main thread through the
+/// app-wide engine activity, so a busy engine never blocks AppKit, and
+/// reports the result on the main actor. `image` nil means the app-wide
+/// targets; `.undo` always carries its document's image.
+@MainActor
+func runEnginePurge(_ session: EngineSession, targets: EngineSession.PurgeTargets, image: Int32?,
+                    completion: @escaping (Result<Void, Error>) -> Void) {
+    EngineActivity.shared.performWhenReady(label: "Purging memory", work: {
+        let result = Result { try session.purge(targets, image: image) }
+        DispatchQueue.main.async { completion(result) }
+    })
 }

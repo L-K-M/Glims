@@ -25,7 +25,7 @@ Last tile is the elapsed time of the last accepted render, including
 its wait for the engine. It clears when the canvas generation changes.
 In a narrow window, progress and Cancel temporarily replace this readout.
 
-Seven palettes hold the controls:
+These palettes hold the controls:
 
   Tools        the tool buttons, two columns.
   Tool Options the settings of the current tool.
@@ -34,6 +34,29 @@ Seven palettes hold the controls:
   Paths        the image's vector paths.
   History      the edit history and snapshots.
   Recorder     the recorded commands and their replay.
+  Color        sliders and a color bar for the foreground and background.
+  Swatches     saved colors for the foreground and background.
+  Navigator    a small view of the image that pans and zooms the window.
+  Info         readings for the pointer and the current selection.
+
+The default layout has Tool Options under Tools at the left, and two
+groups of tabs at the right: Layers, Channels, Paths, History and
+Recorder, with Color, Swatches, Navigator and Info under them. An
+arrangement you already have is kept; Window > Reset Palettes gives
+you the default one.
+
+In Swatches, click a swatch to make it the foreground color and
+Option-click one for the background color. Click the empty space after
+the last swatch to add the foreground color, Shift-click a swatch to
+replace it with the foreground color and Command-click one to delete
+it. The palette's menu adds the foreground color or resets the default
+swatches. Your swatches are kept between launches.
+
+In Color, choose Foreground or Background (or click its square), then
+drag the sliders or type values. The palette's menu switches between
+RGB, HSB and Grayscale sliders. Click the color bar to pick a color for
+the chosen square, or Option-click it for the other one. Double-click a
+square to type exact values in the color editor.
 
 Palettes always follow the front image. The Window menu shows and
 hides them by name, Hide Palettes (which becomes Show Palettes) hides
@@ -50,6 +73,9 @@ layouts.
 # Opening, Saving and Exporting
 
 File > New… (Command-N) creates a new image of a size you choose.
+For an RGB image, Contents chooses what its one layer holds: White, the
+Background Color of the Tools palette, or Transparent (a layer named
+Layer 1). The new image has no history.
 File > Open… (Command-O) opens image files; XCF files keep all their
 layers. Open Recent lists the documents you opened lately. Close
 (Command-W) closes the front image, asking first when it has unsaved
@@ -62,7 +88,7 @@ Saving and exporting are two separate jobs:
   name. Save a Copy… writes an XCF copy without changing the file you
   are editing.
 
-  Export… (Shift-Command-E) writes an image as PNG, JPEG, TIFF, PSD, GIF, BMP or TGA. After exporting once, File > Export Again… (Command-E) reads
+  Export… (Shift-Command-E) writes an image as PNG, JPEG, TIFF, PSD, GIF, BMP, TGA, PCX, EPS or PDF. After exporting once, File > Export Again… (Command-E) reads
   "Export to name.png" and overwrites that file with the current
   image.
 
@@ -96,8 +122,40 @@ origin and embeds no ICC profile. Grayscale and indexed documents are converted
 to RGB only in the export copy. High precision is reduced to eight bits per
 channel. Save XCF to retain the original layers, profile and precision.
 
+PCX exports the visible canvas as a flat sRGB PCX image. Transparency
+is composited on white. PCX is limited to 65534 pixels across and 65536
+down. Save XCF to retain layers, profile and precision.
+
+EPS and PDF export the visible canvas as a single flattened page at the
+image's print size, which follows from its pixels and resolution.
+Transparency is composited on white. A page can be up to 200 inches a
+side. Save XCF to retain layers and full editing.
+
 Exporting never marks the document saved; only Save does. The window
 title and the close prompt always name the XCF file that Save writes.
+
+For a Lab image, choose Image > Create Linear RGB Copy… to make a
+separate RGB document, then export that copy. In layered Lab images the
+copy combines visible layers and keeps transparency; the original keeps
+its layers and edits. An older engine may not offer this command for
+layered Lab documents.
+
+For an RGB image, choose Image > Create CMYK Copy… to make a separate
+CMYK document from the full visible canvas using an installed CMYK profile
+and a chosen precision. The canvas must be opaque and use sRGB. For a CMYK
+image the command becomes Create RGB Copy… and uses the document's own
+profile. It converts all four ink channels, including hidden ones, because
+channel visibility only changes the view. Both directions run relative
+colorimetric with black-point compensation, regardless of the selection.
+Your original keeps its layers and edits; other metadata is not copied.
+
+For a CMYK image, choose Image > Trap… to spread the lighter cyan, magenta
+and yellow inks under darker neighboring ink. Enter a width from 1 to 16
+whole pixels: larger widths reach farther but take longer. Trap reads your
+selection, so only the selected area changes, while neighboring unselected
+pixels still count. Black never changes, and a changed result is one undo
+step; a result identical to the original adds none.
+Trap is not available for RGB, grayscale, Lab or multichannel images.
 
 # Editing and the Clipboard
 
@@ -116,6 +174,15 @@ it was copied from. Paste as New Image opens the clipboard's image as
 a new document of its own. Clear (Delete) erases the selected pixels
 of the active layer (or the whole layer when nothing is selected); on
 a layer without transparency it fills them with the background color.
+
+Edit > Purge frees memory and cannot be undone, so each command asks
+first. Undo clears the active document's undo and redo history.
+Histories clears the history of every open document. All clears the
+active document's history, every open document's history and the
+clipboard. Clipboard clears the engine's clipboard and named buffers;
+it clears the macOS clipboard only while it still holds a copy made
+here, so another application's data is left alone. A purge changes no
+pixels and adds no Recorder row.
 
 Edit > Stroke Selection… opens the document's stroke sheet. It captures
 the current brush (shown by its resource name), size, opacity and color
@@ -146,7 +213,7 @@ grouped tools. The letter of each group:
   V    Move, Transform
   C    Crop
   M    Rectangle Select, Ellipse Select
-  L    Lasso
+  L    Lasso, Polygon Lasso
   W    Magic Wand, Select by Color
   I    Eyedropper
   T    Text
@@ -157,44 +224,93 @@ grouped tools. The letter of each group:
   R    Smudge, Blur, Sharpen
   O    Dodge, Burn, Sponge Desaturate, Sponge Saturate
   G    Gradient, Paint Bucket
+  N    Line
   H    Hand
   Z    Zoom
 
 What the tools do:
 
   Move drags the active layer. Crop drags a rectangle; Return applies
-  it and Escape cancels it. Transform has four modes in Tool Options
-  and Layer > Transform: Scale / Rotate, Skew, Distort and Perspective.
-  Skew slides an edge along its direction; Distort moves individual
-  corners; Perspective moves a corner pair symmetrically. The first
-  horizontal or vertical movement fixes a perspective drag's direction.
+  it and Escape cancels it. With Fixed Target Size on in Tool Options
+  the rectangle keeps the target's proportions and Return crops and
+  resamples to the set width, height and resolution as one undo step;
+  an empty Resolution keeps the image's own. Transform has four modes
+  in Tool Options and Layer > Transform: Scale / Rotate, Skew, Distort
+  and Perspective. Skew slides an edge along its direction; Distort
+  moves individual corners; Perspective moves a corner pair
+  symmetrically. The first horizontal or vertical movement fixes a
+  perspective drag's direction.
   Drag inside to move or outside to rotate; Shift snaps rotation to
   15-degree steps. Position, size and angle control the frame while
   preserving any warp. Return or Apply commits; Escape or Cancel drops
   the pending transform. An accepted Apply finishes before another can
   begin. Editable text, links and vector sources require the explicit
   Layer > Rasterize Layer command before a destructive transform.
+  To transform a selection's shape, turn on Quick Mask (Select >
+  Quick Mask), transform, and turn Quick Mask off. While Quick Mask
+  or one saved selection is the target in the Channels palette,
+  Transform works on that channel, boxed by the area it covers. The
+  channel keeps the canvas size, so coverage moved past the canvas is
+  lost. The Recorder cannot save a channel transform yet.
 
   Rectangle Select and Ellipse Select drag out a selection; Lasso
-  draws one freehand. Magic Wand selects the similar colors around a
+  draws one freehand. Polygon Lasso places a corner at each click;
+  double-click, click the first corner or press Return to close it.
+  Shift on the first click adds, Option subtracts; Shift on later clicks
+  keeps the edge at a multiple of 45 degrees. Delete removes the last
+  corner and Escape drops the polygon. Magic Wand selects the similar colors around a
   click; Select by Color takes every similar pixel in the image.
   Eyedropper sets the foreground color from the pixel you click.
+  Option-click sets the background color instead.
 
-  Brush, Pencil and Airbrush paint with the foreground color; Eraser
-  removes pixels. Clone and Heal copy from another spot: Option-click
-  to set the source, then paint. Smudge, Blur and Sharpen retouch what
-  is already painted, and Dodge and Burn lighten and darken it.
+  Line draws a straight line in the foreground color on the selected
+  layer when you drag, inside the selection if there is one. Shift keeps
+  it at a multiple of 45 degrees. Tool Options set its weight, opacity
+  and antialiasing, and arrowheads at its start, its end or both: their
+  width and length are percentages of the weight, and concavity bends
+  the arrowhead's base toward its tip or away from it. Each line is one
+  undo step. Masks and channels cannot be drawn on with the Line tool.
+
+  Brush, Pencil and Airbrush paint with the foreground color. Eraser
+  removes pixels on layers with transparency; on an opaque layer it
+  paints with the background color selected when the stroke begins.
+  Clone and Heal copy from another spot: Option-click
+  to set the source, then paint. With Aligned on in Tool Options, later
+  strokes keep the first stroke's distance to the source; with it off,
+  every stroke restarts at the source. Setting a new source starts a new
+  alignment. Set Clone's Source to Pattern to paint the current pattern,
+  the one Edit > Fill uses, with no source point; the Pattern button
+  chooses it. With Aligned on, the pattern stays continuous across
+  strokes; with it off, each stroke starts it again. Pattern strokes
+  paint only in RGB and grayscale images, and Recorder keeps them as
+  failed rows. Smudge, Blur and Sharpen retouch what is already painted,
+  and Dodge and Burn lighten and darken it.
   Sponge Desaturate and Sponge Saturate reduce or increase saturation under
   the brush, preserving hue and transparency. Choose either from the O tool
   group or View > Tools. Opacity sets strength; the foreground color is ignored.
+
+  Tool Options set how the paint tools lay down paint. Mode blends the
+  Brush, Pencil, Airbrush and Clone paint with the pixels under it, in
+  the layer blend modes plus Behind, which paints only where the layer
+  is transparent, and Color Erase. Spacing sets the distance between the
+  brush's dabs as a percentage of its size; Default spacing is 10% for
+  every brush. Fade, for Brush, Pencil and Airbrush, fades each
+  stroke over the chosen number of dabs, to transparent or to the
+  background color selected when the stroke begins, which it then keeps
+  painting. A fade can be at most 32767 pixels long. These options do
+  not paint in Lab, CMYK or multichannel images, and Edit > Stroke
+  Selection paints in Normal at the default spacing without a fade.
+  Presets keep them; Recorder records Brush, Pencil and Eraser strokes
+  that use them.
   Sponge requires RGB pixels; grayscale, indexed images, masks and channels
   cannot be painted with it. Brush color and gradient color dynamics are ignored;
   Sponge uses the brush mask. Save a preset for either Sponge tool to retain
-  its brush and strength. Sponge strokes are not yet supported by Recorder.
+  its brush and strength. Recorder can capture mouse and tablet Sponge strokes on
+  ordinary RGB layers, including opaque Background layers.
 
   Gradient drags out a gradient between the foreground and background
-  colors; Paint Bucket fills similar colors around the click, or the
-  whole selection.
+  colors (hold Shift to keep it at a multiple of 45 degrees); Paint
+  Bucket fills similar colors around the click, or the whole selection.
 
   Hand drags the view; Zoom clicks to zoom in and Option-clicks to zoom
   out.
@@ -239,8 +355,31 @@ Shift.
 Select > All (Command-A), Deselect (Command-D) and Inverse
 (Shift-Command-I) manage the selection. Feather… softens its edges;
 Grow…, Shrink… and Border… reshape it; Remove Antialiasing hardens the
-edges again. From Layer Transparency selects the visible area of the
+edges again. Smooth… takes a sample radius of 1 to 100 pixels and keeps
+each pixel selected only when most of the square around it is selected,
+which removes stray specks and rounds sharp corners. The canvas edge
+counts as continuing the selection, so a selection that reaches the edge
+stays there. Recorder saves the radius and smooths the current selection
+in one undo step when you replay it. Similar adds
+every pixel of the active layer whose color lies within the Magic Wand's
+Threshold of the colors already selected, wherever it is in the image. It
+uses the wand's Antialiasing and Sample merged options too, but always
+adds to the selection without feathering. Similar is one undo step but is
+not recorded. From Layer Transparency selects the visible area of the
 active layer, and From Path selects along the active path.
+
+Select > Color Range… opens a utility panel that keeps the canvas clickable.
+It selects every pixel of the merged image near one or more sampled colors,
+or inside a fixed hue range (Reds through Magentas) or a tonal band
+(Highlights, Midtones, Shadows). Click the image or the panel's preview to
+sample; the plain eyedropper replaces the samples with the clicked color,
+plus adds the clicked color, and minus adds it as a color to subtract.
+Shift-click acts as plus and Option-click as minus with any eyedropper.
+Fuzziness runs from 0 to 200 for Sampled Colors; the fixed ranges ignore it.
+Selection shows the weight mask and Image shows the picture. Invert swaps
+what is selected, and an existing selection limits the result. OK replaces
+the selection as one "Color Range" undo step; Cancel and Escape change
+nothing.
 
 When you start a selection drag or click with the Magic Wand, hold a
 modifier to combine with the selection that exists:
@@ -250,6 +389,28 @@ modifier to combine with the selection that exists:
   Shift-Option    keep only the overlap
 
 Without a modifier the mode set in Tool Options is used.
+
+# Blending Images
+
+Image > Blend With Image… blends one channel of an open image into
+the active layer or saved channel of another open image. The panel lists
+every open document of the same pixel size, with yours first, then the
+source layer (Merged reads the visible composite), the source channel,
+Invert, the blend mode, opacity and, for Add and Subtract, scale and
+offset. The mask group is optional: choose None, or pick a document,
+layer and channel and optionally invert it. The preview updates as you
+change any control. OK applies the blend as one "Blend With Image" undo
+step, bounded by the selection when there is one. Cancel and Escape leave
+the image unchanged.
+
+Image > Blend Channels… blends two single channels from two open images.
+Choose First and Second documents, layers and channels (RGB is not a
+single channel here), then the mode, opacity, optional mask and where the
+result goes: a new channel with a name such as Alpha 1, a new selection,
+or a new grayscale document. OK applies it as one "Blend Channels" undo
+step; New Document opens the result in its own window. Only RGB and
+grayscale documents take part, and every referenced image must have the
+same pixel size.
 
 # Layers
 
@@ -283,6 +444,33 @@ on the canvas. Enable Mask toggles its effect without deleting it.
 Apply Mask combines the mask with the layer's pixels, while Delete Mask
 removes the mask. Mask to Selection uses the mask as a selection.
 
+Layer > Matting cleans the colored halo along a layer's partially
+transparent edge. Defringe… asks for a width in pixels (1 to 200) and
+gives each partially transparent pixel the color of the nearest fully
+opaque pixel within that distance, measured corner to corner; pixels
+with no opaque neighbor that close keep their color. Remove Black
+Matte and Remove White Matte divide out the background color left in
+partially transparent pixels: black divides each color by its alpha,
+white subtracts the remaining background before dividing. Transparent
+and fully opaque pixels, and every alpha value, stay exactly as they
+were. The commands ignore the selection and work on the whole layer,
+because the halo is an edge property of the layer. Each is one undo
+step. Groups, editable text, link and vector layers, locked pixels,
+Lab and ink-channel documents, and layers without transparency are
+refused with the reason in the menu's tool tip. Recorder saves the
+operation and width and replays it on the same target.
+
+Layer > Group with Previous clips the active layer to the layer directly
+below it: the clipped layer shows only where that base has pixels, while
+its own opacity and blend mode still apply. The two layers move into a
+clipping group named Clipping Group; Option-clicking the lower edge of a
+Layers palette row toggles the clip with the row below it. Ungroup releases
+the clipped layers, and Merge Group bakes the group into one layer named
+after the base. Each command is one undo step. Lab, CMYK, multichannel
+and indexed documents, a busy engine, a floating selection and locked
+members are refused with the reason in the menu's tool tip. Recorder
+saves the command tag and replays it on the same target.
+
 # Filters
 
 Filter > Blur > Gaussian Blur… opens a settings window with a live
@@ -296,16 +484,62 @@ and zoom while the window is open.
   Cancel  closes the window and leaves the image untouched, as does
           closing the window.
 
+Filter > Other > Maximum… and Minimum… take a radius of 1 to 100 whole
+pixels. Each channel of every pixel becomes the largest (Maximum) or
+smallest (Minimum) value in the square of that radius around it, so
+light or dark areas spread. Transparency spreads the same way.
+
 Entries that cannot run yet stay listed but disabled, and their title
 says why (for example "needs a second layer as its source").
 
 Glims also runs the engine's plug-in commands. They appear at the end
 of the Image, Layer, Select and Filter menus and open their own
 settings windows; one command runs at a time. Filter > Last Filter
-(Command-F) runs the last plug-in command again with the settings it
-last used, and Last Filter Settings… (Option-Command-F) opens its
-settings window. Recently Used lists the plug-in commands you ran,
-most recent first.
+(Command-F) runs the last native filter you applied from the Filter
+menu, or plug-in command from any menu, again with the settings it
+last committed, and Last Filter Settings… (Option-Command-F) opens
+that filter's own settings window at those settings. A filter that cannot
+run again without its settings window, such as one that reads a
+layer, mask or channel you choose as its source, is still named but
+Last Filter stays disabled. Recently Used lists native filters and
+plug-in commands together, most recent first. Commands under Image >
+Adjust are adjustments, not filters, so applying one does not change
+Last Filter.
+
+Image > Adjust carries one-click commands that act on the active layer,
+its mask while you edit it, or the selected channel. Auto Levels
+(Shift-Command-L) stretches each RGB channel's range, Desaturate
+(Shift-Command-U) turns the layer into HSL lightness grays, and
+Equalize flattens its histogram; all three respect the selection and are
+one undo step. Desaturate needs an RGB layer. Layer > Add Transparency
+and Remove Transparency change the layer's format; Remove Transparency
+composites transparent pixels on the tool background color. Groups,
+editable text, link and vector layers, locked pixels, and Lab or
+ink-channel documents are refused with the reason in the menu's tool
+tip. Recorder saves the adjustment and its background color and replays
+it on the same target.
+
+Image > Adjust > Variations… opens a sheet that accumulates color and
+lightness corrections as thumbnails. Click More Red, More Green, More Blue
+or the opposite color to shift one tonal range; Lighter and Darker shift
+the whole range; Saturation mode trades the ring for Less and More
+Saturation. Each click adds one step from the Fine-to-Coarse slider, every
+value stays between -1 and 1, and Original starts over. The sheet shows
+what every click would do without changing the image. OK applies the set
+as one undo step named Variations, bounded by the selection when there is
+one; Cancel changes nothing. Only RGB images qualify. Show Clipping marks
+the pixels whose result leaves the 8-bit range. Recorder saves the
+accumulated settings and replays them on the same layer.
+
+Image > Adjust > Replace Color... shifts only the colors near one or more
+sampled colors on the active layer. Click the image with the sample,
+add or subtract eyedropper to build the list (Shift adds, Option subtracts;
+at most eight samples). Fuzziness widens the match from 0 to 200, and the
+preview shows the matched area. Hue, Saturation and Lightness then transform
+the matched colors. OK applies the change as one undo step named Replace
+Color, bounded by the selection when there is one; Cancel changes nothing.
+Only ordinary RGB pixel layers qualify. Recorder saves the samples,
+fuzziness and corrections and replays them on the same layer.
 
 # History and Snapshots
 
@@ -318,6 +552,45 @@ Image > New Snapshot (also the Snapshot button in the History palette)
 opens an independent copy of the current image in a new window, named
 after the original with " snapshot" added. It is an ordinary document:
 edit it, export it or close it without affecting the original.
+
+Image > Duplicate... does the same under a name you choose ("As", by
+default the original's name with " copy" added). Merged Layers Only
+gives the copy a single layer with what the visible layers show,
+transparency included; hidden layers are left out. It is offered for
+layered RGB, grayscale and indexed images and is dimmed when the image
+has one layer. The copy starts with an empty history.
+
+Image > Rotate > Arbitrary... turns the whole image by any angle up to
+359.99 degrees, clockwise or counter-clockwise. The canvas grows to hold
+the turned image. A background layer fills its new corners with the
+background color; other layers leave them transparent. It is offered
+for layered RGB, grayscale and indexed images and is one undo step.
+The Recorder saves the angle, direction and background color.
+
+Image > Image Size… changes the pixel dimensions, the print size and the
+resolution together. Print width and height accept inches, centimeters,
+millimeters, points or picas; the resolution accepts pixels per inch or
+per centimeter. With Resample image on, the print size and resolution
+drive the pixel dimensions and the image is resampled with the chosen
+method. With it off, the pixels stay fixed and the print size and
+resolution move inversely. Constrain proportions keeps width and height
+in step. The whole change is one undo step. File > New… takes a
+resolution with its own unit and a width and height unit (pixels,
+inches, centimeters or millimeters), defaulting to 72 ppi. Image >
+Image Information… shows the resolution and the print size. Changing a
+unit converts the numbers. Image Size needs an ordinary layered image:
+CMYK, Lab and Multichannel documents keep the resolution they were
+created with. An older engine keeps the pixel-only Image Size sheet.
+
+Layer > Align moves the selected layers so the edges or centers of
+their visible pixels line up: Top Edges, Vertical Centers, Bottom
+Edges, Left Edges, Horizontal Centers or Right Edges. With a selection
+the layers align to the selection's edges, so one layer is enough;
+without one they align to the active layer, which stays put. Deselect
+any group containing the active layer before aligning to it. Layer >
+Distribute spaces three or more selected layers' edges or centers
+evenly between the outermost two. Position-locked layers refuse. Each
+command is one undo step.
 
 # Recorder
 
@@ -353,17 +626,29 @@ selection commands (All, None, Invert, Feather, Grow, Shrink, Border,
 Sharpen, Select Alpha) with their radius; Channel to Selection from
 the Channels palette, with its Replace/Add/Subtract/Intersect
 operation and the explicit source channel it was invoked on; image
-rotation and flipping; image scaling; canvas resizing with offset and
-fill color; image cropping; layer name, visibility, opacity and blend
-mode changes; affine and perspective layer transforms with their
-resampling method; newly applied Levels, Curves, Color Balance,
+rotation and flipping; image scaling with its resampling method;
+canvas resizing with offset and fill color; image cropping; layer name,
+visibility, opacity and blend mode changes; affine and perspective
+layer transforms with their resampling method; newly applied Levels, Curves, Color Balance,
 Hue/Saturation and Brightness/Contrast adjustments with their complete settings;
-and complete Pencil, Eraser and Paintbrush strokes on
-ordinary pixel layers. A stroke keeps the settings used when it was
-drawn. Replay checks that the required brush and its supported paint
-dynamics still match the recording; unsupported brushes or dynamics
-cannot be recorded. To Selection from the Quick Mask channel still
-applies the live edit but records a failed row.
+newly applied Gaussian Blur and Unsharp Mask filters with their complete
+settings; newly applied Replace Color adjustments with their fuzziness,
+samples and corrections; a Move Layer offset from a Move-tool drag or an arrow-key nudge;
+Duplicate Layer and Delete Layer with one selected layer; Merge Visible;
+Add Layer Mask; Select Similar; Select > Color Range with its mode,
+fuzziness, Invert and samples; and complete Pencil, Eraser, Paintbrush and
+Sponge strokes on ordinary pixel layers. A stroke keeps the settings used when it was
+drawn, including accepted tablet rotation and tangential pressure. Replay
+checks that the required brush and its supported paint dynamics still match
+the recording; unsupported brushes or dynamics
+cannot be recorded. Eraser recordings retain the selected background color,
+including when the target layer is opaque. Sponge replay also checks the direction
+and whether the target layer has alpha. Older engines may be unable to use the
+selected Eraser background or record opaque Eraser, Sponge or tablet strokes.
+To Selection from the Quick Mask channel still
+applies the live edit but records a failed row. Other filters, and changes
+to an existing filter effect, also apply live but record a failed row, so
+Replay refuses the incomplete recording.
 
 In CMYK and Multichannel images, Recorder captures complete Brush and Pencil
 gestures on the selected ink channel. Save and Load retain the accepted color,
@@ -386,11 +671,18 @@ Invert Selection are also recordable. These root-mask commands require a Lab
 destination but do not depend on its selected axis.
 
 Not every edit is recorded: other layer changes, other effects and file
-operations stay outside the capture. Editing an existing adjustment effect or
-applying a recorded adjustment to a mask/channel adds an explicit unsupported row;
-the live edit still works. A live recording belongs to one
-open image; to reuse a saved recording in another image, load it
-there.
+operations stay outside the capture. The reparenting Move Layer command is
+named Reorder Layer in its failed row. Duplicate Layer and Delete Layer
+with two or more selected layers also keep a failed row. While a recording
+runs, such an edit
+still adds one explicit unsupported row that names it, so the recording
+never looks complete while leaving an edit out, and Replay refuses it. An
+edit refused before it starts, a preview and its Cancel, a cancelled file
+import, a target pick, a view change, a save, an export and a read add no
+row, and Replay adds no row of its own. A plug-in keeps its row even when
+you cancel it, because it may already have changed the image. A live
+recording belongs to one open image; to reuse a saved recording in another
+image, load it there.
 
 Save Recording… writes a .glimsrecording file with the commands,
 their settings, outcomes and original target descriptions. The file
@@ -454,6 +746,22 @@ are on: on a Retina display the image looks smaller in points than on
 a standard display, but every image pixel is shown crisply, one to
 one. Use Fit Image for an overview and Actual Pixels when the exact
 pixels matter.
+
+The rulers label in the unit chosen in View > Ruler Units or from a
+ruler's own menu (right-click or Control-click). Inches, centimeters,
+millimeters, points and picas follow the image's resolution, across on
+the top ruler and down on the side one; Percent is of the image's
+width or height. In a rotated view the rulers measure the rotated
+image's bounds. Drag out of a ruler to add a guide. View > Clear
+Guides removes all guides as one undo step; Lock Guides turns it off.
+
+Image > Histogram… shows the tonal distribution of the active layer,
+mask or channel, limited to the selection when there is one. Choose a
+channel from the popup; Mean, Std Dev, Median and Pixels describe it,
+and pointing at the histogram shows that level's Count and the
+Percentile of pixels at or below it. Levels run from 0 to 255. Like
+GIMP's Histogram, it describes one layer rather than the merged image,
+and it changes nothing.
 
 # Preferences
 
@@ -526,9 +834,10 @@ Keys on the canvas (the canvas must have focus):
     W    Wand / Select by Color  R    Smudge / Blur / Sharpen
     G    Gradient / Paint Bucket O    Dodge / Burn / Sponge
     C    Crop                    E    Eraser
-    L    Lasso                   I    Eyedropper
+    L    Lasso / Polygon Lasso   I    Eyedropper
     T    Text                    P    Path
     H    Hand                    Z    Zoom
+    N    Line
 
   Shift with a letter  cycle through the grouped tools
 
@@ -566,7 +875,9 @@ The mouse:
                          Perspective in Tool Options or Layer > Transform;
                          Shift snaps rotation to 15-degree steps.
   Crop tool:             drag a rectangle, Return applies it,
-                         Escape cancels it.
+                         Escape cancels it; Fixed Target Size in Tool
+                         Options resamples the crop to a set size and
+                         resolution.
   Layers palette:        click a row to target it, drag to reorder or
                          move into a group, click into a name to edit
                          it, click the checkbox to show or hide the

@@ -108,7 +108,7 @@ enum EngineSmokeTest {
     }
 
     static func run() -> Int32 {
-        if ["multichannel", "cmyk", "cmyk-import", "ink-edits", "ink-levels", "ink-curves", "lab-curves", "lab-levels", "recorder-lab", "lab-ui", "lab-brush-ui", "lab-selections-ui", "lab-copy", "lab-recovery", "layered-lab-readonly", "layered-lab-properties", "recorder-ink-bindings"].contains(ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] ?? ""), !NSApp.isRunning {
+        if ["psd-composite", "duotone-export", "duotone-preservation", "bitmap-diffusion", "bitmap-threshold", "bitmap-psd", "multichannel", "cmyk", "cmyk-import", "ink-edits", "ink-levels", "ink-curves", "lab-curves", "lab-levels", "recorder-lab", "lab-ui", "lab-brush-ui", "lab-selections-ui", "lab-copy", "lab-recovery", "layered-lab-readonly", "layered-lab-properties", "recorder-ink-bindings"].contains(ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] ?? ""), !NSApp.isRunning {
             return EngineSmokeTestHost.run()
         }
         if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "close-all-documents", !NSApp.isRunning {
@@ -136,6 +136,10 @@ enum EngineSmokeTest {
         // in place before the engine's first plug-in query.
         if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "linked-close",
            !installLinkedCloseSlowLoader(work: work) {
+            return 2
+        }
+        if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-gaps",
+           !installRecorderGapPlugIn(work: work) {
             return 2
         }
 
@@ -168,6 +172,36 @@ enum EngineSmokeTest {
         defer { session.stop() }
 
         do {
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "psd-composite" {
+                try exercisePsdComposite(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Photoshop composite)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "duotone-export" {
+                try exerciseDuotoneExport(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Duotone export)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "duotone-preservation" {
+                try exerciseDuotonePreservation(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Duotone preservation)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "bitmap-diffusion" {
+                try exerciseBitmapDiffusion(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Bitmap diffusion)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "bitmap-threshold" {
+                try exerciseBitmapThreshold(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Bitmap threshold)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "bitmap-psd" {
+                try exerciseBitmapPSD(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Bitmap PSD)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "layered-lab-readonly" {
                 try exerciseLayeredLabReadOnly(session: session, work: work, documents: documents)
                 print(failures == 0 ? "PASSED (layered Lab read-only)" : "FAILED: \(failures) failure(s)")
@@ -293,7 +327,7 @@ enum EngineSmokeTest {
                 print(failures == 0 ? "PASSED (ink edits)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
             }
-            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "legacy-revert-load" {
+            if ["legacy-revert-load", "ordinary-revert-open"].contains(ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] ?? "") {
                 try exerciseRevert(session, work: work, documents: documents)
                 print(failures == 0 ? "PASSED (legacy Revert load)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
@@ -396,6 +430,11 @@ enum EngineSmokeTest {
                 print(failures == 0 ? "PASSED (Brightness/Contrast recorder)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
             }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-blur-filters" {
+                try exerciseRecorderBlurFilters(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (blur filter recorder)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-install" {
                 try exerciseRecorderInstall(session, documents: documents)
                 print(failures == 0 ? "PASSED (recorder install)" : "FAILED: \(failures) failure(s)")
@@ -464,6 +503,26 @@ enum EngineSmokeTest {
                 print(failures == 0 ? "PASSED (Close All)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
             }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "info-palette" {
+                try exerciseInfoPalette(session, documents: documents)
+                print(failures == 0 ? "PASSED (info palette)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "navigator" {
+                try exerciseNavigator(session, documents: documents)
+                print(failures == 0 ? "PASSED (navigator)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "swatches" {
+                try exerciseSwatches(session, documents: documents)
+                print(failures == 0 ? "PASSED (Swatches)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "color-palette" {
+                try exerciseColorPalette(session, documents: documents)
+                print(failures == 0 ? "PASSED (Color palette)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-palette" {
                 try exerciseRecorderPalette(session, documents: documents)
                 print(failures == 0 ? "PASSED (recorder palette)" : "FAILED: \(failures) failure(s)")
@@ -528,6 +587,38 @@ enum EngineSmokeTest {
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "native-guides" {
                 try exerciseGuideCache(session, documents: documents)
                 print(failures == 0 ? "PASSED (native guides)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "eraser-background" {
+                try exerciseEraserBackground(session, documents: documents)
+                print(failures == 0 ? "PASSED (eraser-background)" : "FAILED: \(failures) failures")
+                return failures == 0 ? 0 : 1
+            }
+            if let smokeCase = ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"],
+               smokeCase == "recorder-opaque-eraser-ui" || smokeCase == "recorder-opaque-eraser-tablet-ui" {
+                try exerciseRecorderOpaqueEraserUI(session, documents: documents)
+                print(failures == 0 ? "PASSED (\(smokeCase))" : "FAILED: \(failures) failures")
+                return failures == 0 ? 0 : 1
+            }
+            if let smokeCase = ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"],
+               smokeCase == "recorder-opaque-brush-ui" || smokeCase == "recorder-opaque-brush-tablet-ui" {
+                try exerciseRecorderOpaqueBrushUI(session, documents: documents)
+                print(failures == 0 ? "PASSED (\(smokeCase))" : "FAILED: \(failures) failures")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-tablet-stroke" {
+                try exerciseRecorderTabletStroke(session, documents: documents)
+                print(failures == 0 ? "PASSED (recorder-tablet-stroke)" : "FAILED: \(failures) failures")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-sponge-ui" {
+                try exerciseRecorderSpongeUI(session, documents: documents)
+                print(failures == 0 ? "PASSED (recorder-sponge-ui)" : "FAILED: \(failures) failures")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-sponge-opaque-ui" {
+                try exerciseRecorderSpongeUI(session, documents: documents)
+                print(failures == 0 ? "PASSED (recorder-sponge-opaque-ui)" : "FAILED: \(failures) failures")
                 return failures == 0 ? 0 : 1
             }
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "sponge-tools" {
@@ -735,6 +826,11 @@ enum EngineSmokeTest {
                 print(failures == 0 ? "PASSED (export options)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
             }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "export-formats" {
+                try exerciseExportFormats(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (export-formats)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "region-anchor" {
                 try exerciseSelectionAnchor(session, documents: documents, regionOnly: true)
                 print(failures == 0 ? "PASSED (Region anchor)" : "FAILED: \(failures) failure(s)")
@@ -748,6 +844,152 @@ enum EngineSmokeTest {
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "selection-anchor" {
                 try exerciseSelectionAnchor(session, documents: documents)
                 print(failures == 0 ? "PASSED (selection anchor)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "tool-modifiers" {
+                try exerciseToolModifiers(session, documents: documents)
+                print(failures == 0 ? "PASSED (Tool Modifiers)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "paint-options" {
+                try exercisePaintOptions(session, documents: documents)
+                print(failures == 0 ? "PASSED (Paint Options)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "clone-pattern" {
+                try exerciseClonePattern(session, documents: documents)
+                print(failures == 0 ? "PASSED (Clone Pattern)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "clone-alignment" {
+                try exerciseCloneAlignment(session, documents: documents)
+                print(failures == 0 ? "PASSED (Clone Alignment)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "palette-controls" {
+                try exercisePaletteControls(session, documents: documents)
+                print(failures == 0 ? "PASSED (palette controls)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "channel-transform" {
+                try exerciseChannelTransform(session, documents: documents)
+                print(failures == 0 ? "PASSED (Channel Transform)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "line" {
+                try exerciseLine(session, documents: documents)
+                print(failures == 0 ? "PASSED (Line)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-gaps" {
+                try exerciseRecorderGaps(session, work: work, documents: documents)
+                try exerciseRecorderGapPlugIns(session, documents: documents)
+                print(failures == 0 ? "PASSED (Recorder gaps)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "polygon-lasso" {
+                try exercisePolygonLasso(session, documents: documents)
+                print(failures == 0 ? "PASSED (Polygon Lasso)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "align-layers" {
+                try exerciseAlignLayers(session, documents: documents)
+                print(failures == 0 ? "PASSED (Align Layers)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "smooth-selection" {
+                try exerciseSmoothSelection(session, documents: documents)
+                print(failures == 0 ? "PASSED (Smooth Selection)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "everyday-adjustments" {
+                try exerciseEverydayAdjustments(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Everyday Adjustments)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "rotate-arbitrary" {
+                try exerciseRotateArbitrary(session, documents: documents)
+                print(failures == 0 ? "PASSED (Rotate Arbitrary)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "image-resolution" {
+                try exerciseImageResolution(session, documents: documents)
+                print(failures == 0 ? "PASSED (Image Resolution)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "crop-target" {
+                try exerciseCropTarget(session, documents: documents)
+                print(failures == 0 ? "PASSED (Crop Target)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "matting" {
+                try exerciseMatting(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Matting)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "variations" {
+                try exerciseVariations(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Variations)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "color-range" {
+                try exerciseColorRange(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Color Range)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "blend-image" {
+                try exerciseBlendImage(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Blend With Image)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "clipping-groups" {
+                try exerciseClipping(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Clipping Groups)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "replace-color" {
+                try exerciseReplaceColor(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Replace Color)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "cmyk-copy" {
+                try exerciseCmykCopy(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (CMYK Copy)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "trap" {
+                try exerciseTrap(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Trap)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "purge" {
+                try exercisePurge(session, documents: documents)
+                print(failures == 0 ? "PASSED (Purge)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "recorder-layer-edits" {
+                try exerciseRecorderLayerEdits(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (Recorder Layer Edits)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "image-duplicate" {
+                try exerciseImageDuplicate(session, documents: documents)
+                print(failures == 0 ? "PASSED (Image Duplicate)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "new-image-contents" {
+                try exerciseNewImageContents(session, documents: documents)
+                print(failures == 0 ? "PASSED (New Image contents)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "fade" {
+                try exerciseFade(session, documents: documents)
+                print(failures == 0 ? "PASSED (Fade)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "last-filter" {
+                try exerciseLastFilter(session, documents: documents)
+                print(failures == 0 ? "PASSED (Last Filter)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
             }
             if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "selection-drag" {
@@ -1035,6 +1277,11 @@ enum EngineSmokeTest {
                 print(failures == 0 ? "PASSED (palette keyboard focus)" : "FAILED: \(failures) failure(s)")
                 return failures == 0 ? 0 : 1
             }
+            if ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "guides-ruler-units" {
+                try exerciseGuidesRulerUnits(session, work: work, documents: documents)
+                print(failures == 0 ? "PASSED (guides and ruler units)" : "FAILED: \(failures) failure(s)")
+                return failures == 0 ? 0 : 1
+            }
             if let selected = ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] {
                 check(false, "unknown engine smoke case: \(selected)")
 
@@ -1074,6 +1321,7 @@ enum EngineSmokeTest {
             try exerciseGuidesControls(session, work: work, documents: documents)
             try exerciseGridControls(session, work: work, documents: documents)
             try exercisePixelRulers(session, work: work, documents: documents)
+            try exerciseGuidesRulerUnits(session, work: work, documents: documents)
             try exerciseGuideDragging(session, work: work, documents: documents)
             try exerciseToolPresetControls(session, work: work, documents: documents)
             try exerciseBrushPaletteSync(session, documents: documents)
@@ -1118,8 +1366,36 @@ enum EngineSmokeTest {
             try exerciseLevels(session, work: work, documents: documents)
             try exerciseHueSaturation(session, work: work, documents: documents)
             try exerciseSelectionDrag(session, documents: documents)
+            try exercisePolygonLasso(session, documents: documents)
+            try exerciseLine(session, documents: documents)
+            try exerciseNewImageContents(session, documents: documents)
+            try exerciseImageDuplicate(session, documents: documents)
+            try exerciseExportFormats(session, work: work, documents: documents)
+            try exerciseRotateArbitrary(session, documents: documents)
+            try exerciseImageResolution(session, documents: documents)
+            try exerciseCropTarget(session, documents: documents)
+            try exerciseMatting(session, work: work, documents: documents)
+            try exerciseVariations(session, work: work, documents: documents)
+            try exerciseColorRange(session, work: work, documents: documents)
+            try exerciseBlendImage(session, work: work, documents: documents)
+            try exerciseClipping(session, work: work, documents: documents)
+            try exerciseReplaceColor(session, work: work, documents: documents)
+            try exerciseCmykCopy(session, work: work, documents: documents)
+            try exerciseTrap(session, work: work, documents: documents)
+            try exercisePurge(session, documents: documents)
+            try exerciseAlignLayers(session, documents: documents)
+            try exerciseSmoothSelection(session, documents: documents)
+            try exerciseCloneAlignment(session, documents: documents)
+            try exercisePaintOptions(session, documents: documents)
+            try exerciseClonePattern(session, documents: documents)
+            try exerciseToolModifiers(session, documents: documents)
+            try exerciseEverydayAdjustments(session, work: work, documents: documents)
+            // Older adapters lack slots 250/251; the dedicated case requires them.
+            if session.supportsChannelTransform { try exerciseChannelTransform(session, documents: documents) }
             try exerciseImageAdjust(session, work: work, documents: documents)
             try exerciseExposureAdjust(session, work: work, documents: documents)
+            try exerciseFade(session, documents: documents)
+            try exerciseLastFilter(session, documents: documents)
             try exerciseSnapping(session, work: work, documents: documents)
             try exerciseFloatingMove(session, work: work, documents: documents)
             try exerciseProjectiveTransform(session)
@@ -1131,10 +1407,15 @@ enum EngineSmokeTest {
             try exerciseIndexedControls(session, work: work, documents: documents)
 
             try exerciseCanvasOverlays(session, documents: documents)
+            try exerciseNavigator(session, documents: documents)
+            try exerciseSwatches(session, documents: documents)
+            try exerciseColorPalette(session, documents: documents)
             try exercisePendingEditScope(session, documents: documents)
             try exerciseHistoryAndSnapshots(session, work: work, documents: documents)
             try exerciseRecorderCapture(session, documents: documents)
+            try exerciseRecorderGaps(session, work: work, documents: documents)
             try exerciseRecorderReplay(session, work: work, documents: documents)
+            try exerciseRecorderLayerEdits(session, work: work, documents: documents)
             try exerciseRecorderChannelSelection(session, work: work, documents: documents)
             try exerciseRecorderPalette(session, documents: documents)
             try exercisePlugInCommands(session, documents: documents)
@@ -3464,6 +3745,8 @@ enum EngineSmokeTest {
         wait { saved && document.pendingWork == 0 }
         check(saved && document.fileState.nativeURL == native && !document.hasUnsavedChanges,
               "saving queued input sets the native file and clears unsaved changes")
+        check(controller.canvas.accessibilityLabel() == "drawing.xcf",
+              "saving under a new name updates the canvas accessibility label")
         let reopened = try session.openImage(path: native.path)
         check((pixel(session, reopened, x: 20, y: 20)?[0] ?? 255) < 128,
               "the saved XCF includes the last queued stroke")
@@ -3640,7 +3923,9 @@ enum EngineSmokeTest {
     /// list, so this drives a real AppController.
     private static func exerciseRevert(_ session: EngineSession, work: URL,
                                        documents: DocumentList) throws {
-        let app = AppController()
+        let checkReopen = ProcessInfo.processInfo.environment["GLIMS_SMOKE_CASE"] == "ordinary-revert-open"
+        let app = checkReopen ? AppController(session: session) : AppController()
+        if checkReopen { NSApp.activate(ignoringOtherApps: true); spin(0.2) }
         let directory = work.appendingPathComponent("revert")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let native = directory.appendingPathComponent("keep.xcf")
@@ -3682,6 +3967,26 @@ enum EngineSmokeTest {
                                          name: native.lastPathComponent, openedFrom: native)
         track(document)
         guard let controller = app.documents.last else { throw NoWindow() }
+        if checkReopen {
+            guard let load = controller.revertHandler else { throw NoWindow() }
+            controller.revertHandler = { source, completion in
+                load(source) { result in
+                    if case .success(let replacement) = result {
+                        NSApp.activate(ignoringOtherApps: true)
+                        replacement.window?.makeKeyAndOrderFront(nil)
+                        check(replacement.window?.isVisible == true, "replacement window is visible before reopening")
+                        check(controller.closeStarted, "discarded window has started closing")
+                        check(app.documents.contains(where: { $0 === controller }),
+                              "discarded controller is still draining")
+                        check(controller.window?.isVisible == false, "discarded window is hidden before reopening")
+                        app.application(NSApp, open: [native])
+                        check(controller.window?.isVisible == false && replacement.window?.isVisible == true,
+                              "opening a reverted file does not reopen the discarded window")
+                    }
+                    completion(result)
+                }
+            }
+        }
         controller.zoom(to: 150)
         let window = try XCTUnwrapWindow(controller)
         let frame = window.frame
@@ -4416,7 +4721,7 @@ enum EngineSmokeTest {
     /// refusals they cause, a queued creation losing to a later user
     /// pick, and the filter preview gating layer changes.
     private static func exercisePreferences(_ session: EngineSession, documents: DocumentList) throws {
-        let suite = "ch.lkmc.Glims.smoke.preferences.\(UUID().uuidString)"
+        let suite = ScratchDefaults.suiteName("smoke-preferences")
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = EditorPreferences(defaults: defaults)
@@ -5919,6 +6224,12 @@ enum EngineSmokeTest {
         settle()
         check((pixel(session, image, x: 10, y: 5)?[0] ?? 255) < 60, "the gradient tool draws on the selected background")
 
+        exerciseMergeVisible(document, controller: controller, session: session, image: image)
+        exerciseLayerVia(document, controller: controller, session: session, image: image)
+        exerciseHistogram(document, controller: controller, session: session, image: image)
+        exerciseSelectSimilar(document, controller: controller, session: session, image: image)
+        exerciseRankFilters(document, controller: controller, session: session, image: image)
+
         controller.mergeDown(nil)
         settle()
         controller.flattenImage(nil)
@@ -5944,10 +6255,68 @@ enum EngineSmokeTest {
         document.scale(toWidth: 100, height: 150)
         settle()
         check(document.info.width == 100 && controller.canvas.frame.width == 100 * canvas.scale, "Image Size scales the image and the canvas")
+        if session.supportsScaleInterpolation {
+            let source = try session.copyPixels(image, merged: true)
+            try document.startRecording()
+            document.scale(toWidth: 200, height: 300, interpolation: .none)
+            settle()
+            try document.stopRecording()
+            let deadline = Date().addingTimeInterval(10)
+            while document.recorder.pendingCount > 0 && Date() < deadline { settle() }
+            // Nearest Neighbor at exactly 2× repeats every source pixel as a
+            // 2 × 2 block; the varied source makes any blending visible.
+            let doubled = try session.copyPixels(image, merged: true)
+            var exact = doubled.width == 2 * source.width && doubled.height == 2 * source.height
+            var distinct = Set<[UInt8]>()
+            for y in 0..<source.height where exact {
+                for x in 0..<source.width {
+                    let from = (y * source.width + x) * 4
+                    let value = [UInt8](source.pixels[from..<from + 4])
+                    distinct.insert(value)
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let to = ((2 * y + dy) * doubled.width + 2 * x + dx) * 4
+                        if [UInt8](doubled.pixels[to..<to + 4]) != value { exact = false }
+                    }
+                }
+            }
+            check(document.info.width == 200 && document.info.height == 300 && distinct.count > 1 && exact,
+                  "Image Size with Nearest Neighbor repeats each of \(distinct.count) distinct source pixels exactly")
+            if case .success(.scaleWithInterpolation(200, 300, .none))? = document.recorder.records.last?.resolution {
+                check(true, "Image Size records its resampling method")
+            } else {
+                check(false, "Image Size records its resampling method (\(String(describing: document.recorder.records.last?.resolution)))")
+            }
+            document.undo()
+            settle()
+            check(document.info.width == 100 && document.info.height == 150, "undo restores the resampled Image Size")
+        } else {
+            var refused = false
+            do { try session.scaleImage(image, width: 200, height: 300, interpolation: .none) }
+            catch { refused = true }
+            check(refused && document.info.width == 100, "an older adapter refuses an explicit resampling method")
+        }
         document.resizeCanvas(width: 140, height: 190, offset: CGPoint(x: 20, y: 20), fill: .blue)
         settle()
         check(document.info.width == 140 && pixel(session, image, x: 2, y: 2)?.prefix(3) == [0, 0, 255],
               "Canvas Size grows the canvas with the background color")
+        // A distinct background shows exactly which edges the anchored resize
+        // added; a dropped or mirrored offset would expose blue there instead.
+        let samples = [(0, 0), (70, 95), (139, 189)].map { pixel(session, image, x: $0.0, y: $0.1) }
+        let savedBackground = ToolState.shared.background
+        ToolState.shared.background = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+        controller.resizeCanvas(width: 160, height: 200, anchor: .bottomRight)
+        settle()
+        ToolState.shared.background = savedBackground
+        let addedEdges = [(0, 0), (19, 100), (100, 9)].map { pixel(session, image, x: $0.0, y: $0.1)?.prefix(3) }
+        let moved = [(20, 10), (90, 105), (159, 199)].map { pixel(session, image, x: $0.0, y: $0.1) }
+        check(document.info.width == 160 && document.info.height == 200 && samples.allSatisfy { $0 != nil } &&
+                addedEdges.allSatisfy { $0 == [0, 255, 0] } && moved == samples,
+              "Canvas Size anchored at the bottom right adds the left and top edges and keeps every pixel")
+        document.undo()
+        settle()
+        check(document.info.width == 140 && document.info.height == 190 &&
+                [(0, 0), (70, 95), (139, 189)].map { pixel(session, image, x: $0.0, y: $0.1) } == samples,
+              "undo restores the anchored Canvas Size and its pixels")
         controller.flipLayerHorizontally(nil)
         settle()
         check(document.undoInfo.nextUndo.isEmpty == false, "Layer ▸ Transform ▸ Flip Horizontal is an undo step (\(document.undoInfo.nextUndo))")
@@ -6001,8 +6370,25 @@ enum EngineSmokeTest {
         check(strokeItem.map { paths.validateMenuItem($0) } == false, "its menu disables Stroke Path without a path")
 
         // A pending transform whose layer an undo moved is not applied with
-        // the old box: Return refuses it.
+        // the old box: Return refuses it, both before the document reloads
+        // that undo and after.
         if let window = controller.window {
+            // The reload can wait for the transform preview's render, so one
+            // turn of the run loop does not show that it has landed.
+            func drain(_ what: String) {
+                let deadline = Date().addingTimeInterval(15)
+                while document.pendingWork > 0 && Date() < deadline { spin(0.02) }
+                check(document.pendingWork == 0, "\(what) drains")
+            }
+            func pressReturn() {
+                guard let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                                   charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else {
+                    check(false, "a Return key event can be made")
+                    return
+                }
+                controller.canvas.keyDown(with: enter)
+            }
             func send(_ type: NSEvent.EventType, _ point: CGPoint) {
                 guard let event = NSEvent.mouseEvent(
                     with: type, location: controller.canvas.convert(CGPoint(x: point.x * controller.canvas.scale,
@@ -6015,26 +6401,47 @@ enum EngineSmokeTest {
                 default: controller.canvas.mouseUp(with: event)
                 }
             }
-            document.moveActiveLayer(by: CGSize(width: 10, height: 5))
-            settle()
+            drain("the layer commands before the move")
+            let target = document.activeLayer
+            func engineBox() throws -> CGRect? { try session.layers(image).first { $0.id == target }?.bounds }
+            let original = try engineBox()
+            let originalSteps = try session.undoInfo(image).undoCount
             let toolBefore = ToolState.shared.current
-            ToolState.shared.select(.transform)
-            send(.leftMouseDown, CGPoint(x: 60, y: 40))
-            send(.leftMouseDragged, CGPoint(x: 70, y: 40))
-            send(.leftMouseUp, CGPoint(x: 70, y: 40))
-            document.undo()
-            settle()
-            let undone = document.layers.first { $0.id == document.activeLayer }?.bounds
-            let steps = document.undoInfo.undoCount
-            if let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                                            windowNumber: window.windowNumber, context: nil, characters: "\r",
-                                            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) {
-                controller.canvas.keyDown(with: enter)
+            let tools = controller.canvas.tools
+            for reloaded in [false, true] {
+                let when = reloaded ? "after" : "before"
+                document.moveActiveLayer(by: CGSize(width: 10, height: 5))
+                drain("the move")
+                check(try engineBox() != original, "the move changes the layer's box")
+                ToolState.shared.select(.transform)
+                send(.leftMouseDown, CGPoint(x: 60, y: 40))
+                send(.leftMouseDragged, CGPoint(x: 70, y: 40))
+                send(.leftMouseUp, CGPoint(x: 70, y: 40))
+                check(tools.transformIsApplicable, "a transform of the moved layer waits for Return")
+                document.undo()
+                // The engine has undone and the main thread has not yet run,
+                // so the document still holds the moved box and no target.
+                document.inputQueue.sync {}
+                check(try engineBox() == original && document.targetCommandIsPending,
+                      "Return can come between an undo and its reload")
+                if reloaded {
+                    drain("the undo and its reload")
+                    check(tools.transformSession != nil && document.undoInfo.undoCount == originalSteps
+                            && document.layers.first { $0.id == target }?.bounds == original,
+                          "the document shows the undone layer under the waiting transform")
+                }
+                pressReturn()
+                // The document and the engine refuse the old box too. Only
+                // the canvas's own refusal says this and sends no transform.
+                check(!tools.transformCommitIsPending && tools.transformSession == nil
+                        && controller.statusBar.message == "The layer changed, so the transform was not applied.",
+                      "Return \(when) an undo's reload discards the stale transform")
+                drain("Return \(when) the reload")
+                check(try document.undoInfo.undoCount == originalSteps
+                        && document.layers.first { $0.id == target }?.bounds == original
+                        && engineBox() == original && session.undoInfo(image).undoCount == originalSteps,
+                      "a transform whose layer an undo changed is not applied, Return \(when) the reload")
             }
-            settle()
-            check(document.undoInfo.undoCount == steps
-                    && document.layers.first { $0.id == document.activeLayer }?.bounds == undone,
-                  "a transform whose layer an undo changed is not applied")
             ToolState.shared.select(toolBefore)
         }
 
@@ -7450,7 +7857,9 @@ enum EngineSmokeTest {
         check(first != nil && first != second, "the image changed (\(first ?? []) vs \(second ?? []))")
         check(documents.progressEvents.count > progressBefore && documents.progressEvents.last == .some(nil),
               "progress events reached the app and ended (\(documents.progressEvents.count - progressBefore))")
-        check(PlugInCommands.last?.name == checkerboard.name &&
+        let lastIsCheckerboard = { if case .plugIn(let p)? = FilterCommands.last { return p.name == checkerboard.name }
+                                   return false }()
+        check(lastIsCheckerboard &&
               submenu(["Filter", MainMenu.recentlyUsedTitle])?.items.first?.title == checkerboard.label,
               "Last Filter and Recently Used remember the command")
         controller.window?.orderOut(nil)
@@ -9148,7 +9557,7 @@ enum EngineSmokeTest {
     }
 
     private static func exerciseBrushChooserSelection(_ session: EngineSession, documents: DocumentList) throws {
-        let suite = "ch.lkmc.Glims.smoke.brushchooser.\(UUID().uuidString)"
+        let suite = ScratchDefaults.suiteName("smoke-brushchooser")
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = BrushSelectionStore(defaults: defaults)
@@ -9274,7 +9683,7 @@ enum EngineSmokeTest {
     }
 
     private static func exerciseBrushChooserPresentation(_ session: EngineSession, documents: DocumentList) throws {
-        let suite = "ch.lkmc.Glims.smoke.brush-presentation.\(UUID().uuidString)"
+        let suite = ScratchDefaults.suiteName("smoke-brush-presentation")
         let defaults = UserDefaults(suiteName: suite)!
         let state = ToolState.shared
         let previousStore = state.brushStore
@@ -11580,7 +11989,7 @@ enum EngineSmokeTest {
     /// search and lazy previews, missing-identity reporting, close/retarget
     /// invalidation, and the queued resource gradient with undo.
     private static func exerciseGradientChooser(_ session: EngineSession, documents: DocumentList) throws {
-        let suite = "ch.lkmc.Glims.smoke.gradientchooser.\(UUID().uuidString)"
+        let suite = ScratchDefaults.suiteName("smoke-gradientchooser")
         let defaults = UserDefaults(suiteName: suite)!
         let store = GradientToolStore(defaults: defaults)
         let state = ToolState.shared
@@ -11811,4 +12220,445 @@ enum EngineSmokeTest {
 final class DocumentList {
     var items: [ImageDocument] = []
     var progressEvents: [EngineSession.Progress?] = []
+}
+
+extension EngineSmokeTest {
+    /// Layer ▸ Merge Visible: a hidden layer survives, the visible ones become
+    /// one layer without changing the composite, and one Undo restores them.
+    /// Adapters without slot 235 keep the command disabled.
+    @MainActor
+    static func exerciseMergeVisible(_ document: ImageDocument, controller: DocumentWindowController,
+                                     session: EngineSession, image: Int32) {
+        func settle() {
+            document.inputQueue.sync {}
+            spin()
+            let deadline = Date().addingTimeInterval(10)
+            while (document.pendingWork > 0 || EngineActivity.shared.isBusy) && Date() < deadline { spin() }
+        }
+        let item = NSMenuItem(title: "Merge Visible",
+                              action: #selector(DocumentWindowController.mergeVisible(_:)), keyEquivalent: "")
+        guard session.supportsMergeVisible else {
+            check(!controller.validateMenuItem(item), "an older adapter keeps Merge Visible disabled")
+            return
+        }
+
+        let existing = Set(document.layers.map(\.id))
+        document.layerCommand(.new)
+        settle()
+        guard let hidden = document.layers.first(where: { !existing.contains($0.id) })?.id else {
+            return check(false, "New Layer adds a layer for Merge Visible")
+        }
+        document.changeLayer(hidden, EngineSession.LayerChange(isVisible: false))
+        settle()
+        let before = document.layers.count
+        let visible = document.visibleTopLevelLayerCount
+        let composite = pixel(session, image, x: 10, y: 5)
+        check(visible >= 2 && controller.validateMenuItem(item),
+              "Merge Visible is enabled with \(visible) visible top-level layers")
+
+        controller.mergeVisible(nil)
+        settle()
+        check(document.layers.count == before - visible + 1 && document.visibleTopLevelLayerCount == 1
+                && document.layers.contains { $0.id == hidden && !$0.isVisible }
+                && document.layers.first(where: \.isVisible)?.isSelected == true,
+              "Merge Visible merges the \(visible) visible layers into one selected layer and keeps the hidden one (\(document.layers.count) of \(before))")
+        check(composite != nil && pixel(session, image, x: 10, y: 5) == composite,
+              "Merge Visible keeps the composite (\(String(describing: composite)))")
+        check(!controller.validateMenuItem(item), "Merge Visible disables with one visible layer")
+
+        document.undo()
+        settle()
+        check(document.layers.count == before && document.visibleTopLevelLayerCount == visible,
+              "one Undo restores the layers Merge Visible combined")
+        document.undo()
+        document.undo()
+        settle()
+        check(document.layers.count == existing.count, "Undo removes the hidden helper layer")
+    }
+}
+
+extension EngineSmokeTest {
+    /// Layer ▸ Layer via Copy / Layer via Cut through the menu commands:
+    /// enabled only with a selection on a layer, one new layer above the
+    /// source named after the command, the selection cleared, the
+    /// composite unchanged, and one Undo each.
+    @MainActor
+    static func exerciseLayerVia(_ document: ImageDocument, controller: DocumentWindowController,
+                                 session: EngineSession, image: Int32) {
+        func settle() {
+            document.inputQueue.sync {}
+            spin()
+            let deadline = Date().addingTimeInterval(10)
+            while (document.pendingWork > 0 || EngineActivity.shared.isBusy) && Date() < deadline { spin() }
+        }
+        let copyItem = NSMenuItem(title: "Layer via Copy",
+                                  action: #selector(DocumentWindowController.layerViaCopy(_:)), keyEquivalent: "")
+        let cutItem = NSMenuItem(title: "Layer via Cut",
+                                 action: #selector(DocumentWindowController.layerViaCut(_:)), keyEquivalent: "")
+        guard session.supportsSelectionToNewLayer else {
+            check(!controller.validateMenuItem(copyItem) && !controller.validateMenuItem(cutItem),
+                  "an older adapter keeps Layer via Copy and Layer via Cut disabled")
+            return
+        }
+        guard let source = document.layers.last?.id else { return check(false, "Layer via has a source layer") }
+        document.selectLayer(source)
+        document.select(.none)
+        settle()
+        check(!controller.validateMenuItem(copyItem) && !controller.validateMenuItem(cutItem),
+              "Layer via Copy and Layer via Cut are disabled without a selection")
+
+        let existing = Set(document.layers.map(\.id))
+        let composite = pixel(session, image, x: 10, y: 5)
+        for (item, mode) in [(copyItem, EngineSession.FloatMode.copy), (cutItem, .move)] {
+            let title = ImageDocument.layerViaTitle(mode)
+            document.select(.rectangle(CGRect(x: 0, y: 0, width: 40, height: 20)), options: EngineSession.SelectOptions())
+            settle()
+            check(document.selectionBounds != nil && controller.validateMenuItem(item), "\(title) is enabled with a selection")
+            if mode == .copy { controller.layerViaCopy(nil) } else { controller.layerViaCut(nil) }
+            settle()
+            let added = document.layers.filter { !existing.contains($0.id) }
+            let sourceIndex = document.layers.firstIndex { $0.id == source }
+            let addedIndex = added.first.flatMap { new in document.layers.firstIndex { $0.id == new.id } }
+            check(added.count == 1 && added[0].name.hasPrefix(title) && added[0].isVisible
+                    && addedIndex != nil && sourceIndex != nil && addedIndex! + 1 == sourceIndex!,
+                  "\(title) adds one layer named \(added.first?.name ?? "-") directly above its source")
+            check(document.selectionBounds == nil, "\(title) clears the selection")
+            check(composite != nil && pixel(session, image, x: 10, y: 5) == composite,
+                  "\(title) keeps the composite (\(String(describing: composite)))")
+            document.undo()
+            settle()
+            check(Set(document.layers.map(\.id)) == existing && document.selectionBounds != nil
+                    && pixel(session, image, x: 10, y: 5) == composite,
+                  "one Undo removes the \(title) layer and restores the selection")
+        }
+        document.select(.none)
+        settle()
+    }
+}
+
+extension EngineSmokeTest {
+    /// Image ▸ Histogram…: enabled for a layer, selection-weighted, read-only,
+    /// and presented as a sheet; an older adapter keeps it disabled.
+    static func exerciseHistogram(_ document: ImageDocument, controller: DocumentWindowController,
+                                  session: EngineSession, image: Int32) {
+        func settle() {
+            document.inputQueue.sync {}
+            spin()
+            let deadline = Date().addingTimeInterval(10)
+            while (document.pendingWork > 0 || EngineActivity.shared.isBusy) && Date() < deadline { spin() }
+        }
+        let item = NSMenuItem(title: "Histogram…", action: #selector(DocumentWindowController.showHistogram(_:)),
+                              keyEquivalent: "")
+        guard session.supportsDrawableHistogram else {
+            check(!controller.validateMenuItem(item) && document.histogramRefusal != nil,
+                  "an older adapter keeps Histogram disabled")
+            return
+        }
+        guard let source = document.layers.last?.id else { return check(false, "Histogram has a source layer") }
+        document.selectLayer(source)
+        document.select(.rectangle(CGRect(x: 0, y: 0, width: 40, height: 20)), options: EngineSession.SelectOptions())
+        settle()
+        check(controller.validateMenuItem(item), "Histogram is enabled for a selected layer (\(document.histogramRefusal ?? "-"))")
+        check(document.histogramSubject.hasSuffix(", within the selection"),
+              "the Histogram caption names the selection (\(document.histogramSubject))")
+        let undoBefore = try? session.undoInfo(image).undoCount
+        let layersBefore = document.layers
+        var result: Result<EngineSession.InputHistogram, Error>?
+        document.readHistogram { result = $0 }
+        let deadline = Date().addingTimeInterval(10)
+        while result == nil && Date() < deadline { spin() }
+        guard case .success(let histogram)? = result else {
+            return check(false, "the histogram reads (\(String(describing: result)))")
+        }
+        let alpha = histogram[.alpha].map { HistogramStatistics(bins: $0).pixels }
+        let value = histogram[.value].map { HistogramStatistics(bins: $0).pixels }
+        check(histogram.binCount > 0 && value != nil && abs((value ?? 0) - 800) < 0.5,
+              "the histogram counts the 40x20 selection of an opaque layer (\(String(describing: value)), alpha \(String(describing: alpha)))")
+        check((try? session.undoInfo(image).undoCount) == undoBefore && document.layers == layersBefore
+                && document.selectionBounds != nil,
+              "reading the histogram adds no undo step and keeps layers and selection")
+
+        let sheet = HistogramSheetController(histogram: histogram, subject: document.histogramSubject)
+        check(sheet.readout("pixels") == HistogramStatistics.formatCount(800) && sheet.readout("level") == "—",
+              "the Histogram sheet shows 800 pixels and no level until pointed (\(sheet.readout("pixels") ?? "-"))")
+        if let bins = histogram[sheet.selectedChannel], let last = bins.indices.last {
+            sheet.showProbe(last)
+            check(sheet.readout("percentile") == "100.0", "pointing at the last level reports the 100th percentile")
+        }
+
+        controller.showHistogram(nil)
+        let shown = Date().addingTimeInterval(10)
+        while controller.window?.attachedSheet == nil && Date() < shown { spin() }
+        check(controller.window?.attachedSheet != nil && !controller.validateMenuItem(item),
+              "Image > Histogram opens a sheet and stays disabled while it is up")
+        if let attached = controller.window?.attachedSheet {
+            controller.window?.endSheet(attached, returnCode: .alertFirstButtonReturn)
+            spin()
+        }
+        document.select(.none)
+        settle()
+    }
+
+    /// Filter ▸ Other ▸ Maximum… and Minimum… on the black-to-white
+    /// gradient background: the panel starts GEGL's median blur with
+    /// Photoshop's fixed rank settings, only the radius changes, and the
+    /// result spreads the lighter or darker neighbors as one undo step.
+    static func exerciseRankFilters(_ document: ImageDocument, controller: DocumentWindowController,
+                                    session: EngineSession, image: Int32) {
+        func settle() {
+            document.inputQueue.sync {}
+            spin()
+            let deadline = Date().addingTimeInterval(10)
+            while (document.pendingWork > 0 || EngineActivity.shared.isBusy) && Date() < deadline { spin() }
+        }
+        guard let source = document.layers.last?.id else { return check(false, "the rank filters have a source layer") }
+        document.selectLayer(source)
+        document.select(.none)
+        settle()
+        let x = 40, y = 5
+        guard let before = pixel(session, image, x: x, y: y)?[0] else { return check(false, "the gradient pixel reads") }
+        for rank in RankFilterPanel.Rank.allCases {
+            let item = NSMenuItem(title: "\(rank.title)…", action: rank == .maximum
+                                  ? #selector(DocumentWindowController.maximumFilter(_:))
+                                  : #selector(DocumentWindowController.minimumFilter(_:)), keyEquivalent: "")
+            check(controller.validateMenuItem(item), "\(rank.title) is enabled for a single layer")
+            if rank == .maximum { controller.maximumFilter(nil) } else { controller.minimumFilter(nil) }
+            let opened = Date().addingTimeInterval(10)
+            while !(controller.previewPanel is RankFilterPanel) && Date() < opened { spin() }
+            settle()
+            guard let panel = controller.previewPanel as? RankFilterPanel, let filter = panel.filter else {
+                check(false, "\(rank.title) opens its panel")
+                continue
+            }
+            func value(_ name: String) -> EngineSession.FilterValue? { try? session.filterProperty(filter, name) }
+            check(panel.rank == rank && value("percentile") == .number(rank.percentile)
+                    && value("alpha-percentile") == .number(rank.percentile)
+                    && value("neighborhood") == .enumeration("square") && value("high-precision") == .boolean(true)
+                    && value("radius") == .integer(1),
+                  "\(rank.title) starts square, high precision, at percentile \(rank.percentile) and radius 1")
+            panel.apply(radius: 10)
+            panel.apply(radius: 0)
+            settle()
+            check(value("radius") == .integer(10) && panel.appliedRadius == 10,
+                  "\(rank.title) takes radius 10 and ignores radius 0")
+            let undoBefore = (try? session.undoInfo(image).undoCount) ?? -1
+            panel.commit()
+            let closed = Date().addingTimeInterval(10)
+            while controller.previewPanel != nil && Date() < closed { spin() }
+            settle()
+            let after = pixel(session, image, x: x, y: y)?[0] ?? before
+            check((try? session.undoInfo(image).undoCount) == undoBefore + 1
+                    && (rank == .maximum ? after > before : after < before),
+                  "\(rank.title) radius 10 spreads the \(rank == .maximum ? "lighter" : "darker") neighbors as one undo step (\(before) -> \(after))")
+            document.undo()
+            settle()
+            check(pixel(session, image, x: x, y: y)?[0] == before, "Undo removes \(rank.title)")
+        }
+        check(RankFilterPanel.radius(" 7 ") == 7 && RankFilterPanel.radius("0") == nil
+                && RankFilterPanel.radius("101") == nil && RankFilterPanel.radius("2.5") == nil,
+              "the rank filter radius field accepts whole pixels 1 to 100 only")
+    }
+
+    static func exerciseSelectSimilar(_ document: ImageDocument, controller: DocumentWindowController,
+                                      session: EngineSession, image: Int32) {
+        func settle() {
+            document.inputQueue.sync {}
+            spin()
+            let deadline = Date().addingTimeInterval(10)
+            while (document.pendingWork > 0 || EngineActivity.shared.isBusy) && Date() < deadline { spin() }
+        }
+        func selectedPixels() -> Double? {
+            var read: Result<EngineSession.InputHistogram, Error>?
+            document.readHistogram { read = $0 }
+            let deadline = Date().addingTimeInterval(10)
+            while read == nil && Date() < deadline { spin() }
+            guard case .success(let histogram)? = read else { return nil }
+            return histogram[.value].map { HistogramStatistics(bins: $0).pixels }
+        }
+        let item = NSMenuItem(title: "Similar", action: #selector(DocumentWindowController.selectSimilar(_:)),
+                              keyEquivalent: "")
+        guard session.supportsSelectionSimilar else {
+            check(!controller.validateMenuItem(item) && document.selectSimilarRefusal != nil,
+                  "an older adapter keeps Similar disabled")
+            return
+        }
+        guard let source = document.layers.last?.id else { return check(false, "Similar has a source layer") }
+        document.selectLayer(source)
+        document.select(.none)
+        settle()
+        check(!controller.validateMenuItem(item), "Similar is disabled without a selection")
+
+        // Two patches of a color the grayscale gradient never holds.
+        let undoStart = (try? session.undoInfo(image).undoCount) ?? -1
+        var add = EngineSession.SelectOptions()
+        add.operation = .add
+        document.select(.rectangle(CGRect(x: 100, y: 40, width: 10, height: 10)), options: EngineSession.SelectOptions())
+        document.select(.rectangle(CGRect(x: 150, y: 40, width: 6, height: 6)), options: add)
+        document.fill(at: .zero, mode: .selection, color: NSColor(srgbRed: 0.07, green: 0.79, blue: 0.36, alpha: 1),
+                      threshold: 0, sampleMerged: false)
+        document.select(.rectangle(CGRect(x: 100, y: 40, width: 2, height: 2)), options: EngineSession.SelectOptions())
+        settle()
+        check(controller.validateMenuItem(item) && item.toolTip == DocumentWindowController.similarHint,
+              "Similar is enabled for a selection and names the wand options it uses")
+
+        let wand = ToolState.shared.selectOptions
+        defer { ToolState.shared.selectOptions = wand }
+        ToolState.shared.selectOptions.threshold = 0
+        ToolState.shared.selectOptions.antialias = false
+        ToolState.shared.selectOptions.sampleMerged = false
+        ToolState.shared.selectOptions.operation = .subtract
+        ToolState.shared.selectOptions.feather = 8
+        let undoBefore = (try? session.undoInfo(image).undoCount) ?? -1
+        controller.selectSimilar(nil)
+        settle()
+        check((try? session.undoInfo(image).undoCount) == undoBefore + 1
+                && document.selectionBounds == CGRect(x: 100, y: 40, width: 56, height: 10),
+              "Similar adds the matching patch as one undo step (\(String(describing: document.selectionBounds)))")
+        let pixels = selectedPixels()
+        check(pixels == 136, "Similar ignores the wand's mode and feather: both patches, unfeathered (\(String(describing: pixels)))")
+        let options = DocumentWindowController.similarOptions(ToolState.shared.selectOptions)
+        check(options.operation == .add && options.feather == 0 && options.threshold == 0 && !options.contiguous,
+              "Similar always adds with the wand's threshold")
+
+        document.undo()
+        settle()
+        check(document.selectionBounds == CGRect(x: 100, y: 40, width: 2, height: 2),
+              "Undo restores the seed selection (\(String(describing: document.selectionBounds)))")
+        while ((try? session.undoInfo(image).undoCount) ?? 0) > undoStart {
+            let count = (try? session.undoInfo(image).undoCount) ?? 0
+            document.undo()
+            settle()
+            if (try? session.undoInfo(image).undoCount) == count { break }
+        }
+        check((try? session.undoInfo(image).undoCount) == undoStart, "the Similar fixture undoes cleanly")
+        document.select(.none)
+        settle()
+    }
+
+    static func exerciseSmoothSelection(_ session: EngineSession, documents: DocumentList) throws {
+        let image = try session.newImage(width: 80, height: 40)
+        let document: ImageDocument
+        do { document = try ImageDocument(session: session, image: image, name: "Smooth") }
+        catch { try? session.closeImage(image); throw error }
+        documents.items.append(document)
+        let controller = DocumentWindowController(document: document)
+        func wait(_ ready: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while !ready() && Date() < deadline { spin() }
+        }
+        defer {
+            var stopped = false; controller.canvas.stopRendering { stopped = true }; wait { stopped }
+            var closed = false; document.closeImageWhenDrained { closed = true }; wait { closed }
+            documents.items.removeAll { $0 === document }
+        }
+        func settle() {
+            document.inputQueue.sync {}
+            spin()
+            wait { document.pendingWork == 0 && !document.recorder.isReplaying && !EngineActivity.shared.isBusy }
+        }
+        let item = NSMenuItem(title: "Smooth…", action: #selector(DocumentWindowController.smoothSelection(_:)),
+                              keyEquivalent: "")
+        guard session.supportsSelectionSmooth else {
+            check(!controller.validateMenuItem(item) && document.smoothSelectionRefusal != nil,
+                  "an older adapter keeps Smooth disabled")
+            let undo = try session.undoInfo(image).undoCount
+            do {
+                try SemanticImageCommand.smoothSelection(radius: 2).apply(session: session, image: image)
+                check(false, "playback requires an adapter with selection smoothing")
+            } catch let error as EngineSession.EngineError {
+                check(error.status == Int32(GLIMS_STATUS_UNSUPPORTED.rawValue)
+                        && (try? session.undoInfo(image).undoCount) == undo,
+                      "an older adapter refuses Smooth playback without changing Undo")
+            }
+            return
+        }
+        guard let source = document.layers.last?.id else { return check(false, "Smooth has a source layer") }
+        document.selectLayer(source)
+        document.select(.none)
+        settle()
+        check(!controller.validateMenuItem(item), "Smooth is disabled without a selection")
+        // A 40x20 rectangle in the canvas corner plus a one-pixel speck.
+        document.select(.rectangle(CGRect(x: 0, y: 0, width: 40, height: 20)), options: EngineSession.SelectOptions())
+        var add = EngineSession.SelectOptions()
+        add.operation = .add
+        document.select(.rectangle(CGRect(x: 60, y: 10, width: 1, height: 1)), options: add)
+        settle()
+        check(controller.validateMenuItem(item) && document.selectionBounds == CGRect(x: 0, y: 0, width: 61, height: 20),
+              "Smooth is enabled for the rectangle and speck (\(String(describing: document.selectionBounds)))")
+        let undoBefore = (try? session.undoInfo(image).undoCount) ?? -1
+        let original = try session.selectionOutline(image: image)
+        var outcome: Result<Void, Error>?
+        try document.startRecording()
+        document.smoothSelection(radius: 2) { outcome = $0 }
+        try document.stopRecording()
+        wait { outcome != nil }
+        settle()
+        if case .failure(let error)? = outcome { check(false, "Smooth runs (\(error))") }
+        check((try? session.undoInfo(image).undoCount) == undoBefore + 1
+                && document.selectionBounds == CGRect(x: 0, y: 0, width: 40, height: 20),
+              "Smooth radius 2 drops the speck as one undo step (\(String(describing: document.selectionBounds)))")
+        // The canvas edges clamp, so only the rectangle's inner corner
+        // loses its three pixels: 800 - 3.
+        var read: Result<EngineSession.InputHistogram, Error>?
+        document.readHistogram { read = $0 }
+        wait { read != nil }
+        if case .success(let histogram)? = read {
+            let pixels = histogram[.value].map { HistogramStatistics(bins: $0).pixels }
+            check(pixels == 797, "Smooth rounds only the inner corner (\(String(describing: pixels)) pixels)")
+        } else {
+            check(false, "the smoothed selection's histogram reads (\(String(describing: read)))")
+        }
+        let smoothed = try session.selectionOutline(image: image)
+        document.undo()
+        settle()
+        check(document.selectionBounds == CGRect(x: 0, y: 0, width: 61, height: 20),
+              "Undo restores the unsmoothed selection (\(String(describing: document.selectionBounds)))")
+        guard document.recorder.records.count == 1,
+              case .success(.smoothSelection(radius: 2))? = document.recorder.records.first?.resolution else {
+            return check(false, "Smooth records its radius even when Stop precedes completion")
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Smooth-\(UUID()).glimsrecording")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let saveCheckpoint = try document.recorderSaveCheckpoint()
+        var saved: Result<ImageDocument.RecorderSaveOutcome, Error>?
+        document.saveRecording(to: url, checkpoint: saveCheckpoint) { saved = $0 }
+        settle()
+        guard let saved else { return check(false, "the Smooth recording finishes saving") }
+        _ = try saved.get()
+        let checkpoint = try document.recorderInstallCheckpoint()
+        var loaded: Result<RecorderFileSemanticBridge.PreparedRecording, Error>?
+        document.prepareRecordingFile(at: url, checkpoint: checkpoint) { loaded = $0 }
+        settle()
+        guard let loaded else { return check(false, "the saved Smooth command finishes loading") }
+        let prepared = try loaded.get()
+        check(prepared.file.symbols.isEmpty, "saved Smooth has no layer or channel bindings")
+        var installed: Result<Void, Error>?
+        document.installRecording(prepared, checkpoint: checkpoint, choices: [:]) { installed = $0 }
+        settle()
+        guard let installed else { return check(false, "the saved Smooth command installs") }
+        try installed.get()
+        try document.startReplay()
+        settle()
+        check(document.replayStatus == .finished(total: 1) && smoothed != original && document.selectionOutline == smoothed
+                && document.undoInfo.undoCount == undoBefore + 1,
+              "saved Smooth replays the selection outline in one Undo step")
+        document.undo()
+        settle()
+        check(document.selectionOutline == original && document.undoInfo.undoCount == undoBefore,
+              "Undo restores the original selection after Smooth replay")
+        check(DocumentWindowController.smoothRadius("0") == nil && DocumentWindowController.smoothRadius("101") == nil
+                && DocumentWindowController.smoothRadius("1.5") == nil && DocumentWindowController.smoothRadius(" 16 ") == 16,
+              "the Smooth sheet accepts whole radii 1 to 100 only")
+        document.select(.none)
+        settle()
+        let emptyUndo = document.undoInfo.undoCount
+        try document.startReplay()
+        settle()
+        if case .failed(index: 0, reason: _) = document.replayStatus {
+            check(document.selectionBounds == nil && document.undoInfo.undoCount == emptyUndo,
+                  "replaying Smooth on an empty selection preserves the mask and Undo")
+        } else {
+            check(false, "Smooth playback reports the empty selection at the recorded step")
+        }
+    }
 }

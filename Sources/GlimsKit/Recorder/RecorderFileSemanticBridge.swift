@@ -80,6 +80,18 @@ enum RecorderFileSemanticBridge {
             case .fromAlpha: selection = .fromAlpha
             }
             return .selectCommand(selection, radius: radius)
+        case .smoothSelection(let radius):
+            return .smoothSelection(radius: radius)
+        case .adjustment(let adjustment, let background):
+            let value: EngineSession.Adjustment
+            switch adjustment {
+            case .autoLevels: value = .autoLevels
+            case .equalize: value = .equalize
+            case .desaturate: value = .desaturate
+            case .addAlpha: value = .addAlpha
+            case .removeAlpha: value = .removeAlpha
+            }
+            return .adjustment(value, background: background)
         case .channelToSelection(let value):
             let operation: EngineSession.SelectOperation
             switch value {
@@ -99,10 +111,42 @@ enum RecorderFileSemanticBridge {
             case .flipVertical: transform = .flipVertical
             }
             return .transformImage(transform)
+        case .rotateCanvas(let degrees, let fill):
+            return .rotateCanvas(degrees: degrees, fill: fill)
         case .scale(let width, let height): return .scale(width: width, height: height)
+        case .scaleWithInterpolation(let width, let height, let interpolation):
+            return .scaleWithInterpolation(width: width, height: height, interpolation: interpolation.engine)
+        case .setResolution(let x, let y):
+            return .setResolution(x: x, y: y)
+        case .resize(let width, let height, let xResolution, let yResolution, let interpolation):
+            return .resize(width: width, height: height, xResolution: xResolution,
+                           yResolution: yResolution, interpolation: interpolation.engine)
         case .resizeCanvas(let width, let height, let offset, let fill):
             return .resizeCanvas(width: width, height: height, offset: point(offset), fill: fill)
         case .crop(let value): return .crop(rect(value))
+        case .cropResize(let value, let width, let height, let xResolution, let yResolution, let interpolation):
+            return .cropResize(rect: rect(value), width: width, height: height,
+                               xResolution: xResolution, yResolution: yResolution,
+                               interpolation: interpolation.engine)
+        case .moveLayer(let offset):
+            return .moveLayer(offset: CGSize(width: CGFloat(offset.x), height: CGFloat(offset.y)))
+        case .duplicateLayers: return .duplicateLayers
+        case .deleteLayers: return .deleteLayers
+        case .mergeVisible: return .mergeVisible
+        case .addLayerMask(let source, let edit):
+            return .addLayerMask(source: source.engine, edit: edit)
+        case .matting(let operation, let width):
+            let value: EngineSession.Matting
+            switch operation {
+            case .defringe: value = .defringe
+            case .removeBlackMatte: value = .removeBlackMatte
+            case .removeWhiteMatte: value = .removeWhiteMatte
+            }
+            return .matting(value, width: width ?? 0)
+        case .clipping(let command):
+            return .clipping(command.engine)
+        case .selectSimilar(let threshold, let antialias, let sampleMerged):
+            return .selectSimilar(threshold: threshold, antialias: antialias, sampleMerged: sampleMerged)
         case .layerProperties(let value):
             let change = EngineSession.LayerChange(name: value.name, isVisible: value.visible,
                                                    opacity: value.opacity, mode: value.mode?.name)
@@ -152,7 +196,12 @@ enum RecorderFileSemanticBridge {
         case .applyCurves(let value): return .applyCurves(try value.settings())
         case .applyColorBalance(let value): return .applyColorBalance(try value.settings())
         case .applyHueSaturation(let value): return .applyHueSaturation(try value.settings())
+        case .applyVariations(let value): return .applyVariations(try value.settings())
+        case .colorRange(let value): return .colorRange(try value.settings())
         case .applyBrightnessContrast(let value): return .applyBrightnessContrast(try value.settings())
+        case .applyGaussianBlur(let value): return .applyGaussianBlur(try value.settings())
+        case .applyUnsharpMask(let value): return .applyUnsharpMask(try value.settings())
+        case .applyReplaceColor(let value): return .applyReplaceColor(try value.settings())
         case .editInk(let value):
             let operation: EngineSession.InkEditOperation
             switch value.operation {
@@ -171,6 +220,8 @@ enum RecorderFileSemanticBridge {
             guard settings.isValid else { throw RecorderFileError.invalid("A recorded ink Levels adjustment has invalid settings.") }
             return .applyInkLevels(settings)
         case .completeLabStroke(let value): return .completeLabStroke(try value.validated())
+        case .completeLabLayerStroke(let value): return .completeLabLayerStroke(try value.validated())
+        case .fillLabLayer(let value): return .fillLabLayer(try value.validated())
         case .completeInkStroke(let value): return .completeInkStroke(try value.validated())
         case .fillLab(let value): return .fillLab(value: value.value, opacity: value.opacity)
         case .applyLabLevels(let value):
@@ -189,6 +240,7 @@ enum RecorderFileSemanticBridge {
             guard settings.isValid else { throw RecorderFileError.invalid("A recorded ink Curves adjustment has invalid settings.") }
             return .applyInkCurves(settings)
         case .completeStroke(let value): return .completeStroke(value)
+        case .completeTabletStroke(let value): return .completeTabletStroke(try value.validated())
         }
     }
 }

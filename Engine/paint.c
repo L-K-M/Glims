@@ -32,7 +32,10 @@
 #include "core/gimpdata.h"
 #include "core/gimpdatafactory.h"
 #include "core/gimpdrawable.h"
+#include "core/gimp-gradients.h"
+#include "core/gimpcurve.h"
 #include "core/gimpdynamics.h"
+#include "core/gimpdynamicsoutput.h"
 #include "core/gimpgrouplayer.h"
 #include "core/gimpimage.h"
 #include "core/gimpimage-symmetry.h"
@@ -41,6 +44,8 @@
 #include "core/gimplayer.h"
 #include "core/gimppaintinfo.h"
 #include "core/gimpsymmetry.h"
+
+#include "operations/layer-modes/gimp-layer-modes.h"
 
 #include "paint/gimpairbrush.h"
 #include "paint/gimppaintcore.h"
@@ -84,6 +89,7 @@ typedef struct
   gboolean         lab_stroke;
   gboolean         lab_layer_stroke;
   gboolean         lab_layer_dispatching;
+  gboolean         lab_layer_require_empty_selection;
   GimpLayer        *lab_layer_root;
   guint8           lab_layer_uuid[16];
   GlimsLabBrushSettings lab;
@@ -384,6 +390,23 @@ glims_set_tool_options (GimpPaintOptions         *options,
 
     case GLIMS_PAINT_CLONE:
     case GLIMS_PAINT_HEAL:
+      if (brush->tool == GLIMS_PAINT_CLONE && brush->clone_source == GLIMS_CLONE_FROM_PATTERN)
+        {
+          /* The pattern sits on the stroke's context (apply_paint_options).
+           * Registered alignment keeps the source offset at zero, so the
+           * tiles keep one phase of the drawable for every stroke; None
+           * with the source at 0,0 puts the pattern's center under the
+           * stroke's first point (app/paint/gimpsourcecore.c paint, and
+           * app/paint/gimpclone.c motion, which adds half a tile). */
+          g_object_set (object,
+                        "clone-type", GIMP_CLONE_PATTERN,
+                        "src-x",      0,
+                        "src-y",      0,
+                        "align-mode", brush->clone_pattern_aligned ? GIMP_SOURCE_ALIGN_REGISTERED
+                                                                   : GIMP_SOURCE_ALIGN_NO,
+                        NULL);
+          break;
+        }
       {
         GList *sources = g_list_prepend (NULL, source);
 
@@ -446,6 +469,17 @@ glims_make_paint_options (Gimp                     *gimp,
   gimp_context_set_foreground (context, color);
   g_object_unref (color);
 
+  if (brush->tool == GLIMS_PAINT_ERASER && brush->has_eraser_background)
+    {
+      color = gegl_color_new (NULL);
+      gegl_color_set_rgba_with_space (color, brush->eraser_background_red,
+                                     brush->eraser_background_green,
+                                     brush->eraser_background_blue, 1.0, NULL);
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_BACKGROUND, TRUE);
+      gimp_context_set_background (context, color);
+      g_object_unref (color);
+    }
+
   gimp_context_define_property (context, GIMP_CONTEXT_PROP_OPACITY, TRUE);
   gimp_context_set_opacity (context, CLAMP (brush->opacity, 0.0, 1.0));
 
@@ -489,7 +523,7 @@ glims_read_brush (const GlimsBrushSettings *brush,
   memset (settings, 0, sizeof (*settings));
   memcpy (settings, brush, MIN (brush->struct_size, sizeof (*settings)));
 
-  if (brush->struct_size < sizeof (*settings))
+  if (brush->struct_size < offsetof (GlimsBrushSettings, has_eraser_background))
     {
       settings->tool     = GLIMS_PAINT_PAINTBRUSH;
       settings->hardness = -1.0;
@@ -497,9 +531,264 @@ glims_read_brush (const GlimsBrushSettings *brush,
       settings->flow     = -1.0;
       settings->exposure = -1.0;
     }
+  /* Never interpret an incomplete tail, even when its flag byte is present. */
+  if (brush->struct_size < offsetof (GlimsBrushSettings, record_eraser_background))
+    settings->has_eraser_background = FALSE;
+  if (brush->struct_size < offsetof (GlimsBrushSettings, record_eraser_background) +
+                           sizeof (settings->record_eraser_background))
+    settings->record_eraser_background = FALSE;
+  /* The paint options tail is read whole or not at all. */
+  if (brush->struct_size < GLIMS_BRUSH_PAINT_OPTIONS_END)
+    memset ((guint8 *) settings + offsetof (GlimsBrushSettings, paint_mode), 0,
+            sizeof (*settings) - offsetof (GlimsBrushSettings, paint_mode));
   settings->struct_size = sizeof (*settings);
 
+  if (! memchr (settings->paint_mode, '\0', sizeof settings->paint_mode) ||
+      (settings->spacing != 0 &&
+       ! (isfinite (settings->spacing) && settings->spacing >= 0.01 && settings->spacing <= 10)) ||
+      settings->fade_steps > 9999 || settings->fade_target > GLIMS_FADE_TO_BACKGROUND ||
+      settings->clone_source > GLIMS_CLONE_FROM_PATTERN)
+    return FALSE;
+  if (settings->fade_steps && settings->fade_target == GLIMS_FADE_TO_BACKGROUND &&
+      ! (isfinite (settings->fade_background_red) && settings->fade_background_red >= 0 && settings->fade_background_red <= 1 &&
+         isfinite (settings->fade_background_green) && settings->fade_background_green >= 0 && settings->fade_background_green <= 1 &&
+         isfinite (settings->fade_background_blue) && settings->fade_background_blue >= 0 && settings->fade_background_blue <= 1))
+    return FALSE;
+
+  if (settings->tool == GLIMS_PAINT_ERASER && settings->has_eraser_background &&
+      (!isfinite (settings->eraser_background_red) || settings->eraser_background_red < 0 || settings->eraser_background_red > 1 ||
+       !isfinite (settings->eraser_background_green) || settings->eraser_background_green < 0 || settings->eraser_background_green > 1 ||
+       !isfinite (settings->eraser_background_blue) || settings->eraser_background_blue < 0 || settings->eraser_background_blue > 1))
+    return FALSE;
   return settings->tool < G_N_ELEMENTS (paint_infos);
+}
+
+gboolean
+glims_brush_has_paint_options (const GlimsBrushSettings *settings)
+{
+  return (settings->paint_mode[0] && strcmp (settings->paint_mode, "normal") != 0) ||
+         settings->spacing != 0 || settings->fade_steps != 0 ||
+         settings->clone_source != GLIMS_CLONE_FROM_IMAGE;
+}
+
+/* The blend modes a stroke may paint in: the layer modes the app lists
+ * (non-legacy, app/operations/operations-enums.c), plus GIMP's two
+ * paint-only modes that change pixels by themselves. Erase, anti-erase,
+ * merge, split and the legacy modes are internal to GIMP's tools. */
+static const gchar *const paint_mode_nicks[] = {
+  "normal", "dissolve", "behind", "color-erase",
+  "lighten-only", "luma-lighten-only", "screen", "dodge", "addition",
+  "darken-only", "luma-darken-only", "multiply", "burn", "linear-burn",
+  "overlay", "softlight", "hardlight", "vivid-light", "pin-light", "linear-light", "hard-mix",
+  "difference", "exclusion", "subtract", "grain-extract", "grain-merge", "divide",
+  "hsv-hue", "hsv-saturation", "hsl-color", "hsv-value",
+  "lch-hue", "lch-chroma", "lch-color", "lch-lightness", "luminance"
+};
+
+static gboolean
+paint_mode_from_nick (const gchar   *nick,
+                      GimpLayerMode *mode)
+{
+  GEnumClass *modes;
+  GEnumValue *value = NULL;
+  gboolean    listed = FALSE;
+
+  *mode = GIMP_LAYER_MODE_NORMAL;
+  if (! nick[0])
+    return TRUE;
+  for (gsize i = 0; i < G_N_ELEMENTS (paint_mode_nicks); i++)
+    if (! strcmp (nick, paint_mode_nicks[i]))
+      listed = TRUE;
+  if (! listed)
+    return FALSE;
+
+  modes = g_type_class_ref (GIMP_TYPE_LAYER_MODE);
+  value = g_enum_get_value_by_nick (modes, nick);
+  if (value)
+    *mode = value->value;
+  g_type_class_unref (modes);
+  return value && (gimp_layer_mode_get_context (*mode) & GIMP_LAYER_MODE_CONTEXT_PAINT);
+}
+
+/* GIMP's paint cores honor the context's paint mode in the Paintbrush
+ * family and Clone (app/paint/gimppaintbrush.c get_paint_params,
+ * app/paint/gimpclone.c motion); Heal, Smudge, Convolve and Dodge/Burn
+ * paint in their own mode and Eraser forces erase. */
+static gboolean
+tool_takes_paint_mode (uint32_t tool)
+{
+  return tool == GLIMS_PAINT_PAINTBRUSH || tool == GLIMS_PAINT_PENCIL ||
+         tool == GLIMS_PAINT_AIRBRUSH || tool == GLIMS_PAINT_CLONE;
+}
+
+static gboolean
+tool_fades (uint32_t tool)
+{
+  return tool == GLIMS_PAINT_PAINTBRUSH || tool == GLIMS_PAINT_PENCIL ||
+         tool == GLIMS_PAINT_AIRBRUSH;
+}
+
+static GlimsStatus
+refuse (char        **error,
+        GlimsStatus   status,
+        const gchar  *message)
+{
+  glims_fail (error, NULL, message);
+  return status;
+}
+
+/* Refusals that need no engine state beyond the target; run before the
+ * stroke exists. */
+static GlimsStatus
+check_paint_options (const GlimsBrushSettings *brush,
+                     gboolean                  plain_target,
+                     GimpLayerMode            *mode,
+                     char                    **error)
+{
+  if (! paint_mode_from_nick (brush->paint_mode, mode))
+    return refuse (error, GLIMS_STATUS_INVALID_ARGUMENT, "The engine has no such paint mode.");
+  if (! glims_brush_has_paint_options (brush))
+    return GLIMS_STATUS_OK;
+  if (! plain_target)
+    return refuse (error, GLIMS_STATUS_UNSUPPORTED,
+                   "Blend modes, spacing, fade and patterns do not paint in CMYK or multichannel images.");
+  if (*mode != GIMP_LAYER_MODE_NORMAL && ! tool_takes_paint_mode (brush->tool))
+    return refuse (error, GLIMS_STATUS_INVALID_ARGUMENT,
+                   "Only Paintbrush, Pencil, Airbrush and Clone paint in a blend mode.");
+  if (brush->fade_steps && ! tool_fades (brush->tool))
+    return refuse (error, GLIMS_STATUS_INVALID_ARGUMENT, "Only Paintbrush, Pencil and Airbrush fade.");
+  if (brush->clone_source == GLIMS_CLONE_FROM_PATTERN && brush->tool != GLIMS_PAINT_CLONE)
+    return refuse (error, GLIMS_STATUS_INVALID_ARGUMENT, "Only Clone paints from a pattern.");
+  return GLIMS_STATUS_OK;
+}
+
+/* The exact private fade dynamics used by apply_fade. Returned as a
+ * transfer-full object for fingerprinting; the caller owns it and must
+ * unref it. The shared factory object is never mutated or returned. */
+static GimpDynamics *
+make_fade_dynamics (GimpContext             *context,
+                    const GlimsBrushSettings *brush)
+{
+  GimpDynamics       *dynamics;
+  GimpDynamicsOutput *output;
+  GimpCurve          *curve = NULL;
+  gboolean            to_background = brush->fade_target == GLIMS_FADE_TO_BACKGROUND;
+
+  if (gimp_paint_options_are_dynamics_enabled (GIMP_PAINT_OPTIONS (context)))
+    dynamics = GIMP_DYNAMICS (gimp_data_duplicate (GIMP_DATA (gimp_context_get_dynamics (context))));
+  else
+    dynamics = GIMP_DYNAMICS (gimp_dynamics_new (context, "Glims fade"));
+  output = dynamics ? gimp_dynamics_get_output (dynamics, to_background ? GIMP_DYNAMICS_OUTPUT_COLOR
+                                                                        : GIMP_DYNAMICS_OUTPUT_OPACITY) : NULL;
+  if (output)
+    g_object_get (output, "fade-curve", &curve, NULL);
+  if (! curve)
+    {
+      g_clear_object (&dynamics);
+      return NULL;
+    }
+  gimp_curve_reset (curve, TRUE);
+  g_object_unref (curve);
+  {
+    guint        count = 0;
+    GParamSpec **inputs = g_object_class_list_properties (G_OBJECT_GET_CLASS (output), &count);
+
+    for (guint i = 0; i < count; i++)
+      if (G_IS_PARAM_SPEC_BOOLEAN (inputs[i]) && g_str_has_prefix (inputs[i]->name, "use-") &&
+          (inputs[i]->flags & G_PARAM_WRITABLE))
+        g_object_set (output, inputs[i]->name, ! strcmp (inputs[i]->name, "use-fade"), NULL);
+    g_free (inputs);
+  }
+  if (! gimp_dynamics_output_is_enabled (output))
+    {
+      g_clear_object (&dynamics);
+      return NULL;
+    }
+  return dynamics;
+}
+
+/* A private dynamics for the stroke's own context, never the shared
+ * factory object: the stock Pressure Size copy when pen pressure scales
+ * the size, otherwise an empty one, with one output listening to the
+ * fade alone through an identity curve. GIMP feeds that output the
+ * position along the fade (gimp_paint_options_get_fade in
+ * app/paint/gimppaintoptions.c): opacity falls to nothing, or the color
+ * walks the FG to BG (RGB) gradient and stays at the background. */
+static GlimsStatus
+apply_fade (Gimp                     *gimp,
+            GimpPaintOptions         *options,
+            const GlimsBrushSettings *brush,
+            char                    **error)
+{
+  GimpContext        *context = GIMP_CONTEXT (options);
+  GimpDynamics       *dynamics;
+  gboolean            to_background = brush->fade_target == GLIMS_FADE_TO_BACKGROUND;
+  /* A dab every spacing x brush size pixels, and at least one pixel
+   * apart (gimp_brush_core_interpolate in app/paint/gimpbrushcore.c). */
+  gdouble             length = brush->fade_steps * MAX (options->brush_spacing * options->brush_size, 1.0);
+
+  if (! (length <= 32767.0))
+    return refuse (error, GLIMS_STATUS_INVALID_ARGUMENT,
+                   "The fade is longer than 32767 pixels. Use fewer steps, a smaller brush or closer spacing.");
+
+  dynamics = make_fade_dynamics (context, brush);
+  if (! dynamics)
+    {
+      return glims_fail (error, NULL, "The fade could not be set up.");
+    }
+  gimp_context_define_property (context, GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
+  gimp_context_set_dynamics (context, dynamics);
+  g_object_unref (dynamics);
+  gimp_paint_options_enable_dynamics (options, TRUE);
+
+  /* Opacity runs 1 to 0 with the fade reversed; the gradient runs from
+   * the foreground (0) to the background (1) with it forward. */
+  g_object_set (options, "fade-length", length, "fade-unit", gimp_unit_pixel (),
+                "fade-reverse", ! to_background, "fade-repeat", GIMP_REPEAT_NONE, NULL);
+  if (to_background)
+    {
+      GeglColor *color = gegl_color_new (NULL);
+
+      gegl_color_set_rgba_with_space (color, brush->fade_background_red, brush->fade_background_green,
+                                     brush->fade_background_blue, 1.0, NULL);
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_BACKGROUND, TRUE);
+      gimp_context_set_background (context, color);
+      g_object_unref (color);
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_GRADIENT, TRUE);
+      gimp_context_set_gradient (context, gimp_gradients_get_fg_bg_rgb (gimp));
+      g_object_set (options, "gradient-reverse", FALSE,
+                    "gradient-blend-color-space", GIMP_GRADIENT_BLEND_RGB_PERCEPTUAL, NULL);
+    }
+  return GLIMS_STATUS_OK;
+}
+
+/* Mode, spacing, fade and the clone pattern on the stroke's own options
+ * (after glims_make_paint_options and glims_set_tool_options). */
+static GlimsStatus
+apply_paint_options (Gimp                     *gimp,
+                     GimpPaintOptions         *options,
+                     const GlimsBrushSettings *brush,
+                     GimpLayerMode             mode,
+                     GimpPattern              *pattern,
+                     char                    **error)
+{
+  GimpContext *context = GIMP_CONTEXT (options);
+
+  if (! glims_brush_has_paint_options (brush))
+    return GLIMS_STATUS_OK;
+  if (mode != GIMP_LAYER_MODE_NORMAL)
+    {
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_PAINT_MODE, TRUE);
+      gimp_context_set_paint_mode (context, mode);
+    }
+  if (brush->spacing > 0)
+    g_object_set (options, "brush-spacing", brush->spacing, NULL);
+  if (pattern)
+    {
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_PATTERN, TRUE);
+      gimp_context_set_pattern (context, pattern);
+    }
+  return brush->fade_steps ? apply_fade (gimp, options, brush, error) : GLIMS_STATUS_OK;
 }
 
 static void
@@ -537,27 +826,57 @@ capture_stroke_facts (GlimsEngine               *engine,
   GimpContext *context = GIMP_CONTEXT (options);
   GimpLayerMode paint_mode = gimp_context_get_paint_mode (context);
   GimpSymmetry *symmetry = gimp_image_get_active_symmetry (image);
+  gboolean sponge = brush->tool == GLIMS_PAINT_SPONGE_DESATURATE ||
+                     brush->tool == GLIMS_PAINT_SPONGE_SATURATE;
+  /* Pencil and Paintbrush record their effective mode, spacing and fade;
+   * the Eraser records only spacing. Sponge and ink strokes still refuse
+   * every option, and no recorded tool admits a clone source. */
+  gboolean record_options =
+    !ink && !sponge && brush->clone_source == GLIMS_CLONE_FROM_IMAGE &&
+    (brush->tool == GLIMS_PAINT_PAINTBRUSH || brush->tool == GLIMS_PAINT_PENCIL ||
+     (brush->tool == GLIMS_PAINT_ERASER && !brush->fade_steps &&
+      !(brush->paint_mode[0] && strcmp (brush->paint_mode, "normal") != 0)));
   if ((brush->tool != GLIMS_PAINT_PAINTBRUSH &&
-       brush->tool != GLIMS_PAINT_PENCIL && brush->tool != GLIMS_PAINT_ERASER) ||
+       brush->tool != GLIMS_PAINT_PENCIL && brush->tool != GLIMS_PAINT_ERASER &&
+       !(sponge && !ink)) ||
       !recordable_first_point (first) ||
+      (glims_brush_has_paint_options (brush) && !record_options) ||
       (ink ? (brush->tool == GLIMS_PAINT_ERASER || !GIMP_IS_CHANNEL (drawable)) :
              (G_OBJECT_TYPE (drawable) != GIMP_TYPE_LAYER ||
-              !gimp_drawable_is_rgb (drawable) || !gimp_drawable_has_alpha (drawable) ||
+              !gimp_drawable_is_rgb (drawable) ||
+              (brush->tool == GLIMS_PAINT_ERASER && !gimp_drawable_has_alpha (drawable) &&
+               (!brush->has_eraser_background || !brush->record_eraser_background)) ||
               gimp_drawable_get_active_mask (drawable) != GIMP_COMPONENT_MASK_ALL)) ||
       gimp_image_get_floating_selection (image) ||
       !symmetry || G_OBJECT_TYPE (symmetry) != GIMP_TYPE_SYMMETRY ||
-      (!ink && paint_mode != GIMP_LAYER_MODE_NORMAL && paint_mode != GIMP_LAYER_MODE_NORMAL_LEGACY) ||
+      (!ink && paint_mode != GIMP_LAYER_MODE_NORMAL && paint_mode != GIMP_LAYER_MODE_NORMAL_LEGACY &&
+       brush->tool != GLIMS_PAINT_PAINTBRUSH && brush->tool != GLIMS_PAINT_PENCIL) ||
       options->expand_use || options->jitter_options->use_jitter ||
       options->smoothing_options->use_smoothing ||
       (!ink && options->application_mode != GIMP_PAINT_CONSTANT &&
        options->application_mode != GIMP_PAINT_INCREMENTAL))
     return FALSE;
 
+  gboolean fading = brush->fade_steps != 0;
   g_autofree gchar *dynamics = NULL;
-  if (gimp_paint_options_are_dynamics_enabled (options))
+  if (fading)
+    {
+      g_autoptr(GObject) fade = G_OBJECT (make_fade_dynamics (context, brush));
+      if (! fade)
+        return FALSE;
+      dynamics = glims_stroke_fade_dynamics_fingerprint (TRUE, fade);
+      if (! dynamics)
+        return FALSE;
+      /* apply_fade already installed the painted dynamics; this installs
+       * a config-identical duplicate so the fingerprint matches it. */
+      gimp_context_define_property (context, GIMP_CONTEXT_PROP_DYNAMICS, TRUE);
+      gimp_context_set_dynamics (context, fade);
+      gimp_paint_options_enable_dynamics (options, TRUE);
+    }
+  else if (gimp_paint_options_are_dynamics_enabled (options))
     {
       dynamics = glims_stroke_dynamics_fingerprint (TRUE,
-                                                   gimp_context_get_dynamics (context));
+                                                    gimp_context_get_dynamics (context));
       if (!dynamics) return FALSE;
     }
 
@@ -612,8 +931,10 @@ capture_stroke_facts (GlimsEngine               *engine,
    * recordings additionally bind to the actual bounded native config. */
   if (dynamics)
     {
-      static const gchar dynamics_domain[] = "glims-stroke-pressure-size-v1";
-      g_checksum_update (hash, (const guchar *) dynamics_domain, sizeof dynamics_domain);
+      static const gchar pressure_domain[] = "glims-stroke-pressure-size-v1";
+      static const gchar fade_domain[] = "glims-stroke-fade-dynamics-v1";
+      g_checksum_update (hash, fading ? (const guchar *) fade_domain : (const guchar *) pressure_domain,
+                         fading ? sizeof fade_domain : sizeof pressure_domain);
       g_checksum_update (hash, (const guchar *) dynamics, strlen (dynamics) + 1);
     }
   /* Keep existing Pencil/Eraser digests unchanged. The added tool must
@@ -624,6 +945,97 @@ capture_stroke_facts (GlimsEngine               *engine,
       const guint8 tool = GLIMS_PAINT_PAINTBRUSH;
       g_checksum_update (hash, (const guchar *) paintbrush_domain, sizeof paintbrush_domain);
       g_checksum_update (hash, &tool, sizeof tool);
+    }
+  /* On opaque RGB the Pencil and Paintbrush use different drawable
+   * compositing semantics from an alpha-bearing layer. Preserve all existing
+   * alpha and ink fingerprints, and bind new opaque captures to their target
+   * type so guarded replay cannot silently cross that boundary. */
+  if (!ink && !sponge && !gimp_drawable_has_alpha (drawable))
+    {
+      static const gchar opaque_domain[] = "glims-stroke-opaque-rgb-v1";
+      g_checksum_update (hash, (const guchar *) opaque_domain, sizeof opaque_domain);
+    }
+  if (!ink && brush->tool == GLIMS_PAINT_ERASER && !gimp_drawable_has_alpha (drawable))
+    {
+      static const gchar eraser_domain[] = "glims-stroke-opaque-eraser-background-v1";
+      const gdouble background[] = { brush->eraser_background_red, brush->eraser_background_green,
+                                     brush->eraser_background_blue };
+      g_checksum_update (hash, (const guchar *) eraser_domain, sizeof eraser_domain);
+      for (gsize i = 0; i < G_N_ELEMENTS (background); i++)
+        {
+          gchar number[G_ASCII_DTOSTR_BUF_SIZE];
+          g_ascii_dtostr (number, sizeof number, background[i] == 0 ? 0 : background[i]);
+          g_checksum_update (hash, (const guchar *) number, strlen (number) + 1);
+        }
+    }
+  /* Sponge has two opposite operations. Bind both to distinct domains so a
+   * recorded gesture cannot be replayed with the other direction, even when
+   * all inherited paint options happen to match. Existing fingerprints stay
+   * byte-for-byte compatible. Sponge is not an ink-channel operation. */
+  if (sponge)
+    {
+      static const gchar sponge_domain[] = "glims-stroke-sponge-v1";
+      const guint8 identity[] = { brush->tool, gimp_drawable_has_alpha (drawable) != FALSE };
+      g_checksum_update (hash, (const guchar *) sponge_domain, sizeof sponge_domain);
+      g_checksum_update (hash, identity, sizeof identity);
+    }
+  /* Strokes with paint options bind the effective mode and the whole
+   * fade configuration, inert fields hashed as 0. The effective spacing
+   * needs no new bytes: options->brush_spacing is already in values[]. */
+  if (!ink && !sponge && glims_brush_has_paint_options (brush))
+    {
+      GEnumClass *modes = g_type_class_ref (GIMP_TYPE_LAYER_MODE);
+      GEnumValue *mode_value = g_enum_get_value (modes, paint_mode);
+      g_autofree gchar *mode_nick = mode_value ? g_strdup (mode_value->value_nick) : NULL;
+      g_type_class_unref (modes);
+      if (!mode_nick)
+        return FALSE;
+      static const gchar options_domain[] = "glims-stroke-paint-options-v1";
+      g_checksum_update (hash, (const guchar *) options_domain, sizeof options_domain);
+      g_checksum_update (hash, (const guchar *) mode_nick, strlen (mode_nick) + 1);
+      const gdouble fade_head[] = { brush->fade_steps,
+        brush->fade_steps ? options->fade_options->fade_length : 0 };
+      for (gsize i = 0; i < G_N_ELEMENTS (fade_head); i++)
+        {
+          gchar number[G_ASCII_DTOSTR_BUF_SIZE];
+          g_ascii_dtostr (number, sizeof number, fade_head[i] == 0 ? 0 : fade_head[i]);
+          g_checksum_update (hash, (const guchar *) number, strlen (number) + 1);
+        }
+      if (brush->fade_steps)
+        {
+          /* apply_fade always paints the fade in pixels. */
+          if (options->fade_options->fade_unit != gimp_unit_pixel ())
+            return FALSE;
+          static const gchar unit_tag[] = "pixel";
+          g_checksum_update (hash, (const guchar *) unit_tag, sizeof unit_tag);
+        }
+      const gdouble fade_tail[] = {
+        brush->fade_steps && options->fade_options->fade_reverse ? 1 : 0,
+        brush->fade_steps ? options->fade_options->fade_repeat : 0,
+        brush->fade_steps ? brush->fade_target : 0 };
+      for (gsize i = 0; i < G_N_ELEMENTS (fade_tail); i++)
+        {
+          gchar number[G_ASCII_DTOSTR_BUF_SIZE];
+          g_ascii_dtostr (number, sizeof number, fade_tail[i] == 0 ? 0 : fade_tail[i]);
+          g_checksum_update (hash, (const guchar *) number, strlen (number) + 1);
+        }
+      if (brush->fade_steps && brush->fade_target == GLIMS_FADE_TO_BACKGROUND)
+        {
+          const gdouble background[] = { brush->fade_background_red,
+            brush->fade_background_green, brush->fade_background_blue,
+            options->gradient_options->gradient_reverse ? 1 : 0, options->gradient_options->gradient_blend_color_space };
+          for (gsize i = 0; i < G_N_ELEMENTS (background); i++)
+            {
+              gchar number[G_ASCII_DTOSTR_BUF_SIZE];
+              g_ascii_dtostr (number, sizeof number, background[i] == 0 ? 0 : background[i]);
+              g_checksum_update (hash, (const guchar *) number, strlen (number) + 1);
+            }
+          GimpGradient *gradient = gimp_context_get_gradient (context);
+          const gchar *gradient_name = gradient ? gimp_object_get_name (GIMP_OBJECT (gradient)) : NULL;
+          if (!gradient_name)
+            return FALSE;
+          g_checksum_update (hash, (const guchar *) gradient_name, strlen (gradient_name) + 1);
+        }
     }
   facts->fingerprint = g_strdup (g_checksum_get_string (hash));
 
@@ -706,6 +1118,8 @@ stroke_begin_common (GlimsEngine              *engine,
   GlimsStatus         status;
   uint32_t            locks = GLIMS_LOCK_PIXELS;
   GType               component_type = 0;
+  GimpLayerMode       paint_mode = GIMP_LAYER_MODE_NORMAL;
+  GimpPattern        *pattern = NULL;
 
   if (out)
     *out = 0;  /* a refused call leaves no stroke id behind */
@@ -752,13 +1166,21 @@ stroke_begin_common (GlimsEngine              *engine,
     }
   status = glims_check_sponge_target (drawable, brush, error);
   if (status != GLIMS_STATUS_OK) return status;
+  status = check_paint_options (brush, ! open->component_document && ! ink_target, &paint_mode, error);
+  if (status != GLIMS_STATUS_OK) return status;
 
   if (brush->tool == GLIMS_PAINT_ERASER && gimp_drawable_has_alpha (drawable))
     locks |= GLIMS_LOCK_ALPHA;
   status = glims_check_item_locks (GIMP_ITEM (drawable), locks, error);
   if (status != GLIMS_STATUS_OK) return status;
 
-  if (brush->tool == GLIMS_PAINT_CLONE || brush->tool == GLIMS_PAINT_HEAL)
+  if (brush->tool == GLIMS_PAINT_CLONE && brush->clone_source == GLIMS_CLONE_FROM_PATTERN)
+    {
+      status = glims_lookup_pattern (engine, (GlimsResourceID) brush->clone_pattern, &pattern);
+      if (status != GLIMS_STATUS_OK)
+        return refuse (error, status, "Choose an available pattern to clone from.");
+    }
+  else if (brush->tool == GLIMS_PAINT_CLONE || brush->tool == GLIMS_PAINT_HEAL)
     {
       GimpItem *item = gimp_item_get_by_id (engine->gimp, brush->source_drawable);
 
@@ -781,6 +1203,12 @@ stroke_begin_common (GlimsEngine              *engine,
   stroke->input_version = first_coords_v2 ? GLIMS_STROKE_INPUT_V2 : GLIMS_STROKE_INPUT_V1;
   stroke->last_time_ms = first->time_ms;
   glims_set_tool_options (stroke->options, brush, source);
+  status = apply_paint_options (engine->gimp, stroke->options, brush, paint_mode, pattern, error);
+  if (status != GLIMS_STATUS_OK)
+    {
+      glims_strokes_free (stroke);
+      return status;
+    }
   stroke->component_stroke = open->component_document;
   if (ink_target)
     {
@@ -924,16 +1352,27 @@ glims_stroke_begin_with_capture_facts (GlimsEngine               *engine,
                               expected_fingerprint, facts, NULL, error);
 }
 
-GlimsStatus
-glims_stroke_begin_v2 (GlimsEngine                *engine,
-                       GlimsImageID                image,
-                       GlimsItemID                 drawable,
-                       GlimsResourceID             brush_id,
-                       const GlimsBrushSettings   *brush,
-                       const GlimsStrokePacketV2  *packet,
-                       GlimsStrokeID              *out,
-                       char                      **error)
+static GlimsStatus
+stroke_begin_v2_common (GlimsEngine                *engine,
+                        GlimsImageID                image,
+                        GlimsItemID                 drawable,
+                        GlimsResourceID             brush_id,
+                        const GlimsBrushSettings   *brush,
+                        const GlimsStrokePacketV2  *packet,
+                        const char                 *expected_fingerprint,
+                        GlimsStrokeID              *out,
+                        GlimsStrokeCaptureFacts    *facts,
+                        char                      **error)
 {
+  if (expected_fingerprint)
+    {
+      if (!brush_id || strnlen (expected_fingerprint, 65) != 64)
+        return GLIMS_STATUS_INVALID_ARGUMENT;
+      for (gsize i = 0; i < 64; i++)
+        if (!g_ascii_isdigit (expected_fingerprint[i]) &&
+            (expected_fingerprint[i] < 'a' || expected_fingerprint[i] > 'f'))
+          return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
   GlimsStrokeSampleV2 *samples = NULL;
   gsize count;
   if (out) *out = 0;
@@ -959,10 +1398,31 @@ glims_stroke_begin_v2 (GlimsEngine                *engine,
   GlimsStrokePoint first = {p->x, p->y, p->pressure, p->xtilt, p->ytilt, p->time_ms};
   GimpCoords coords = to_coords_v2 (p);
   status = stroke_begin_common (engine, image, drawable, brush, resource, &first, &coords,
-                                out, NULL, NULL, NULL, error);
+                                out, expected_fingerprint, facts, NULL, error);
   g_object_unref (resource);
   g_free (samples);
   return status;
+}
+
+GlimsStatus
+glims_stroke_begin_v2 (GlimsEngine *engine, GlimsImageID image, GlimsItemID drawable,
+                       GlimsResourceID brush_id, const GlimsBrushSettings *brush,
+                       const GlimsStrokePacketV2 *packet, GlimsStrokeID *out, char **error)
+{
+  return stroke_begin_v2_common (engine, image, drawable, brush_id, brush, packet,
+                                 NULL, out, NULL, error);
+}
+
+GlimsStatus
+glims_stroke_begin_v2_with_capture_facts (GlimsEngine *engine, GlimsImageID image,
+                                          GlimsItemID drawable, GlimsResourceID brush_id,
+                                          const GlimsBrushSettings *brush,
+                                          const GlimsStrokePacketV2 *packet,
+                                          const char *expected_fingerprint, GlimsStrokeID *out,
+                                          GlimsStrokeCaptureFacts *facts, char **error)
+{
+  return stroke_begin_v2_common (engine, image, drawable, brush_id, brush, packet,
+                                 expected_fingerprint, out, facts, error);
 }
 
 static GlimsStatus
@@ -1004,6 +1464,14 @@ glims_stroke_cancel_lab (GlimsEngine *engine, GlimsStrokeID id)
   return GLIMS_STATUS_OK;
 }
 
+/* A missing native mask cannot prove that selection-dependent replay is safe. */
+static gboolean
+lab_layer_selection_is_empty (GimpImage *image)
+{
+  GimpChannel *mask = gimp_image_get_mask (image);
+  return mask && gimp_channel_is_empty (mask);
+}
+
 static GlimsStatus
 lab_layer_stroke_target_ready (GlimsEngine *engine, GlimsStroke *stroke, char **error)
 {
@@ -1022,6 +1490,12 @@ lab_layer_stroke_target_ready (GlimsEngine *engine, GlimsStroke *stroke, char **
     goto changed;
   GList *selected = gimp_image_get_selected_layers (stroke->image);
   if (!selected || selected->next || selected->data != stroke->lab_layer_root) goto changed;
+  if (stroke->lab_layer_require_empty_selection &&
+      !lab_layer_selection_is_empty (stroke->image))
+    {
+      if (error) *error = g_strdup ("The selection changed. The Lab brush stroke was cancelled.");
+      return GLIMS_STATUS_INVALID_ARGUMENT;
+    }
   GList *plane = stroke->drawables;
   for (guint i = 0; i < 4; i++, plane = plane ? plane->next : NULL)
     if (!plane || plane->data != storage->layers[index].planes[i]) goto changed;
@@ -1072,8 +1546,8 @@ GlimsStatus
 glims_stroke_begin_lab_layer (GlimsEngine *engine, GlimsImageID image_id,
                               GlimsResourceID brush_id, const GlimsLabLayerBrushSettings *settings,
                               const GlimsStrokePacketV2 *packet, GlimsStrokeID *out,
-                              gboolean pressure_size, const char *expected_fingerprint,
-                              GlimsStrokeCaptureFacts *facts, char **error)
+                              gboolean pressure_size, gboolean require_empty_selection,
+                              const char *expected_fingerprint, GlimsStrokeCaptureFacts *facts, char **error)
 {
   if (out) *out = 0;
   if (error) *error = NULL;
@@ -1112,6 +1586,9 @@ glims_stroke_begin_lab_layer (GlimsEngine *engine, GlimsImageID image_id,
   GimpLayer *root = storage->layers[index].group;
   GList *selected = gimp_image_get_selected_layers (open->image);
   if (!selected || selected->next || selected->data != root) return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (require_empty_selection &&
+      !lab_layer_selection_is_empty (open->image))
+    return glims_fail (error, NULL, "Deselect the image before recording or replaying this Lab brush.");
   GimpSymmetry *symmetry = gimp_image_get_active_symmetry (open->image);
   if (!symmetry || G_OBJECT_TYPE (symmetry) != GIMP_TYPE_SYMMETRY) return GLIMS_STATUS_UNSUPPORTED;
 
@@ -1148,6 +1625,7 @@ glims_stroke_begin_lab_layer (GlimsEngine *engine, GlimsImageID image_id,
   stroke->lab_layer_root = g_object_ref (root);
   memcpy (stroke->lab_layer_uuid, request.uuid, 16);
   stroke->lab_layer_stroke = TRUE;
+  stroke->lab_layer_require_empty_selection = require_empty_selection;
   stroke->component_stroke = TRUE;
   stroke->input_version = GLIMS_STROKE_INPUT_V2;
   stroke->last_time_ms = samples[0].time_ms;
@@ -1200,6 +1678,14 @@ glims_stroke_begin_lab_layer (GlimsEngine *engine, GlimsImageID image_id,
       glims_strokes_free (stroke);
       engine->busy--;
       return glims_fail (error, native_error, "The Lab layer brush could not start.");
+    }
+  if (require_empty_selection &&
+      !lab_layer_selection_is_empty (open->image))
+    {
+      glims_strokes_free (stroke);
+      gimp_image_flush (open->image);
+      engine->busy--;
+      return glims_fail (error, NULL, "The selection changed before the Lab brush began.");
     }
   stroke->core->last_coords = coords;
   gimp_paint_core_paint (stroke->core, stroke->drawables, stroke->options, GIMP_PAINT_STATE_INIT, stroke->last_time_ms);
@@ -1548,7 +2034,8 @@ glims_stroke_begin_ink_with_capture_facts (GlimsEngine *engine, GlimsImageID ima
   if (out) *out = 0;
   if (error) *error = NULL;
   if (!clear_lab_stroke_facts (facts) || !out || !target ||
-      target->struct_size < sizeof *target || !settings || settings->struct_size < sizeof *settings)
+      target->struct_size < sizeof *target || !settings ||
+      settings->struct_size < offsetof (GlimsBrushSettings, has_eraser_background))
     return GLIMS_STATUS_INVALID_ARGUMENT;
   if (settings->tool != GLIMS_PAINT_PAINTBRUSH && settings->tool != GLIMS_PAINT_PENCIL)
     return GLIMS_STATUS_UNSUPPORTED;

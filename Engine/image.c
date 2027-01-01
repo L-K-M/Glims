@@ -15,6 +15,11 @@
 
 #include <math.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "core/gimp.h"
 #include "core/gimpcontainer.h"
@@ -194,6 +199,22 @@ undo_event (GimpImage      *image,
     }
 }
 
+/* With undo frozen, as a plug-in can leave it, a change has no undo event:
+ * gimp_image_undo_push() marks the image dirty and returns. Count it here,
+ * so recovery copies and History's stale-revision refusal still see it.
+ * While undo is enabled the undo event does that. */
+static void
+image_dirty (GimpImage      *image,
+             GimpDirtyMask   mask,
+             GlimsOpenImage *open)
+{
+  if (gimp_image_undo_is_enabled (image))
+    return;
+
+  open->history_revision++;
+  glims_emit (open->engine, GLIMS_EVENT_UNDO_CHANGED, image, NULL, NULL);
+}
+
 static void
 selected_layers_changed (GimpImage      *image,
                          GlimsOpenImage *open)
@@ -350,6 +371,8 @@ glims_adopt_image (GlimsEngine  *engine,
                       G_CALLBACK (projection_update), open);
   open->undo_event_handler =
     g_signal_connect (image, "undo-event", G_CALLBACK (undo_event), open);
+  open->dirty_handler =
+    g_signal_connect (image, "dirty", G_CALLBACK (image_dirty), open);
   open->layers_changed_handler =
     g_signal_connect (image, "selected-layers-changed", G_CALLBACK (selected_layers_changed), open);
   open->mask_changed_handler =
@@ -404,23 +427,64 @@ glims_image_new (GlimsEngine   *engine,
                  GlimsImageID  *out,
                  char         **error)
 {
-  GimpImage *image;
-  GimpLayer *layer;
+  return glims_image_new_filled (engine, width, height, GLIMS_NEW_IMAGE_WHITE, NULL, out, error);
+}
+
+/* File > New's Contents, as in Photoshop: a white or colored opaque
+ * "Background", or a transparent "Layer 1" with an alpha channel. */
+GlimsStatus
+glims_image_new_filled (GlimsEngine      *engine,
+                        int32_t           width,
+                        int32_t           height,
+                        uint32_t          contents,
+                        const GlimsColor *color,
+                        GlimsImageID     *out,
+                        char            **error)
+{
+  GimpImage    *image;
+  GimpLayer    *layer;
+  GimpContext  *context;
+  gboolean      transparent = contents == GLIMS_NEW_IMAGE_TRANSPARENT;
+  GimpFillType  fill        = GIMP_FILL_WHITE;
 
   if (! out || width < 1 || height < 1 ||
       width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (contents != GLIMS_NEW_IMAGE_WHITE && contents != GLIMS_NEW_IMAGE_COLOR && ! transparent)
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (contents == GLIMS_NEW_IMAGE_COLOR &&
+      (! color || ! isfinite (color->red) || ! isfinite (color->green) || ! isfinite (color->blue)))
     return GLIMS_STATUS_INVALID_ARGUMENT;
 
   image = gimp_create_image (engine->gimp, width, height, GIMP_RGB,
                              GIMP_PRECISION_U8_NON_LINEAR, FALSE);
 
-  /* A new image starts with a white background and an empty history. */
+  /* A new image starts with an empty history. A private context carries
+   * the fill color, so the user's background color is never touched. */
+  context = gimp_context_new (engine->gimp, "Glims new image", gimp_get_user_context (engine->gimp));
+  if (contents == GLIMS_NEW_IMAGE_COLOR)
+    {
+      GeglColor *background = gegl_color_new (NULL);
+
+      gegl_color_set_rgba_with_space (background, CLAMP (color->red, 0.0, 1.0), CLAMP (color->green, 0.0, 1.0),
+                                      CLAMP (color->blue, 0.0, 1.0), 1.0, NULL);
+      gimp_context_set_background (context, background);
+      g_object_unref (background);
+      fill = GIMP_FILL_BACKGROUND;
+    }
+  else if (transparent)
+    {
+      fill = GIMP_FILL_TRANSPARENT;
+    }
+
   gimp_image_undo_disable (image);
   layer = gimp_layer_new (image, width, height,
-                          gimp_image_get_layer_format (image, FALSE),
-                          "Background", GIMP_OPACITY_OPAQUE, GIMP_LAYER_MODE_NORMAL);
+                          gimp_image_get_layer_format (image, transparent),
+                          transparent ? "Layer 1" : "Background",
+                          GIMP_OPACITY_OPAQUE, GIMP_LAYER_MODE_NORMAL);
   gimp_image_add_layer (image, layer, NULL, 0, FALSE);
-  gimp_drawable_fill (GIMP_DRAWABLE (layer), gimp_get_user_context (engine->gimp), GIMP_FILL_WHITE);
+  gimp_drawable_fill (GIMP_DRAWABLE (layer), context, fill);
+  g_object_unref (context);
   gimp_image_undo_enable (image);
   gimp_image_clean_all (image);
 
@@ -470,11 +534,9 @@ open_spooled_xcf (GlimsEngine *engine, GFileIOStream *spool, GFile *original,
   return image;
 }
 
-GlimsStatus
-glims_image_open (GlimsEngine   *engine,
-                  const char    *path,
-                  GlimsImageID  *out,
-                  char         **error)
+static GlimsStatus
+image_open (GlimsEngine *engine, const char *path, GlimsImageID *out,
+            char **error, gboolean photoshop_composite)
 {
   GFile             *file;
   GimpImage         *image;
@@ -500,7 +562,8 @@ glims_image_open (GlimsEngine   *engine,
 
   g_autoptr(GFileIOStream) spool = NULL;
   gboolean compressed_source = FALSE;
-  if (!glims_foreign_compressed_spool (file, source_info, &spool, &compressed_source, &gerror))
+  if (!photoshop_composite &&
+      !glims_foreign_compressed_spool (file, source_info, &spool, &compressed_source, &gerror))
     {
       g_clear_object (&source_info);
       g_object_unref (file);
@@ -512,7 +575,54 @@ glims_image_open (GlimsEngine   *engine,
       return glims_fail (error, gerror, "The compressed XCF could not be staged.");
     }
 
-  if (!spool)
+  if (photoshop_composite)
+    {
+      /* The choice is explicit and applies only to real PSD/PSB bytes, not
+       * merely a filename. The upstream merged loader validates the rest. */
+      guint8 header[6]; size_t got = 0; struct stat info;
+      /* Nonblocking admission prevents a named pipe from freezing the engine
+       * thread before GIMP gets a chance to reject it. */
+      int fd = g_open (path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+      int io_error = fd < 0 ? errno : 0;
+      gboolean regular = FALSE;
+      if (fd >= 0)
+        {
+          if (fstat (fd, &info) < 0) io_error = errno;
+          else regular = S_ISREG (info.st_mode);
+        }
+      while (regular && got < sizeof header)
+        {
+          ssize_t n = read (fd, header + got, sizeof header - got);
+          if (n < 0 && errno == EINTR) continue;
+          if (n < 0) io_error = errno;
+          if (n <= 0) break;
+          got += (size_t) n;
+        }
+      if (fd >= 0) close (fd);
+      if (io_error)
+        {
+          g_clear_object (&source_info); g_object_unref (file);
+          g_set_error (&gerror, G_FILE_ERROR, g_file_error_from_errno (io_error),
+                       "Could not read the Photoshop file: %s", g_strerror (io_error));
+          return glims_fail (error, gerror, "The Photoshop file could not be read.");
+        }
+      gboolean valid = regular && got == sizeof header && !memcmp (header, "8BPS", 4) &&
+                       header[4] == 0 && (header[5] == 1 || header[5] == 2);
+      if (!valid)
+        {
+          g_clear_object (&source_info); g_object_unref (file);
+          return glims_fail (error, gerror, "Choose a valid Photoshop PSD or PSB file.");
+        }
+      GimpProcedure *procedure = gimp_pdb_lookup_procedure (engine->gimp->pdb, "file-psd-load-merged");
+      if (!GIMP_IS_PLUG_IN_PROCEDURE (procedure))
+        {
+          g_clear_object (&source_info); g_object_unref (file);
+          if (error) *error = strdup ("Photoshop composite import is unavailable in this image engine.");
+          return GLIMS_STATUS_UNSUPPORTED;
+        }
+      file_proc = GIMP_PLUG_IN_PROCEDURE (procedure);
+    }
+  else if (!spool)
     {
       file_proc = gimp_plug_in_manager_file_procedure_find (engine->gimp->plug_in_manager,
                                                           GIMP_FILE_PROCEDURE_GROUP_OPEN,
@@ -574,13 +684,17 @@ glims_image_open (GlimsEngine   *engine,
     {
       g_clear_object (&source_info);
       g_object_unref (file);
+      if (photoshop_composite && status == GIMP_PDB_CANCEL)
+        { g_clear_error (&gerror); return GLIMS_STATUS_CANCELLED; }
       return glims_fail (error, gerror, "The file could not be opened.");
     }
 
   g_clear_error (&gerror);
 
-  GlimsStatus restore_status = glims_foreign_effects_load (image, file, mime_type,
-                                                          source_info, spool, compressed_source, error);
+  GlimsStatus restore_status = glims_duotone_preserve_import (image, error);
+  if (restore_status == GLIMS_STATUS_OK)
+    restore_status = glims_foreign_effects_load (image, file, mime_type,
+                                                source_info, spool, compressed_source, error);
   if (spool)
     {
       GError *close_error = NULL;
@@ -605,6 +719,22 @@ glims_image_open (GlimsEngine   *engine,
       glims_fail (error, NULL, "The file's component planes or ink definitions are damaged or unsupported.");
     }
   return adopted;
+}
+
+GlimsStatus
+glims_image_open (GlimsEngine *engine, const char *path, GlimsImageID *out, char **error)
+{
+  return image_open (engine, path, out, error, FALSE);
+}
+
+GlimsStatus
+glims_image_open_psd_composite (GlimsEngine *engine, const char *path,
+                                GlimsImageID *out, char **error)
+{
+  if (error) *error = NULL;
+  if (out) *out = 0;
+  if (!path || !g_path_is_absolute (path) || !out) return GLIMS_STATUS_INVALID_ARGUMENT;
+  return image_open (engine, path, out, error, TRUE);
 }
 
 GlimsStatus
@@ -981,7 +1111,10 @@ render_legacy_scaled (GlimsEngine *engine, GlimsOpenImage *open, double scale,
   open->display_sample_active = TRUE;
   engine->busy++;
 
-  status = glims_projection_prepare_read (open, scale, area, &buffer);
+  /* The sampler validates the complete source footprint at 50%, so avoid
+   * a second eager projection validation at this common zoom. */
+  status = scale == 0.5 ? glims_projection_prepare_sample (open, scale, area, &buffer)
+                        : glims_projection_prepare_read (open, scale, area, &buffer);
   if (status != GLIMS_STATUS_OK) goto out;
   base = open->component_document ? GIMP_RGB : gimp_image_get_base_type (open->image);
   if (base != GIMP_RGB && base != GIMP_INDEXED && base != GIMP_GRAY)
@@ -1092,6 +1225,50 @@ glims_image_render (GlimsEngine  *engine,
     }
 
   return GLIMS_STATUS_OK;
+}
+
+GlimsStatus
+glims_image_sample_layered_lab (GlimsEngine       *engine,
+                                GlimsImageID       id,
+                                int32_t            x,
+                                int32_t            y,
+                                GlimsSampledColor *out,
+                                char             **error)
+{
+  GlimsOpenImage *open = glims_lookup_image (engine, id);
+  if (!out) return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (!open) return GLIMS_STATUS_NOT_FOUND;
+  if (open->component_layout != GLIMS_COMPONENT_LAYOUT_LAYERED_LAB)
+    return GLIMS_STATUS_UNSUPPORTED;
+  if (x < 0 || y < 0 || x >= gimp_image_get_width (open->image) ||
+      y >= gimp_image_get_height (open->image))
+    return GLIMS_STATUS_INVALID_ARGUMENT;
+  if (open->display_sample_active) return GLIMS_STATUS_BUSY;
+  open->display_sample_active = TRUE;
+  engine->busy++;
+  gfloat linear[4];
+  gdouble rgba[4];
+  GlimsStatus status = glims_lab_layer_preview_read (open->image, &open->layered_lab_preview,
+      1.0, (GlimsRect) {x, y, 1, 1}, linear, sizeof linear);
+  if (status == GLIMS_STATUS_OK)
+    {
+      const Babl *fish = babl_fish (babl_format ("RGBA float"), babl_format ("R'G'B'A double"));
+      if (!fish) status = GLIMS_STATUS_FAILED;
+      else
+        {
+          babl_process (fish, linear, rgba, 1);
+          if (!isfinite (rgba[0]) || !isfinite (rgba[1]) || !isfinite (rgba[2]) ||
+              !isfinite (rgba[3]) || rgba[3] < 0 || rgba[3] > 1)
+            status = GLIMS_STATUS_FAILED;
+          else
+            *out = (GlimsSampledColor) {rgba[0], rgba[1], rgba[2], rgba[3]};
+        }
+    }
+  if (status == GLIMS_STATUS_FAILED && error)
+    *error = strdup ("The layered Lab color could not be sampled.");
+  engine->busy--;
+  open->display_sample_active = FALSE;
+  return status;
 }
 
 GlimsStatus

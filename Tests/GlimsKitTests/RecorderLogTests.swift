@@ -25,6 +25,35 @@ final class RecorderLogTests: XCTestCase {
         }
     }
 
+    func testWithdrawingTheNewestReservationLeavesAReplayableLog() throws {
+        var log = Log()
+        try log.startRecording()
+        let first = try log.reserve()
+        let cancelled = try log.reserve()
+        XCTAssertTrue(try log.withdraw(cancelled))
+        XCTAssertEqual(log.pendingCount, 1)
+        try log.resolve(first, with: .success(Command("first")))
+        let next = try log.reserve()
+        XCTAssertEqual(next.ordinal, 1)
+        try log.resolve(next, with: .success(Command("next")))
+        try log.stopRecording()
+        XCTAssertEqual(log.records.count, 2)
+        XCTAssertNil(log.replayRefusal)
+    }
+
+    func testOnlyTheNewestUnresolvedReservationOfTheEpochWithdraws() throws {
+        var log = Log()
+        try log.startRecording()
+        let earlier = try log.reserve()
+        let later = try log.reserve()
+        XCTAssertFalse(try log.withdraw(earlier))
+        XCTAssertEqual(log.pendingCount, 2)
+        try log.resolve(later, with: .failure("failed"))
+        assertRefusal(.alreadyResolved) { try log.withdraw(later) }
+        log.clear()
+        assertRefusal(.staleReservation) { try log.withdraw(earlier) }
+    }
+
     private func recorded(_ names: [String]) throws -> Log {
         var log = Log()
         try log.startRecording()
@@ -41,6 +70,74 @@ final class RecorderLogTests: XCTestCase {
             if case .success(let command) = $0.resolution { return command.name }
             return nil
         }
+    }
+
+    func testRemovingSettledRowKeepsOrderAndReplaysRemainingCommands() throws {
+        var log = try recorded(["first", "second", "third"])
+        try log.removeSettledRecord(at: 1)
+        XCTAssertEqual(log.records.map(\.ordinal), [0, 1])
+        XCTAssertEqual(successes(log), ["first", "third"])
+        try log.beginReplay()
+        let first = try log.nextReplayStep()
+        XCTAssertEqual(first.command.name, "first")
+        try log.acknowledgeReplay(first.token, outcome: .success)
+        let second = try log.nextReplayStep()
+        XCTAssertEqual(second.command.name, "third")
+        try log.acknowledgeReplay(second.token, outcome: .success)
+        XCTAssertEqual(log.replayStatus, .finished(total: 2))
+    }
+
+    func testRemovingFailureCanMakeRecordingReplayable() throws {
+        var log = Log()
+        try log.startRecording()
+        let first = try log.reserve()
+        let failed = try log.reserve()
+        try log.resolve(first, with: .success(Command("kept")))
+        try log.resolve(failed, with: .failure("not recorded"))
+        try log.stopRecording()
+        XCTAssertEqual(log.replayRefusal, .unsuccessfulRecording)
+        try log.removeSettledRecord(at: 1)
+        XCTAssertNil(log.replayRefusal)
+        XCTAssertEqual(successes(log), ["kept"])
+    }
+
+    func testRemovingRowRefusesWhileRecordingPendingOrReplaying() throws {
+        var log = try recorded(["kept"])
+        XCTAssertThrowsError(try log.removeSettledRecord(at: -1)) { XCTAssertEqual($0 as? Log.RowEditError, .invalidIndex) }
+        XCTAssertThrowsError(try log.removeSettledRecord(at: 1)) { XCTAssertEqual($0 as? Log.RowEditError, .invalidIndex) }
+        XCTAssertEqual(successes(log), ["kept"])
+        try log.beginReplay()
+        XCTAssertThrowsError(try log.removeSettledRecord(at: 0)) { XCTAssertEqual($0 as? Log.RowEditError, .replaying) }
+        XCTAssertEqual(try log.nextReplayStep().command.name, "kept")
+
+        var pending = Log()
+        try pending.startRecording()
+        let first = try pending.reserve()
+        try pending.resolve(first, with: .success(Command("kept")))
+        let later = try pending.reserve()
+        XCTAssertThrowsError(try pending.removeSettledRecord(at: 0)) { XCTAssertEqual($0 as? Log.RowEditError, .recording) }
+        try pending.stopRecording()
+        XCTAssertThrowsError(try pending.removeSettledRecord(at: 0)) { XCTAssertEqual($0 as? Log.RowEditError, .pendingReservations) }
+        try pending.resolve(later, with: .success(Command("late")))
+        XCTAssertEqual(successes(pending), ["kept", "late"])
+    }
+
+    func testRemovingRowInvalidatesOldReservationsAndReplayStatus() throws {
+        var log = Log()
+        try log.startRecording()
+        let old = try log.reserve()
+        try log.resolve(old, with: .success(Command("remove")))
+        let kept = try log.reserve()
+        try log.resolve(kept, with: .success(Command("keep")))
+        try log.stopRecording()
+        try log.beginReplay()
+        let first = try log.nextReplayStep()
+        try log.cancelReplay()
+        try log.removeSettledRecord(at: 0)
+        XCTAssertEqual(log.replayStatus, .idle)
+        assertRefusal(.staleReservation) { try log.resolve(old, with: .success(Command("late"))) }
+        assertRefusal(.notReplaying) { try log.acknowledgeReplay(first.token, outcome: .success) }
+        XCTAssertEqual(successes(log), ["keep"])
     }
 
     func testOutOfOrderCompletionsPublishInAcceptanceOrder() throws {

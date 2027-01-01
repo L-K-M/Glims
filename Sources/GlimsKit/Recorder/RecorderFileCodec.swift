@@ -19,6 +19,36 @@ enum RecorderFileCodec {
     static let labSelectionVersion = 15
     static let inkStrokeVersion = 16
     static let labLevelsVersion = 17
+    static let labLayerStrokeVersion = 18
+    static let labLayerFillVersion = 19
+    static let spongeStrokeVersion = 20
+    static let tabletStrokeVersion = 21
+    static let eraserBackgroundVersion = 22
+    static let maskLevelsVersion = 23
+    static let maskCurvesVersion = 24
+    static let maskBrightnessContrastVersion = 25
+    static let blurFilterVersion = 26
+    static let scaleInterpolationVersion = 27
+    static let arbitraryRotationVersion = 28
+    static let smoothSelectionVersion = 29
+    static let adjustmentVersion = 30
+    static let imageResolutionVersion = 31
+    /// Crop to a target size; renumber if another branch takes 32 first.
+    static let cropResizeVersion = 32
+    /// Layer edits; renumber if another branch takes 33 first.
+    static let layerEditsVersion = 33
+    /// Layer > Matting; renumber if another branch takes 34 first.
+    static let mattingVersion = 34
+    /// Image > Adjust > Variations; renumber if another branch takes 35 first.
+    static let variationsVersion = 35
+    /// Select > Color Range; renumber if another branch takes 36 first.
+    static let colorRangeVersion = 36
+    /// Layer > Group with Previous, Ungroup and Merge Group.
+    static let clippingVersion = 37
+    /// Image > Adjust > Replace Color; renumber if another branch takes 38 first.
+    static let replaceColorVersion = 38
+    static let paintOptionsStrokeVersion = 39
+    static let latestVersion = paintOptionsStrokeVersion
 
     static func decode(_ data: Data) throws -> RecorderFileValue {
         var parser = try RecorderJSONParser(data)
@@ -95,7 +125,7 @@ enum RecorderFileCodec {
     private static func file(_ node: RecorderJSON) throws -> RecorderFileValue {
         let root = try Object(node, required: ["format", "version", "recordingID", "name", "origin", "symbols", "records"])
         guard try string(root.get("format")) == format else { throw RecorderFileError.invalid("Unsupported recording format/version.") }
-        let fileVersion = try integer(root.get("version"), range: version...labLevelsVersion)
+        let fileVersion = try integer(root.get("version"), range: version...latestVersion)
         let name = try string(root.get("name"))
         guard !name.isEmpty else { throw RecorderFileError.invalid("A recording needs a name.") }
         let origin = try Object(root.get("origin"), required: ["imageLabel", "initialWidth", "initialHeight"])
@@ -128,6 +158,29 @@ enum RecorderFileCodec {
         var hasLabSelectionCommand = false
         var hasInkStrokeCommand = false
         var hasLabLevels = false
+        var hasLabLayerStrokeCommand = false
+        var hasLabLayerFillCommand = false
+        var hasSpongeStroke = false
+        var hasTabletStroke = false
+        var hasEraserBackground = false
+        var hasMaskLevels = false
+        var hasMaskCurves = false
+        var hasMaskBrightnessContrast = false
+        var hasBlurFilter = false
+        var hasScaleInterpolation = false
+        var hasArbitraryRotation = false
+        var hasSmoothSelection = false
+        var hasPaintOptions = false
+        var hasAdjustment = false
+        var hasImageResolution = false
+        var hasCropResize = false
+        var hasLayerEdits = false
+        var hasMatting = false
+        var hasVariations = false
+        var hasColorRange = false
+        var hasClipping = false
+        var hasReplaceColor = false
+        var usedSymbols: Set<UUID> = []
         var labIdentities: [UUID: RecorderLabIdentity] = [:]
         var inkIdentities: [UUID: RecorderInkIdentity] = [:]
         let records = try array(root.get("records"), maximum: RecorderFileLimits.records).enumerated().map { index, node -> RecorderFileValue.Record in
@@ -135,11 +188,18 @@ enum RecorderFileCodec {
             let outcomeName = try string(outcome)
             let row: Object
             let result: RecorderFileValue.Outcome
+            let produces: UUID?
             switch outcomeName {
             case "success":
-                row = try Object(node, required: ["ordinal", "outcome", "command", "binding"])
+                row = try Object(node, required: ["ordinal", "outcome", "command", "binding"], optional: ["produces"])
                 let command = try command(row.get("command"), version: fileVersion, points: &points)
                 if case .completeStroke = command { hasStroke = true }
+                if case .completeTabletStroke = command { hasTabletStroke = true }
+                if case .completeTabletStroke(let stroke) = command, stroke.settings.eraserBackground != nil { hasEraserBackground = true }
+                if case .completeStroke(let stroke) = command, stroke.settings.eraserBackground != nil { hasEraserBackground = true }
+                if case .completeTabletStroke(let stroke) = command, stroke.settings.hasRecordedPaintOptions { hasPaintOptions = true }
+                if case .completeStroke(let stroke) = command, stroke.settings.hasRecordedPaintOptions { hasPaintOptions = true }
+                if case .completeStroke(let stroke) = command, stroke.settings.tool.isSponge { hasSpongeStroke = true }
                 if case .channelToSelection = command { hasChannelSelection = true }
                 if case .transformLayer = command { hasLayerTransform = true }
                 if case .transformProjectiveLayer = command { hasProjectiveLayerTransform = true }
@@ -148,6 +208,26 @@ enum RecorderFileCodec {
                 if case .applyColorBalance = command { hasColorBalance = true }
                 if case .applyHueSaturation = command { hasHueSaturation = true }
                 if case .applyBrightnessContrast = command { hasBrightnessContrast = true }
+                if case .applyGaussianBlur = command { hasBlurFilter = true }
+                if case .applyUnsharpMask = command { hasBlurFilter = true }
+                if case .rotateCanvas = command { hasArbitraryRotation = true }
+                if case .smoothSelection = command { hasSmoothSelection = true }
+                if case .adjustment = command { hasAdjustment = true }
+                if case .scaleWithInterpolation = command { hasScaleInterpolation = true }
+                if case .setResolution = command { hasImageResolution = true }
+                if case .resize = command { hasImageResolution = true }
+                if case .cropResize = command { hasCropResize = true }
+                if case .matting = command { hasMatting = true }
+                if case .applyVariations = command { hasVariations = true }
+                if case .colorRange = command { hasColorRange = true }
+                if case .clipping = command { hasClipping = true }
+                if case .applyReplaceColor = command { hasReplaceColor = true }
+                if case .moveLayer = command { hasLayerEdits = true }
+                if case .duplicateLayers = command { hasLayerEdits = true }
+                if case .deleteLayers = command { hasLayerEdits = true }
+                if case .mergeVisible = command { hasLayerEdits = true }
+                if case .addLayerMask = command { hasLayerEdits = true }
+                if case .selectSimilar = command { hasLayerEdits = true }
                 if case .editInk = command { hasInkCommand = true }
                 if case .applyInkLevels = command { hasInkCommand = true }
                 if case .applyInkCurves = command { hasInkCurves = true }
@@ -156,8 +236,28 @@ enum RecorderFileCodec {
                 if case .applyLabCurves = command { hasLabCommand = true }
                 if case .applyLabLevels = command { hasLabCommand = true; hasLabLevels = true }
                 if case .completeLabStroke = command { hasLabCommand = true; hasLabStrokeCommand = true }
+                if case .completeLabLayerStroke = command { hasLabLayerStrokeCommand = true }
+                if case .fillLabLayer = command { hasLabLayerFillCommand = true }
                 if case .labSelection = command { hasLabSelectionCommand = true }
                 let binding = try binding(row.get("binding"))
+                if case .applyLevels = command, case .context = binding {
+                    guard fileVersion >= maskLevelsVersion else {
+                        throw RecorderFileError.invalid("Mask Levels needs recording version 23.")
+                    }
+                    hasMaskLevels = true
+                }
+                if case .applyCurves = command, case .context = binding {
+                    guard fileVersion >= maskCurvesVersion else {
+                        throw RecorderFileError.invalid("Mask Curves needs recording version 24.")
+                    }
+                    hasMaskCurves = true
+                }
+                if case .applyBrightnessContrast = command, case .context = binding {
+                    guard fileVersion >= maskBrightnessContrastVersion else {
+                        throw RecorderFileError.invalid("Mask Brightness/Contrast needs recording version 25.")
+                    }
+                    hasMaskBrightnessContrast = true
+                }
                 try validate(binding, for: command, descriptions: descriptions)
                 if case .ink(let symbol, let identity) = binding {
                     if let seen = inkIdentities[symbol], seen != identity {
@@ -171,9 +271,37 @@ enum RecorderFileCodec {
                     }
                     labIdentities[symbol] = identity
                 }
+                // A produced symbol names the layer this row's command
+                // creates; it exists only after the row runs, so a same-row
+                // or earlier binding must not name it, and producing the
+                // same symbol twice is refused the same way.
+                usedSymbols.formUnion(try referencedSymbols(binding))
+                if let produced = try row.optional("produces").map({ try uuid($0) }) {
+                    guard command == .duplicateLayers || command == .mergeVisible
+                        || command == .clipping(.mergeGroup) else {
+                        throw RecorderFileError.invalid("Only Duplicate Layers, Merge Visible and Merge Group produce a layer.")
+                    }
+                    guard let description = descriptions[produced] else {
+                        throw RecorderFileError.invalid("A produced symbol is missing.")
+                    }
+                    guard description.kind.describesLayer else {
+                        throw RecorderFileError.invalid("A produced symbol must describe a layer.")
+                    }
+                    guard usedSymbols.insert(produced).inserted else {
+                        throw RecorderFileError.invalid("A produced symbol was already bound or produced.")
+                    }
+                    produces = produced
+                } else {
+                    guard command != .duplicateLayers, command != .mergeVisible,
+                          command != .clipping(.mergeGroup) else {
+                        throw RecorderFileError.invalid("Duplicate Layers, Merge Visible and Merge Group need a produced layer symbol.")
+                    }
+                    produces = nil
+                }
                 result = .success(command, binding)
             case "failure", "cancelled":
                 row = try Object(node, required: ["ordinal", "outcome", "reason"])
+                produces = nil
                 let reason = try string(row.get("reason"))
                 result = outcomeName == "failure" ? .failure(reason) : .cancelled(reason)
             default: throw RecorderFileError.invalid("Unknown record outcome.")
@@ -181,7 +309,7 @@ enum RecorderFileCodec {
             guard try integer(row.get("ordinal"), range: 0...RecorderFileLimits.records) == index else {
                 throw RecorderFileError.invalid("Record ordinals must be contiguous from zero.")
             }
-            return .init(ordinal: index, outcome: result)
+            return .init(ordinal: index, outcome: result, produces: produces)
         }
         guard Set(labIdentities.keys).isDisjoint(with: inkIdentities.keys) else {
             throw RecorderFileError.invalid("A symbol cannot bind both Lab and ink commands.")
@@ -200,6 +328,72 @@ enum RecorderFileCodec {
         }
         if fileVersion == labLevelsVersion, !hasLabLevels {
             throw RecorderFileError.invalid("Version 17 requires a successful Lab Levels command.")
+        }
+        if fileVersion == labLayerStrokeVersion, !hasLabLayerStrokeCommand {
+            throw RecorderFileError.invalid("Version 18 requires a successful Lab layer stroke.")
+        }
+        if fileVersion == labLayerFillVersion, !hasLabLayerFillCommand {
+            throw RecorderFileError.invalid("Version 19 requires a successful Lab layer Fill.")
+        }
+        if fileVersion == tabletStrokeVersion, !hasTabletStroke {
+            throw RecorderFileError.invalid("Version 21 requires a successful tablet stroke.")
+        }
+        if fileVersion == eraserBackgroundVersion, !hasEraserBackground {
+            throw RecorderFileError.invalid("Version 22 requires an Eraser stroke with a background color.")
+        }
+        if fileVersion == maskLevelsVersion, !hasMaskLevels {
+            throw RecorderFileError.invalid("Version 23 requires a successful mask Levels command.")
+        }
+        if fileVersion == maskCurvesVersion, !hasMaskCurves {
+            throw RecorderFileError.invalid("Version 24 requires a successful mask Curves command.")
+        }
+        if fileVersion == maskBrightnessContrastVersion, !hasMaskBrightnessContrast {
+            throw RecorderFileError.invalid("Version 25 requires a successful mask Brightness/Contrast command.")
+        }
+        if fileVersion == blurFilterVersion, !hasBlurFilter {
+            throw RecorderFileError.invalid("Version 26 requires a successful Gaussian Blur or Unsharp Mask command.")
+        }
+        if fileVersion == arbitraryRotationVersion, !hasArbitraryRotation {
+            throw RecorderFileError.invalid("Version 28 requires a successful arbitrary canvas rotation.")
+        }
+        if fileVersion == smoothSelectionVersion, !hasSmoothSelection {
+            throw RecorderFileError.invalid("Version 29 requires a successful Smooth Selection command.")
+        }
+        if fileVersion == adjustmentVersion, !hasAdjustment {
+            throw RecorderFileError.invalid("Version 30 requires a successful one-click adjustment.")
+        }
+        if fileVersion == imageResolutionVersion, !hasImageResolution {
+            throw RecorderFileError.invalid("Version 31 requires a successful Image Size resolution command.")
+        }
+        if fileVersion == cropResizeVersion, !hasCropResize {
+            throw RecorderFileError.invalid("Version 32 requires a successful Crop to a target size command.")
+        }
+        if fileVersion == layerEditsVersion, !hasLayerEdits {
+            throw RecorderFileError.invalid("Version 33 requires a successful layer edit command.")
+        }
+        if fileVersion == mattingVersion, !hasMatting {
+            throw RecorderFileError.invalid("Version 34 requires a successful matting command.")
+        }
+        if fileVersion == variationsVersion, !hasVariations {
+            throw RecorderFileError.invalid("Version 35 requires a successful Variations command.")
+        }
+        if fileVersion == colorRangeVersion, !hasColorRange {
+            throw RecorderFileError.invalid("Version 36 requires a successful Color Range command.")
+        }
+        if fileVersion == clippingVersion, !hasClipping {
+            throw RecorderFileError.invalid("Version 37 requires a successful clipping command.")
+        }
+        if fileVersion == replaceColorVersion, !hasReplaceColor {
+            throw RecorderFileError.invalid("Version 38 requires a successful Replace Color command.")
+        }
+        if fileVersion == paintOptionsStrokeVersion, !hasPaintOptions {
+            throw RecorderFileError.invalid("Version 39 requires a successful stroke with paint options.")
+        }
+        if fileVersion == scaleInterpolationVersion, !hasScaleInterpolation {
+            throw RecorderFileError.invalid("Version 27 requires a successful Image Size with a resampling method.")
+        }
+        if fileVersion == spongeStrokeVersion, !hasSpongeStroke {
+            throw RecorderFileError.invalid("Version 20 requires a successful Sponge stroke.")
         }
         // Each extended version requires its own successful command, exactly
         // as version 2 always required a complete stroke.
@@ -281,16 +475,70 @@ enum RecorderFileCodec {
         }
     }
 
-    private static func stroke(_ node: RecorderJSON, points: inout Int) throws -> RecorderStrokeCommand {
+    private static func eraserBackground(_ node: RecorderJSON?, version: Int) throws -> EngineSession.Brush.EraserBackground? {
+        guard let node else { return nil }
+        guard version >= eraserBackgroundVersion else {
+            throw RecorderFileError.invalid("An Eraser background needs recording version 22.")
+        }
+        let color = try Object(node, required: ["red", "green", "blue"])
+        return try .init(red: number(color.get("red")), green: number(color.get("green")), blue: number(color.get("blue")))
+    }
+
+    /// The recorded paint option fields: absent stays absent, present
+    /// fields need version 39.
+    private static func paintOptions(_ settings: Object, version: Int) throws
+        -> (paintMode: String?, spacing: Double?, fade: EngineSession.Brush.Fade?,
+            fadeBackground: EngineSession.Brush.EraserBackground?) {
+        func field(_ key: String) throws -> RecorderJSON? {
+            guard let node = settings.optional(key) else { return nil }
+            guard version >= paintOptionsStrokeVersion else {
+                throw RecorderFileError.invalid("Recorded paint options need recording version 39.")
+            }
+            return node
+        }
+        let paintMode = try field("paintMode").map { try string($0) }
+        let spacing = try field("spacing").map { try number($0) }
+        var fade: EngineSession.Brush.Fade?
+        var fadeBackground: EngineSession.Brush.EraserBackground?
+        if let fadeNode = try field("fade") {
+            let value = try Object(fadeNode, required: ["steps", "target"], optional: ["background"])
+            let steps = try integer(value.get("steps"), range: 1...EngineSession.PaintModes.maxFadeSteps)
+            switch try string(value.get("target")) {
+            case "transparent":
+                guard value.optional("background") == nil else {
+                    throw RecorderFileError.invalid("A transparent fade carries no background color.")
+                }
+                fade = .init(steps: steps, target: .transparent)
+            case "background":
+                guard let node = value.optional("background") else {
+                    throw RecorderFileError.invalid("A fade to the background needs the background color.")
+                }
+                let color = try Object(node, required: ["red", "green", "blue"])
+                fadeBackground = try .init(red: number(color.get("red")), green: number(color.get("green")),
+                                           blue: number(color.get("blue")))
+                fade = .init(steps: steps, target: .background)
+            default:
+                throw RecorderFileError.invalid("Unknown recorded fade target.")
+            }
+        }
+        return (paintMode, spacing, fade, fadeBackground)
+    }
+
+    private static func stroke(_ node: RecorderJSON, version: Int, points: inout Int) throws -> RecorderStrokeCommand {
         let value = try Object(node, required: ["tag", "settings", "facts", "first", "batches"])
         let settings = try Object(value.get("settings"),
-            required: ["tool", "size", "opacity", "red", "green", "blue", "pressureSize", "antiErase"], optional: ["hardness"])
+            required: ["tool", "size", "opacity", "red", "green", "blue", "pressureSize", "antiErase"],
+            optional: ["hardness", "eraserBackground", "paintMode", "spacing", "fade"])
+        let options = try paintOptions(settings, version: version)
         guard let tool = RecorderStrokeCommand.Tool(rawValue: try string(settings.get("tool"))),
               let brush = try RecorderStrokeCommand.Settings(tool: tool, size: number(settings.get("size")),
                   opacity: number(settings.get("opacity")), red: number(settings.get("red")),
                   green: number(settings.get("green")), blue: number(settings.get("blue")),
                   hardness: settings.optional("hardness").map { try number($0) },
-                  pressureSize: bool(settings.get("pressureSize")), antiErase: bool(settings.get("antiErase"))) else {
+                  pressureSize: bool(settings.get("pressureSize")), antiErase: bool(settings.get("antiErase")),
+                  eraserBackground: eraserBackground(settings.optional("eraserBackground"), version: version),
+                  paintMode: options.paintMode, spacing: options.spacing,
+                  fade: options.fade, fadeBackground: options.fadeBackground) else {
             throw RecorderFileError.invalid("Invalid recorded brush settings.")
         }
         let facts = try Object(value.get("facts"), required: ["brush", "fingerprint"])
@@ -477,6 +725,64 @@ enum RecorderFileCodec {
     }
 
 
+    private static func tabletStroke(_ node: RecorderJSON, version: Int, points: inout Int) throws -> RecorderTabletStrokeCommand {
+        let value = try Object(node, required: ["tag", "settings", "facts", "first", "batches"])
+        let settings = try Object(value.get("settings"),
+            required: ["tool", "size", "opacity", "red", "green", "blue", "pressureSize", "antiErase"],
+            optional: ["hardness", "eraserBackground", "paintMode", "spacing", "fade"])
+        let options = try paintOptions(settings, version: version)
+        guard let tool = RecorderStrokeCommand.Tool(rawValue: try string(settings.get("tool"))) else {
+            throw RecorderFileError.invalid("Invalid recorded tablet brush tool.")
+        }
+        guard let brush = try RecorderStrokeCommand.Settings(tool: tool, size: number(settings.get("size")),
+                  opacity: number(settings.get("opacity")), red: number(settings.get("red")),
+                  green: number(settings.get("green")), blue: number(settings.get("blue")),
+                  hardness: settings.optional("hardness").map { try number($0) },
+                  pressureSize: bool(settings.get("pressureSize")), antiErase: bool(settings.get("antiErase")),
+                  eraserBackground: eraserBackground(settings.optional("eraserBackground"), version: version),
+                  paintMode: options.paintMode, spacing: options.spacing,
+                  fade: options.fade, fadeBackground: options.fadeBackground) else {
+            throw RecorderFileError.invalid("Invalid recorded tablet brush settings.")
+        }
+        let facts = try Object(value.get("facts"), required: ["brush", "fingerprint"])
+        let identity = try Object(facts.get("brush"), required: ["name", "isInternal"], optional: ["collection"])
+        let name = try string(identity.get("name"), native: true)
+        let collection = try identity.optional("collection").map { try string($0, native: true) }
+        let fingerprint = try string(facts.get("fingerprint"))
+        guard !name.isEmpty, fingerprint.utf8.count == 64,
+              fingerprint.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw RecorderFileError.invalid("Invalid recorded brush identity or fingerprint.")
+        }
+        let capture = EngineSession.StrokeCaptureFacts(brush: .init(name: name, collection: collection,
+            isInternal: try bool(identity.get("isInternal"))), fingerprint: fingerprint)
+
+        guard RecorderFileLimits.points - points >= 1 else { throw RecorderFileError.invalid("Invalid tablet stroke point count.") }
+        let batchLimit = min(RecorderTabletStrokeAccumulator.maximumPoints - 1, RecorderFileLimits.points - points - 1)
+        let batchNodes = try array(value.get("batches"), maximum: batchLimit)
+        var count = 1
+        for batch in batchNodes {
+            let samples = try array(batch, maximum: 4096)
+            guard !samples.isEmpty, samples.count <= 4096, samples.count <= RecorderFileLimits.points - points - count else {
+                throw RecorderFileError.invalid("Invalid tablet stroke batch or point count.")
+            }
+            count += samples.count
+        }
+        guard count <= RecorderTabletStrokeAccumulator.maximumPoints else {
+            throw RecorderFileError.invalid("Invalid tablet stroke point count.")
+        }
+
+        let first = try labStrokePoint(value.get("first"))
+        let batches = try batchNodes.map { batch -> [RecorderTabletStrokeTrace.Point] in
+            try array(batch, maximum: 4096).map(labStrokePoint)
+        }
+        let trace = RecorderTabletStrokeTrace(first: first, batches: batches)
+        let consumed = try RecorderFileLimits.tabletStrokePointCount(trace, remaining: RecorderFileLimits.points - points)
+        let stroke = try RecorderTabletStrokeCommand(settings: brush, trace: trace, facts: capture).validated()
+        points += consumed
+        return stroke
+    }
+
+
     private static func command(_ node: RecorderJSON, version: Int, points: inout Int) throws -> RecorderFileCommand {
         switch try tag(node) {
         case "selectionShape":
@@ -516,6 +822,21 @@ enum RecorderFileCodec {
             case .all, .none, .invert, .sharpen, .fromAlpha: break
             }
             return .selectCommand(selection, radius: radius)
+        case "smoothSelection":
+            guard version >= smoothSelectionVersion else {
+                throw RecorderFileError.invalid("A Smooth Selection needs recording version 29.")
+            }
+            let value = try Object(node, required: ["tag", "radius"])
+            return .smoothSelection(radius: try integer(value.get("radius"), range: 1...EngineSession.selectionSmoothMaxRadius))
+        case "adjustment":
+            guard version >= adjustmentVersion else {
+                throw RecorderFileError.invalid("A one-click adjustment needs recording version 30.")
+            }
+            let value = try Object(node, required: ["tag", "adjustment", "background"])
+            guard let adjustment = RecorderFileCommand.Adjustment(rawValue: try string(value.get("adjustment"))) else {
+                throw RecorderFileError.invalid("Unknown one-click adjustment.")
+            }
+            return .adjustment(adjustment, background: try color(value.get("background")))
         case "transformImage":
             let value = try Object(node, required: ["tag", "transform"])
             guard let transform = RecorderFileCommand.Transform(rawValue: try string(value.get("transform"))) else { throw RecorderFileError.invalid("Unknown image transform.") }
@@ -523,6 +844,52 @@ enum RecorderFileCodec {
         case "scale":
             let value = try Object(node, required: ["tag", "width", "height"])
             return .scale(width: try integer(value.get("width"), range: 1...524288), height: try integer(value.get("height"), range: 1...524288))
+        case "scaleWithInterpolation":
+            guard version >= scaleInterpolationVersion else {
+                throw RecorderFileError.invalid("Image Size with a resampling method needs recording version 27.")
+            }
+            let value = try Object(node, required: ["tag", "width", "height", "interpolation"])
+            guard let interpolation = RecorderFileCommand.LayerInterpolation(rawValue: try string(value.get("interpolation"))) else {
+                throw RecorderFileError.invalid("Unknown Image Size resampling method.")
+            }
+            return .scaleWithInterpolation(width: try integer(value.get("width"), range: 1...524288),
+                                           height: try integer(value.get("height"), range: 1...524288),
+                                           interpolation: interpolation)
+        case "setResolution":
+            guard version >= imageResolutionVersion else {
+                throw RecorderFileError.invalid("Image Size with a resolution needs recording version 31.")
+            }
+            let value = try Object(node, required: ["tag", "x", "y"])
+            let x = try number(value.get("x")), y = try number(value.get("y"))
+            guard ImageSizeModel.isValidResolution(x), ImageSizeModel.isValidResolution(y) else {
+                throw RecorderFileError.invalid("A recorded resolution is outside the engine's range.")
+            }
+            return .setResolution(x: x, y: y)
+        case "resize":
+            guard version >= imageResolutionVersion else {
+                throw RecorderFileError.invalid("Image Size with a resolution needs recording version 31.")
+            }
+            let value = try Object(node, required: ["tag", "width", "height", "xResolution", "yResolution", "interpolation"])
+            guard let interpolation = RecorderFileCommand.LayerInterpolation(rawValue: try string(value.get("interpolation"))) else {
+                throw RecorderFileError.invalid("Unknown Image Size resampling method.")
+            }
+            let x = try number(value.get("xResolution")), y = try number(value.get("yResolution"))
+            guard ImageSizeModel.isValidResolution(x), ImageSizeModel.isValidResolution(y) else {
+                throw RecorderFileError.invalid("A recorded resolution is outside the engine's range.")
+            }
+            return .resize(width: try integer(value.get("width"), range: 1...524288),
+                           height: try integer(value.get("height"), range: 1...524288),
+                           xResolution: x, yResolution: y, interpolation: interpolation)
+        case "rotateCanvas":
+            guard version >= arbitraryRotationVersion else {
+                throw RecorderFileError.invalid("An arbitrary canvas rotation needs recording version 28.")
+            }
+            let value = try Object(node, required: ["tag", "degrees", "fill"])
+            let degrees = try number(value.get("degrees"))
+            guard EngineSession.isValidCanvasRotation(degrees) else {
+                throw RecorderFileError.invalid("Invalid canvas rotation angle.")
+            }
+            return .rotateCanvas(degrees: degrees, fill: try color(value.get("fill")))
         case "resizeCanvas":
             let value = try Object(node, required: ["tag", "width", "height", "offset", "fill"])
             let offset = try point(value.get("offset"))
@@ -539,6 +906,109 @@ enum RecorderFileCodec {
             for coordinate in [x, y, width, height, x + width, y + height] { try nativeInteger(coordinate) }
             guard width >= 1, height >= 1 else { throw RecorderFileError.invalid("The rounded crop rectangle is empty.") }
             return .crop(rectangle)
+        case "cropResize":
+            guard version >= cropResizeVersion else {
+                throw RecorderFileError.invalid("A crop to a target size needs recording version 32.")
+            }
+            let value = try Object(node, required: ["tag", "rect", "width", "height", "interpolation"],
+                                   optional: ["xResolution", "yResolution"])
+            guard let interpolation = RecorderFileCommand.LayerInterpolation(rawValue: try string(value.get("interpolation"))) else {
+                throw RecorderFileError.invalid("Unknown resampling method.")
+            }
+            let rectangle = try rect(value.get("rect"))
+            let cropX = min(rectangle.x, rectangle.x + rectangle.width).rounded()
+            let cropY = min(rectangle.y, rectangle.y + rectangle.height).rounded()
+            let cropWidth = abs(rectangle.width).rounded(), cropHeight = abs(rectangle.height).rounded()
+            for coordinate in [cropX, cropY, cropWidth, cropHeight, cropX + cropWidth, cropY + cropHeight] { try nativeInteger(coordinate) }
+            guard cropWidth >= 1, cropHeight >= 1 else { throw RecorderFileError.invalid("The rounded crop rectangle is empty.") }
+            // Both resolutions or neither: neither keeps the image's own.
+            let x = try value.optional("xResolution").map { try number($0) }
+            let y = try value.optional("yResolution").map { try number($0) }
+            guard (x == nil) == (y == nil) else {
+                throw RecorderFileError.invalid("A crop to a target size needs both resolutions or neither.")
+            }
+            if let x, let y, !ImageSizeModel.isValidResolution(x) || !ImageSizeModel.isValidResolution(y) {
+                throw RecorderFileError.invalid("A recorded resolution is outside the engine's range.")
+            }
+            return .cropResize(rect: rectangle,
+                               width: try integer(value.get("width"), range: 1...524288),
+                               height: try integer(value.get("height"), range: 1...524288),
+                               xResolution: x, yResolution: y, interpolation: interpolation)
+        case "moveLayer":
+            guard version >= layerEditsVersion else {
+                throw RecorderFileError.invalid("A layer move needs recording version 33.")
+            }
+            let value = try Object(node, required: ["tag", "offset"])
+            let offset = try Object(value.get("offset"), required: ["x", "y"])
+            return .moveLayer(offset: .init(x: try integer(offset.get("x"), range: -524288...524288),
+                                            y: try integer(offset.get("y"), range: -524288...524288)))
+        case "duplicateLayers":
+            guard version >= layerEditsVersion else {
+                throw RecorderFileError.invalid("Duplicate Layers needs recording version 33.")
+            }
+            _ = try Object(node, required: ["tag"])
+            return .duplicateLayers
+        case "deleteLayers":
+            guard version >= layerEditsVersion else {
+                throw RecorderFileError.invalid("Delete Layers needs recording version 33.")
+            }
+            _ = try Object(node, required: ["tag"])
+            return .deleteLayers
+        case "mergeVisible":
+            guard version >= layerEditsVersion else {
+                throw RecorderFileError.invalid("Merge Visible needs recording version 33.")
+            }
+            _ = try Object(node, required: ["tag"])
+            return .mergeVisible
+        case "addLayerMask":
+            guard version >= layerEditsVersion else {
+                throw RecorderFileError.invalid("Add Layer Mask needs recording version 33.")
+            }
+            let value = try Object(node, required: ["tag", "source", "edit"])
+            guard let source = RecorderFileCommand.MaskSource(rawValue: try string(value.get("source"))) else {
+                throw RecorderFileError.invalid("Unknown layer mask source.")
+            }
+            return .addLayerMask(source: source, edit: try bool(value.get("edit")))
+        case "selectSimilar":
+            guard version >= layerEditsVersion else {
+                throw RecorderFileError.invalid("Select Similar needs recording version 33.")
+            }
+            let value = try Object(node, required: ["tag", "threshold", "antialias", "sampleMerged"])
+            let threshold = try number(value.get("threshold"))
+            guard threshold.isFinite, (0...1).contains(threshold) else {
+                throw RecorderFileError.invalid("A Similar threshold must be finite and inside 0...1.")
+            }
+            return .selectSimilar(threshold: threshold, antialias: try bool(value.get("antialias")),
+                                  sampleMerged: try bool(value.get("sampleMerged")))
+        case "matting":
+            guard version >= mattingVersion else {
+                throw RecorderFileError.invalid("A matting command needs recording version 34.")
+            }
+            let value = try Object(node, required: ["tag", "operation"], optional: ["width"])
+            guard let operation = RecorderFileCommand.Matting(rawValue: try string(value.get("operation"))) else {
+                throw RecorderFileError.invalid("Unknown matting operation.")
+            }
+            let width = try value.optional("width").map { try integer($0, range: 1...200) }
+            switch operation {
+            case .defringe:
+                guard width != nil else {
+                    throw RecorderFileError.invalid("Defringe needs a width from 1 to 200.")
+                }
+            case .removeBlackMatte, .removeWhiteMatte:
+                guard width == nil else {
+                    throw RecorderFileError.invalid("Remove Black Matte and Remove White Matte take no width.")
+                }
+            }
+            return .matting(operation, width: width)
+        case "clipping":
+            guard version >= clippingVersion else {
+                throw RecorderFileError.invalid("A clipping command needs recording version 37.")
+            }
+            let value = try Object(node, required: ["tag", "command"])
+            guard let command = RecorderFileCommand.Clipping(rawValue: try string(value.get("command"))) else {
+                throw RecorderFileError.invalid("Unknown clipping command.")
+            }
+            return .clipping(command)
         case "layerProperties":
             let value = try Object(node, required: ["tag", "properties"])
             let properties = try Object(value.get("properties"), required: [], optional: ["name", "visible", "opacity", "mode"])
@@ -599,10 +1069,42 @@ enum RecorderFileCodec {
             guard version >= hueSaturationVersion else { throw RecorderFileError.invalid("A Hue/Saturation command needs recording version 9.") }
             let value = try Object(node, required: ["tag", "settings"])
             return .applyHueSaturation(try hueSaturation(value.get("settings")))
+        case "applyVariations":
+            guard version >= variationsVersion else { throw RecorderFileError.invalid("A Variations command needs recording version 35.") }
+            let value = try Object(node, required: ["tag", "settings"])
+            return .applyVariations(try variations(value.get("settings")))
+        case "colorRange":
+            guard version >= colorRangeVersion else { throw RecorderFileError.invalid("A Color Range command needs recording version 36.") }
+            let value = try Object(node, required: ["tag", "mode", "fuzziness", "invert", "samples"])
+            guard let mode = RecorderColorRangeValue.Mode(rawValue: try string(value.get("mode"))) else {
+                throw RecorderFileError.invalid("Unknown color range mode.")
+            }
+            let samples = try array(value.get("samples")).map { node -> RecorderColorRangeValue.Sample in
+                let sample = try Object(node, required: ["red", "green", "blue", "subtract"])
+                return RecorderColorRangeValue.Sample(red: try number(sample.get("red")),
+                                                      green: try number(sample.get("green")),
+                                                      blue: try number(sample.get("blue")),
+                                                      subtract: try bool(sample.get("subtract")))
+            }
+            return .colorRange(try RecorderColorRangeValue(mode: mode,
+                fuzziness: try number(value.get("fuzziness")),
+                invert: try bool(value.get("invert")), samples: samples).validated())
         case "applyBrightnessContrast":
             guard version >= brightnessContrastVersion else { throw RecorderFileError.invalid("A Brightness/Contrast command needs recording version 10.") }
             let value = try Object(node, required: ["tag", "settings"])
             return .applyBrightnessContrast(try brightnessContrast(value.get("settings")))
+        case "applyReplaceColor":
+            guard version >= replaceColorVersion else { throw RecorderFileError.invalid("A Replace Color command needs recording version 38.") }
+            let value = try Object(node, required: ["tag", "settings"])
+            return .applyReplaceColor(try replaceColor(value.get("settings")))
+        case "applyGaussianBlur":
+            guard version >= blurFilterVersion else { throw RecorderFileError.invalid("A Gaussian Blur command needs recording version 26.") }
+            let value = try Object(node, required: ["tag", "settings"])
+            return .applyGaussianBlur(try gaussianBlur(value.get("settings")))
+        case "applyUnsharpMask":
+            guard version >= blurFilterVersion else { throw RecorderFileError.invalid("An Unsharp Mask command needs recording version 26.") }
+            let value = try Object(node, required: ["tag", "settings"])
+            return .applyUnsharpMask(try unsharpMask(value.get("settings")))
         case "editInk":
             guard version >= inkVersion else { throw RecorderFileError.invalid("An ink edit needs recording version 11.") }
             let value = try Object(node, required: ["tag", "operation", "intensity", "opacity"])
@@ -658,6 +1160,16 @@ enum RecorderFileCodec {
         case "completeInkStroke":
             guard version >= inkStrokeVersion else { throw RecorderFileError.invalid("An ink stroke needs recording version 16.") }
             return .completeInkStroke(try inkStroke(node, points: &points))
+        case "fillLabLayer":
+            guard version >= labLayerFillVersion else { throw RecorderFileError.invalid("A Lab layer Fill needs recording version 19.") }
+            let value = try Object(node, required: ["tag", "color", "opacity"])
+            return .fillLabLayer(try RecorderLabLayerFillValue(color: color(value.get("color")),
+                                                              opacity: number(value.get("opacity"))).validated())
+        case "completeLabLayerStroke":
+            guard version >= labLayerStrokeVersion else { throw RecorderFileError.invalid("A Lab layer stroke needs recording version 18.") }
+            let shared = try inkStroke(node, points: &points)
+            return .completeLabLayerStroke(try RecorderLabLayerStrokeCommand(settings: shared.settings,
+                trace: shared.trace, facts: shared.facts).validated())
         case "completeLabStroke":
             guard version >= labStrokeVersion else { throw RecorderFileError.invalid("A Lab stroke needs recording version 14.") }
             return .completeLabStroke(try labStroke(node, points: &points))
@@ -667,9 +1179,16 @@ enum RecorderFileCodec {
         case "labSelectCommand":
             guard version >= labSelectionVersion else { throw RecorderFileError.invalid("A Lab selection needs recording version 15.") }
             return .labSelection(try labSelectCommand(node))
+        case "completeTabletStroke":
+            guard version >= tabletStrokeVersion else { throw RecorderFileError.invalid("A tablet stroke needs recording version 21.") }
+            return .completeTabletStroke(try tabletStroke(node, version: version, points: &points))
         case "completeStroke":
             guard version >= strokeVersion else { throw RecorderFileError.invalid("A complete stroke needs recording version 2.") }
-            return .completeStroke(try stroke(node, points: &points))
+            let value = try stroke(node, version: version, points: &points)
+            guard !value.settings.tool.isSponge || version >= spongeStrokeVersion else {
+                throw RecorderFileError.invalid("A Sponge stroke needs recording version 20.")
+            }
+            return .completeStroke(value)
         default: throw RecorderFileError.invalid("Unknown semantic command; use a compatible Glims version.")
         }
     }
@@ -746,6 +1265,23 @@ enum RecorderFileCodec {
             preserveLuminosity: bool(value.get("preserveLuminosity"))).validated()
     }
 
+    /// Whole Variations values: all three tonal ranges plus the master
+    /// lightness and saturation. Every correction follows the same finite
+    /// −1...1 contract as the native typed settings, and an identity is
+    /// refused because it changes nothing.
+    private static func variations(_ node: RecorderJSON) throws -> RecorderVariationsValue {
+        let value = try Object(node, required: ["shadows", "midtones", "highlights", "lightness", "saturation"])
+        func range(_ key: String) throws -> RecorderVariationsValue.Range {
+            let source = try Object(value.get(key), required: ["cyanRed", "magentaGreen", "yellowBlue"])
+            return try RecorderVariationsValue.Range(cyanRed: number(source.get("cyanRed")),
+                magentaGreen: number(source.get("magentaGreen")),
+                yellowBlue: number(source.get("yellowBlue"))).validated()
+        }
+        return try RecorderVariationsValue(shadows: range("shadows"), midtones: range("midtones"),
+            highlights: range("highlights"), lightness: number(value.get("lightness")),
+            saturation: number(value.get("saturation"))).validated()
+    }
+
     /// Whole Hue/Saturation values: the global overlap plus every named
     /// range with its three signed corrections. Corrections follow the same
     /// finite −1...1 contract as the native typed settings; overlap follows
@@ -770,6 +1306,43 @@ enum RecorderFileCodec {
         let value = try Object(node, required: ["brightness", "contrast"])
         return try RecorderBrightnessContrastValue(brightness: number(value.get("brightness")),
             contrast: number(value.get("contrast"))).validated()
+    }
+
+    /// Whole Replace Color values: fuzziness, the sampled colors and the
+    /// three corrections. Every field follows the same finite contract as
+    /// the native typed settings.
+    private static func replaceColor(_ node: RecorderJSON) throws -> RecorderReplaceColorValue {
+        let value = try Object(node, required: ["fuzziness", "samples", "hue", "saturation", "lightness"])
+        let samples = try array(value.get("samples")).map { node -> RecorderReplaceColorValue.Sample in
+            let sample = try Object(node, required: ["red", "green", "blue", "subtract"])
+            return RecorderReplaceColorValue.Sample(red: try number(sample.get("red")),
+                                                     green: try number(sample.get("green")),
+                                                     blue: try number(sample.get("blue")),
+                                                     subtract: try bool(sample.get("subtract")))
+        }
+        return try RecorderReplaceColorValue(fuzziness: try number(value.get("fuzziness")),
+            samples: samples, hue: try number(value.get("hue")),
+            saturation: try number(value.get("saturation")),
+            lightness: try number(value.get("lightness"))).validated()
+    }
+
+    /// Whole Gaussian Blur values: both sizes and the owned kernel, edge and
+    /// clipping choices.
+    private static func gaussianBlur(_ node: RecorderJSON) throws -> RecorderGaussianBlurValue {
+        let value = try Object(node, required: ["deviationX", "deviationY", "kernel", "abyss", "clipsToInput"])
+        guard let kernel = RecorderGaussianBlurValue.Kernel(rawValue: try string(value.get("kernel"))),
+              let abyss = RecorderGaussianBlurValue.Abyss(rawValue: try string(value.get("abyss"))) else {
+            throw RecorderFileError.invalid("Unknown Gaussian Blur choice.")
+        }
+        return try RecorderGaussianBlurValue(deviationX: number(value.get("deviationX")),
+            deviationY: number(value.get("deviationY")), kernel: kernel, abyss: abyss,
+            clipsToInput: bool(value.get("clipsToInput"))).validated()
+    }
+
+    private static func unsharpMask(_ node: RecorderJSON) throws -> RecorderUnsharpMaskValue {
+        let value = try Object(node, required: ["radius", "amount", "threshold"])
+        return try RecorderUnsharpMaskValue(radius: number(value.get("radius")), amount: number(value.get("amount")),
+            threshold: number(value.get("threshold"))).validated()
     }
 
     private static func descriptionKind(_ node: RecorderJSON) throws -> RecorderTargetDescription.Kind {
@@ -886,7 +1459,7 @@ enum RecorderFileCodec {
     private static func validate(_ binding: RecorderBindingDescription, for command: RecorderFileCommand,
                                  descriptions: [UUID: RecorderTargetDescription]) throws {
         for id in try referencedSymbols(binding) where descriptions[id] == nil { throw RecorderFileError.invalid("A binding references a missing symbol.") }
-        func layer(_ id: UUID) -> Bool { descriptions[id].map { $0.kind != .channel && $0.kind != .quickMask } ?? false }
+        func layer(_ id: UUID) -> Bool { descriptions[id].map { $0.kind.describesLayer } ?? false }
         switch (command, binding) {
         case (.layerProperties, .layer(let id)):
             guard layer(id) else { throw RecorderFileError.invalid("Layer properties need a layer description.") }
@@ -909,8 +1482,29 @@ enum RecorderFileCodec {
         case (.applyBrightnessContrast, .layer(let id)):
             guard layer(id) else { throw RecorderFileError.invalid("A Brightness/Contrast adjustment needs a layer description.") }
             return
+        case (.applyGaussianBlur, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("A Gaussian Blur needs a layer description.") }
+            return
+        case (.applyUnsharpMask, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("An Unsharp Mask needs a layer description.") }
+            return
+        case (.applyReplaceColor, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("A Replace Color adjustment needs a layer description.") }
+            return
         case (.channelToSelection, .channel(let id)):
             guard descriptions[id]?.kind == .channel else { throw RecorderFileError.invalid("Channel to Selection needs a channel description.") }
+            return
+        case (.fillLabLayer(let fill), .layer(let id)):
+            guard descriptions[id]?.kind == .pixel else { throw RecorderFileError.invalid("A Lab layer Fill needs a pixel layer description.") }
+            _ = try fill.validated()
+            return
+        case (.completeLabLayerStroke(let stroke), .layer(let id)):
+            guard descriptions[id]?.kind == .pixel else { throw RecorderFileError.invalid("A Lab layer stroke needs a pixel layer description.") }
+            _ = try stroke.validated()
+            return
+        case (.completeTabletStroke(let stroke), .layer(let id)):
+            guard descriptions[id]?.kind == .pixel else { throw RecorderFileError.invalid("A tablet stroke needs a pixel layer description.") }
+            _ = try stroke.validated()
             return
         case (.completeStroke, .layer(let id)):
             guard descriptions[id]?.kind == .pixel else { throw RecorderFileError.invalid("A complete stroke needs a pixel layer description.") }
@@ -950,8 +1544,39 @@ enum RecorderFileCodec {
             return
         case (.selectColor(_, let options), .context) where !options.sampleMerged: break
         case (.selectCommand(.fromAlpha, _), .context): break
+        case (.applyLevels, .context(let context)), (.applyCurves, .context(let context)),
+             (.applyBrightnessContrast, .context(let context)):
+            guard case .mask = context.target, !context.quickMask.enabled else {
+                throw RecorderFileError.invalid("A mask adjustment needs an editing layer mask.")
+            }
         case (.labSelection, .none): return
-        case (.selectionShape, .none), (.selectColor, .none), (.selectCommand, .none), (.transformImage, .none), (.scale, .none), (.resizeCanvas, .none), (.crop, .none):
+        case (.moveLayer, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("A layer move needs a layer description.") }
+            return
+        case (.duplicateLayers, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("Duplicate Layers needs a layer description.") }
+            return
+        case (.deleteLayers, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("Delete Layers needs a layer description.") }
+            return
+        case (.addLayerMask, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("Add Layer Mask needs a layer description.") }
+            return
+        case (.matting, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("A matting command needs a layer description.") }
+            return
+        case (.clipping, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("A clipping command needs a layer description.") }
+            return
+        case (.applyVariations, .layer(let id)):
+            guard layer(id) else { throw RecorderFileError.invalid("A Variations command needs a layer description.") }
+            return
+        case (.mergeVisible, .none): return
+        case (.colorRange, .none): return
+        case (.selectSimilar(_, _, let sampleMerged), .none) where sampleMerged: return
+        case (.selectSimilar(_, _, let sampleMerged), .context) where !sampleMerged: break
+        case (.adjustment, .context): break
+        case (.selectionShape, .none), (.selectColor, .none), (.selectCommand, .none), (.smoothSelection, .none), (.transformImage, .none), (.rotateCanvas, .none), (.scale, .none), (.scaleWithInterpolation, .none), (.setResolution, .none), (.resize, .none), (.resizeCanvas, .none), (.crop, .none), (.cropResize, .none):
             if case .selectColor(_, let options) = command, !options.sampleMerged { throw RecorderFileError.invalid("Drawable color selection needs a context.") }
             if case .selectCommand(.fromAlpha, _) = command { throw RecorderFileError.invalid("Select Alpha needs a context.") }
             return

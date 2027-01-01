@@ -11,9 +11,10 @@ final class ToolHintPolicyTests: XCTestCase {
             .rectangleSelect: "Select rectangle. Shift adds; Option subtracts; Shift-Option intersects.",
             .ellipseSelect: "Select ellipse. Shift adds; Option subtracts; Shift-Option intersects.",
             .lasso: "Select freehand area. Shift adds; Option subtracts; Shift-Option intersects.",
+            .polygonLasso: "Select straight-edged area. Shift adds; Option subtracts; Shift-Option intersects.",
             .magicWand: "Select connected colors. Shift adds; Option subtracts; Shift-Option intersects.",
             .selectByColor: "Select matching colors. Shift adds; Option subtracts; Shift-Option intersects.",
-            .eyedropper: "Click or drag to sample the foreground color.",
+            .eyedropper: "Click or drag to sample the foreground color. Option samples the background color.",
             .text: "Click to add or edit text.",
             .path: "Click to add an anchor; drag for handles. Shift-click selects or starts a subpath.",
             .paintbrush: "Drag to apply brush. Option samples color; [ ] changes size.",
@@ -31,6 +32,7 @@ final class ToolHintPolicyTests: XCTestCase {
             .spongeSaturate: "Drag to change saturation on RGB pixels; Opacity sets strength; [ ] changes size.",
             .gradient: "Drag the gradient endpoints; release to apply.",
             .bucketFill: "Click to fill using the Paint Bucket options.",
+            .line: "Drag to draw a line in the foreground color. Shift keeps 45-degree angles.",
             .hand: "Drag to pan the view.",
             .zoom: "Click to zoom in. Option-click zooms out."
         ]
@@ -61,6 +63,20 @@ final class ToolHintPolicyTests: XCTestCase {
         XCTAssertEqual(ToolHintPolicy.hint(tool: .heal, phase: .idle, flags: .option), "Option-click to set the heal source.")
         XCTAssertEqual(ToolHintPolicy.hint(tool: .paintbrush, phase: .dragging, flags: .option),
             "Drag to apply brush; release to finish.")
+    }
+
+    func testLayeredLabBrushHintsMatchSamplingCapability() {
+        XCTAssertEqual(ToolHintPolicy.hint(tool: .paintbrush, phase: .idle, flags: .option,
+            mode: .lab, layout: .layeredLab, canSampleLayeredLab: true),
+            "Option-click or drag to sample the foreground color.")
+        XCTAssertEqual(ToolHintPolicy.hint(tool: .paintbrush, phase: .idle, flags: .option,
+            mode: .lab, layout: .layeredLab, canSampleLayeredLab: false),
+            "Release Option to paint the selected Lab layer.")
+        XCTAssertEqual(ToolHintPolicy.hint(tool: .paintbrush, phase: .idle, flags: [],
+            mode: .lab, layout: .layeredLab, canSampleLayeredLab: true),
+            "Paint the selected Lab layer. Option samples color; [ ] changes size.")
+        XCTAssertTrue(ToolHintPolicy.hint(tool: .paintbrush, phase: .idle, flags: [],
+            mode: .lab).contains("physical Lab value"))
     }
 
     func testActualTemporaryToolPrecedenceAndModifierRelease() {

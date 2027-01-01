@@ -111,7 +111,7 @@ xcrun clang++ -dynamiclib -o "$OUT/libglimsengine.dylib" \
   -Wl,-exported_symbol,_glims_engine_get_api || die "linking the adapter failed"
 
 echo "==> Building the conformance tests and the performance pass"
-for program in engine-tests engine-perf; do
+for program in engine-tests engine-perf bitmap-psd-engine-tests duotone-preservation-tests duotone-export-tests psd-composite-tests; do
   xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I"$INCLUDE" \
     "$ROOT/Engine/tests/$program.c" -o "$OUT/glims-$program" || die "building $program failed"
 done
@@ -121,6 +121,11 @@ xcrun clang @"$OUT/compile.rsp" -I"$ROOT/Engine" -std=c11 -O2 -Wall -Wextra \
   -c "$ROOT/Engine/tests/xcf-compressed-tests.c" -o "$OUT/xcf-compressed-tests.o"
 xcrun clang++ -o "$OUT/glims-xcf-compressed-tests" "$OUT/xcf-compressed-tests.o" \
   "$OUT/obj/xcf-compressed.o" "$OUT/obj/xcf-gzip.o" @"$OUT/link.rsp"
+
+# Seed babl's fish cache with lossy paths for the export reruns below.
+xcrun clang @"$OUT/compile.rsp" -std=c11 -O2 -Wall -Wextra \
+  -c "$ROOT/Engine/tests/babl-path-seed.c" -o "$OUT/babl-path-seed.o"
+xcrun clang++ -o "$OUT/glims-babl-path-seed" "$OUT/babl-path-seed.o" @"$OUT/link.rsp"
 
 # Exercise TIFF chain filtering and malformed-file admission without GIMP.
 xcrun clang @"$OUT/compile.rsp" -I"$ROOT/Engine" -std=c11 -O2 -Wall -Wextra \
@@ -148,6 +153,92 @@ if [[ "$MODE" == test ]]; then
     die "plug-ins reported load errors during the tests; see $OUT/test.log"
   criticals="$(grep -c "CRITICAL" "$OUT/test.log" || true)"
   (( criticals == 0 )) || echo "!! $criticals GLib CRITICAL message(s) during the tests; see $OUT/test.log"
+  # The Color Range kernel is pure C, so its harness runs alongside the
+  # engine suites without starting GIMP.
+  status=0
+  run_with_timeout 120 "$OUT/color-range-math-test.log" \
+    python3 "$ROOT/scripts/test-color-range-math.py" || status=$?
+  cat "$OUT/color-range-math-test.log"
+  (( status == 0 )) || die "the Color Range math tests failed (status $status)"
+  # The Replace Color kernel is pure C too, and shares the Color Range
+  # weight kernel.
+  status=0
+  run_with_timeout 120 "$OUT/replace-color-math-test.log" \
+    python3 "$ROOT/scripts/test-replace-color-math.py" || status=$?
+  cat "$OUT/replace-color-math-test.log"
+  (( status == 0 )) || die "the Replace Color math tests failed (status $status)"
+  # The Apply Image kernel is pure C too; its harness includes the facade
+  # header for GlimsBlendMode.
+  status=0
+  run_with_timeout 120 "$OUT/apply-image-math-test.log" \
+    python3 "$ROOT/scripts/test-apply-image-math.py" || status=$?
+  cat "$OUT/apply-image-math-test.log"
+  (( status == 0 )) || die "the Apply Image math tests failed (status $status)"
+  # The Trap kernel is pure C too.
+  status=0
+  run_with_timeout 120 "$OUT/trap-math-test.log" \
+    python3 "$ROOT/scripts/test-trap-math.py" || status=$?
+  cat "$OUT/trap-math-test.log"
+  (( status == 0 )) || die "the Trap math tests failed (status $status)"
+  status=0
+  run_with_timeout 600 "$OUT/recorder-paint-options-test.log" \
+    python3 "$ROOT/scripts/test-recorder-paint-options.py" --ref "$REF" \
+      --adapter-root "$ADAPTER_ROOT" --timeout 400 || status=$?
+  cat "$OUT/recorder-paint-options-test.log"
+  (( status == 0 )) || die "the paint-option Recorder capture tests failed (status $status)"
+  # Each native runner below starts the engine cold with a fresh home, so
+  # GIMP queries every plug-in before the first check. On a loaded Mac that
+  # start alone has taken about three minutes; the checks take seconds.
+  # Verify the real public Bitmap export, including GIMP's own PSD import.
+  BITMAP_WORK="$WORK/bitmap"
+  mkdir -p "$BITMAP_WORK/home" "$BITMAP_WORK/cache"
+  status=0
+  run_with_timeout 600 "$OUT/bitmap-psd-test.log" \
+    env HOME="$BITMAP_WORK/home" XDG_CACHE_HOME="$BITMAP_WORK/cache" \
+        "$OUT/glims-bitmap-psd-engine-tests" "$OUT/libglimsengine.dylib" "$BITMAP_WORK" || status=$?
+  cat "$OUT/bitmap-psd-test.log"
+  (( status == 0 )) || die "the Bitmap PSD engine tests failed (status $status)"
+  DUOTONE_WORK="$WORK/duotone"
+  mkdir -p "$DUOTONE_WORK/home" "$DUOTONE_WORK/cache"
+  status=0
+  run_with_timeout 600 "$OUT/duotone-preservation-test.log" \
+    env HOME="$DUOTONE_WORK/home" XDG_CACHE_HOME="$DUOTONE_WORK/cache" \
+        "$OUT/glims-duotone-preservation-tests" "$OUT/libglimsengine.dylib" "$DUOTONE_WORK" "$ROOT/Engine/tests/fixtures" || status=$?
+  cat "$OUT/duotone-preservation-test.log"
+  (( status == 0 )) || die "the Duotone preservation tests failed (status $status)"
+  EXPORT_WORK="$WORK/duotone-export"
+  mkdir -p "$EXPORT_WORK/home" "$EXPORT_WORK/cache"
+  status=0
+  run_with_timeout 600 "$OUT/duotone-export-test.log" \
+    env HOME="$EXPORT_WORK/home" XDG_CACHE_HOME="$EXPORT_WORK/cache" \
+        "$OUT/glims-duotone-export-tests" "$OUT/libglimsengine.dylib" "$EXPORT_WORK" "$ROOT/Engine/tests/fixtures" || status=$?
+  cat "$OUT/duotone-export-test.log"
+  (( status == 0 )) || die "the Duotone export tests failed (status $status)"
+  # Babl takes any conversion path within its tolerance, picks one by
+  # timing and caches the choice where GIMP shares it. Rerun the exports
+  # against cached lossy paths so their pixel checks cannot depend on it.
+  for program in bitmap-psd-engine-tests duotone-export-tests; do
+    SEEDED_WORK="$WORK/$program-seeded"
+    mkdir -p "$SEEDED_WORK/home" "$SEEDED_WORK/cache"
+    seeded=(env HOME="$SEEDED_WORK/home" XDG_CACHE_HOME="$SEEDED_WORK/cache")
+    "${seeded[@]}" "$OUT/glims-babl-path-seed" seed || die "seeding babl's cache for $program failed"
+    "${seeded[@]}" "$OUT/glims-babl-path-seed" check || die "babl ignored the seeded paths for $program"
+    arguments=("$OUT/libglimsengine.dylib" "$SEEDED_WORK")
+    [[ "$program" == bitmap-psd-engine-tests ]] || arguments+=("$ROOT/Engine/tests/fixtures")
+    status=0
+    run_with_timeout 600 "$OUT/$program-seeded.log" \
+      "${seeded[@]}" "$OUT/glims-$program" "${arguments[@]}" || status=$?
+    cat "$OUT/$program-seeded.log"
+    (( status == 0 )) || die "$program failed with lossy babl paths cached (status $status)"
+  done
+  COMPOSITE_WORK="$WORK/psd-composite"
+  mkdir -p "$COMPOSITE_WORK/home" "$COMPOSITE_WORK/cache"
+  status=0
+  run_with_timeout 600 "$OUT/psd-composite-test.log" \
+    env HOME="$COMPOSITE_WORK/home" XDG_CACHE_HOME="$COMPOSITE_WORK/cache" \
+        "$OUT/glims-psd-composite-tests" "$OUT/libglimsengine.dylib" "$COMPOSITE_WORK" "$ROOT/Engine/tests/fixtures" || status=$?
+  cat "$OUT/psd-composite-test.log"
+  (( status == 0 )) || die "the Photoshop composite tests failed (status $status)"
   status=0
   run_with_timeout 60 "$OUT/codec-test.log" \
     env HOME="$WORK/home" XDG_CACHE_HOME="$WORK/cache" \
@@ -160,6 +251,38 @@ if [[ "$MODE" == test ]]; then
         "$OUT/glims-tiff-import-tests" "$WORK" || status=$?
   cat "$OUT/tiff-import-test.log"
   (( status == 0 )) || die "the TIFF import preparation tests failed (status $status)"
+  status=0
+  run_with_timeout 600 "$OUT/duotone-alternate-metadata-test.log" \
+    python3 "$ROOT/scripts/test-duotone-alternate-metadata.py" \
+      --ref "$REF" --adapter-root "$ADAPTER_ROOT" --timeout 180 || status=$?
+  cat "$OUT/duotone-alternate-metadata-test.log"
+  (( status == 0 )) || die "the Duotone alternate metadata tests failed (status $status)"
+  status=0
+  run_with_timeout 600 "$OUT/duotone-alternate-export-test.log" \
+    python3 "$ROOT/scripts/test-duotone-alternate-export.py" \
+      --ref "$REF" --adapter-root "$ADAPTER_ROOT" --timeout 180 || status=$?
+  cat "$OUT/duotone-alternate-export-test.log"
+  (( status == 0 )) || die "the Duotone alternate export tests failed (status $status)"
+  status=0
+  run_with_timeout 240 "$OUT/guides-clear-test.log" \
+    python3 "$ROOT/scripts/test-guides-clear.py" --producer "$OUT" --timeout 180 || status=$?
+  cat "$OUT/guides-clear-test.log"
+  (( status == 0 )) || die "the Clear Guides tests failed (status $status)"
+  # Trap's native oracle needs a CMYK profile; every Mac ships this one.
+  TRAP_PROFILE="/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc"
+  if [[ -f "$TRAP_PROFILE" ]]; then
+    status=0
+    # Above the runner's own worst case, two variants of 120 s compile,
+    # 120 s link and 400 s run: its children run in their own sessions, so
+    # only its inner limits can stop them.
+    run_with_timeout 1500 "$OUT/trap-cmyk-test.log" \
+      python3 "$ROOT/scripts/test-trap-cmyk.py" --producer "$OUT" \
+        --cmyk-profile "$TRAP_PROFILE" --timeout 400 || status=$?
+    cat "$OUT/trap-cmyk-test.log"
+    (( status == 0 )) || die "the Trap CMYK tests failed (status $status)"
+  else
+    echo "Trap CMYK tests skipped: no Generic CMYK Profile.icc"
+  fi
 fi
 
 if [[ "$MODE" == perf ]]; then

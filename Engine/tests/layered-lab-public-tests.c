@@ -10,7 +10,9 @@
 #include "core/gimp.h"
 #include "core/gimpbrush.h"
 #include "core/gimpbrush-private.h"
+#include "core/gimpchannel.h"
 #include "core/gimpimage.h"
+#include "core/gimpimage-undo.h"
 #include "core/gimpdrawable.h"
 #include "core/gimpitem.h"
 #include "core/gimplayer.h"
@@ -22,6 +24,9 @@ static const GlimsEngineAPI *api;static unsigned checks,failures;
 static GlimsEngine *running_engine;
 static gboolean request_fill_cancel, fill_cancel_scheduled, fill_cancelled;
 static guint fill_cancel_source;
+static GimpImage *fill_selection_image;
+static gboolean request_fill_selection_change, fill_selection_scheduled, fill_selection_changed;
+static guint fill_selection_source;
 static GlimsImageID brush_retarget_image;
 static GlimsItemID brush_retarget_root;
 static gboolean brush_retargeted;
@@ -32,9 +37,13 @@ static unsigned brush_projection_events;
 static GlimsRect brush_projection_rect;
 #define CHECK(c,n) do{gboolean b=!!(c);checks++;if(!b)failures++;printf("%s %s\n",b?"ok":"FAIL",n);fflush(stdout);}while(0)
 static gboolean cancel_fill_on_engine(gpointer unused){(void)unused;fill_cancel_source=0;if(request_fill_cancel)fill_cancelled=running_engine&&api->procedure_cancel(running_engine)==GLIMS_STATUS_OK;return G_SOURCE_REMOVE;}
+static gboolean select_all_during_fill(gpointer unused){(void)unused;fill_selection_source=0;
+ if(request_fill_selection_change&&fill_selection_image){gimp_channel_all(gimp_image_get_mask(fill_selection_image),FALSE);fill_selection_changed=TRUE;}
+ return G_SOURCE_REMOVE;}
 static void on_event(void *context,const GlimsEvent *event){(void)context;
  if(event->kind==GLIMS_EVENT_PROJECTION_CHANGED&&event->image==brush_event_image){brush_projection_events++;brush_projection_rect=event->rect;}
- if(event->kind==GLIMS_EVENT_PROGRESS&&event->active&&event->value>=1&&request_fill_cancel&&!fill_cancel_scheduled){fill_cancel_scheduled=TRUE;fill_cancel_source=g_idle_add(cancel_fill_on_engine,NULL);}}
+ if(event->kind==GLIMS_EVENT_PROGRESS&&event->active&&event->value>=1&&request_fill_cancel&&!fill_cancel_scheduled){fill_cancel_scheduled=TRUE;fill_cancel_source=g_idle_add(cancel_fill_on_engine,NULL);}
+ if(event->kind==GLIMS_EVENT_PROGRESS&&event->active&&event->value>=1&&request_fill_selection_change&&!fill_selection_scheduled){fill_selection_scheduled=TRUE;fill_selection_source=g_idle_add(select_all_during_fill,NULL);}}
 static void retarget_on_brush_update(GimpDrawable *drawable,gint x,gint y,gint width,gint height,gpointer data){
  (void)drawable;(void)x;(void)y;(void)width;(void)height;(void)data;
  if(!brush_retargeted){
@@ -47,6 +56,12 @@ static void retarget_on_brush_update(GimpDrawable *drawable,gint x,gint y,gint w
   }
   if(brush_retarget_root)api->layer_select(running_engine,brush_retarget_image,brush_retarget_root);
  }
+}
+typedef struct { GimpImage *image; gboolean fired; } BrushMaskMutation;
+static void select_all_on_brush_update(GimpDrawable *drawable,gint x,gint y,gint width,gint height,gpointer data){
+ (void)drawable;(void)x;(void)y;(void)width;(void)height;
+ BrushMaskMutation *mutation=data;
+ if(!mutation->fired){mutation->fired=TRUE;gimp_channel_all(gimp_image_get_mask(mutation->image),FALSE);}
 }
 static gboolean brush_raw(GlimsEngine *engine,GlimsImageID image,unsigned root,guint8 pixels[4][16]){
  GlimsOpenImage *open=glims_lookup_image(engine,image);GlimsLabLayerStorage storage;
@@ -76,6 +91,42 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
  gchar *before=NULL,*after=NULL;gsize before_size=0,after_size=0;CHECK(g_file_get_contents(path,&before,&before_size,NULL),"source XCF bytes captured");
  GlimsImageID id=0;error=NULL;GlimsStatus s=api->image_open(engine,path,&id,&error);printf("OPEN status=%d id=%d error=%s\n",s,id,error?error:"");CHECK(s==GLIMS_STATUS_OK&&id!=0,"public open accepts valid layered Lab XCF");if(error)api->free_string(error);
  if(s==GLIMS_STATUS_OK&&id){
+  gboolean can_sample=api->struct_size>=offsetof(GlimsEngineAPI,image_sample_layered_lab)+sizeof api->image_sample_layered_lab && api->image_sample_layered_lab;
+  CHECK(can_sample,"layered Lab composited color sampling is available");
+  if(can_sample){
+   GlimsUndoInfo history_before={0},history_after={0};GlimsImageInfo info_before={0},info_after={0};
+   gboolean captured_state=api->image_undo_info(engine,id,&history_before)==GLIMS_STATUS_OK&&
+                           api->image_info(engine,id,&info_before)==GLIMS_STATUS_OK;
+   GlimsSampledColor picked={0};guint8 rendered[4]={0};error=NULL;
+   GlimsStatus pick_status=api->image_sample_layered_lab(engine,id,1,1,&picked,&error);
+   CHECK(pick_status==GLIMS_STATUS_OK&&!error&&api->image_render(engine,id,1,(GlimsRect){1,1,1,1},rendered,4)==GLIMS_STATUS_OK&&
+         picked.alpha>.999&&fabs(picked.red*255-rendered[0])<2&&fabs(picked.green*255-rendered[1])<2&&fabs(picked.blue*255-rendered[2])<2,
+         "sampled layered Lab color matches its opaque composited preview");
+   if(error)api->free_string(error);error=NULL;
+   CHECK(captured_state&&api->image_undo_info(engine,id,&history_after)==GLIMS_STATUS_OK&&
+         api->image_info(engine,id,&info_after)==GLIMS_STATUS_OK&&
+         history_before.undo_count==history_after.undo_count&&history_before.redo_count==history_after.redo_count&&
+         info_before.dirty==info_after.dirty,"layered Lab color sampling leaves history and dirty state unchanged");
+   picked=(GlimsSampledColor){1,1,1,1};
+   CHECK(api->image_sample_layered_lab(engine,id,-1,1,&picked,&error)==GLIMS_STATUS_INVALID_ARGUMENT&&
+         picked.red==0&&picked.green==0&&picked.blue==0&&picked.alpha==0,
+         "out-of-bounds layered Lab sample refuses and clears the result");
+   if(error)api->free_string(error);error=NULL;
+   CHECK(api->image_sample_layered_lab(engine,id,1,1,NULL,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+         "layered Lab sample refuses a null result");
+   if(error)api->free_string(error);error=NULL;
+   GlimsOpenImage *sample_open=glims_lookup_image(engine,id);
+   if(sample_open){
+    sample_open->display_sample_active=TRUE;picked=(GlimsSampledColor){1,1,1,1};
+    CHECK(api->image_sample_layered_lab(engine,id,1,1,&picked,&error)==GLIMS_STATUS_BUSY&&picked.alpha==0,
+          "reentrant layered Lab sampling refuses and clears the result");
+    sample_open->display_sample_active=FALSE;
+    if(error)api->free_string(error);error=NULL;
+   }
+   CHECK(api->image_sample_color(engine,id,1,1,&picked,&error)==GLIMS_STATUS_UNSUPPORTED,
+         "ordinary projection sampler remains closed for layered Lab");
+   if(error)api->free_string(error);error=NULL;
+  }
   guint8 info_bytes[sizeof(GlimsImageStorageInfo)+2];memset(info_bytes,0xa5,sizeof info_bytes);
   guint32 info_size=sizeof(GlimsImageStorageInfo);memcpy(info_bytes+1,&info_size,sizeof info_size);
   s=api->image_storage_info(engine,id,(GlimsImageStorageInfo*)(info_bytes+1));
@@ -107,6 +158,35 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
   GlimsColorInfo color;CHECK(api->image_color_info(engine,id,&color)==GLIMS_STATUS_OK&&color.mode==GLIMS_COLOR_MODE_LAB,"public color info reports Lab");
   GlimsLayerInfo rows[8];int32_t count=0;CHECK(api->image_layers(engine,id,rows,8,&count)==GLIMS_STATUS_OK&&count==2,"only two logical layer roots are exposed");
   if(count==2){
+   if(can_sample){
+    GlimsLayerChange hide={.struct_size=sizeof hide,.properties=GLIMS_LAYER_VISIBLE,.visible=FALSE};
+    GlimsLayerChange half={.struct_size=sizeof half,.properties=GLIMS_LAYER_OPACITY,.opacity=.5};
+    GlimsSampledColor partial={0};guint8 partial_render[4]={0};
+    gboolean partial_ready=api->layer_change(engine,id,rows[1].id,&hide,&error)==GLIMS_STATUS_OK;
+    if(error)api->free_string(error);error=NULL;
+    partial_ready=partial_ready&&api->layer_change(engine,id,rows[0].id,&half,&error)==GLIMS_STATUS_OK;
+    if(error)api->free_string(error);error=NULL;
+    CHECK(partial_ready&&api->image_sample_layered_lab(engine,id,1,1,&partial,&error)==GLIMS_STATUS_OK&&
+          api->image_render(engine,id,1,(GlimsRect){1,1,1,1},partial_render,4)==GLIMS_STATUS_OK&&
+          fabs(partial.alpha-.5)<.01&&fabs(partial.red*partial.alpha*255-partial_render[0])<2&&
+          fabs(partial.green*partial.alpha*255-partial_render[1])<2&&
+          fabs(partial.blue*partial.alpha*255-partial_render[2])<2,
+          "partially transparent layered Lab sample is straight color with true alpha");
+    if(error)api->free_string(error);error=NULL;
+    if(partial_ready)CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&api->image_undo(engine,id)==GLIMS_STATUS_OK,
+                           "sampling fixture restores opacity and lower visibility");
+    GlimsSampledColor transparent={1,1,1,1};
+    gboolean hidden=api->layer_change(engine,id,rows[0].id,&hide,&error)==GLIMS_STATUS_OK;
+    if(error)api->free_string(error);error=NULL;
+    hidden=hidden&&api->layer_change(engine,id,rows[1].id,&hide,&error)==GLIMS_STATUS_OK;
+    if(error)api->free_string(error);error=NULL;
+    CHECK(hidden&&api->image_sample_layered_lab(engine,id,1,1,&transparent,&error)==GLIMS_STATUS_OK&&
+          transparent.red==0&&transparent.green==0&&transparent.blue==0&&transparent.alpha==0,
+          "fully transparent layered Lab composite samples as zero RGBA");
+    if(error)api->free_string(error);error=NULL;
+    if(hidden)CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&api->image_undo(engine,id)==GLIMS_STATUS_OK,
+                    "sampling fixture restores both layer visibilities");
+   }
    CHECK(rows[0].depth==0&&rows[1].depth==0&&rows[0].parent==0&&rows[1].parent==0,"logical rows are top-level");
    GlimsPoint points[2]={{1,1},{3,3}};
    GlimsLabSelectOptions select_options={.struct_size=sizeof select_options,.operation=GLIMS_SELECT_REPLACE};
@@ -153,6 +233,40 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
    guint32 identity_size=sizeof(GlimsLabLayerIdentity)+8;memcpy(raw_identity+1,&identity_size,sizeof identity_size);
    GlimsUndoInfo identity_before={0},identity_after={0};
    CHECK(api->image_undo_info(engine,id,&identity_before)==GLIMS_STATUS_OK,"identity read captures history");
+   gboolean can_snapshot=api->struct_size>=offsetof(GlimsEngineAPI,image_lab_layer_snapshot)+
+      sizeof api->image_lab_layer_snapshot && api->image_lab_layer_snapshot;
+   CHECK(can_snapshot,"engine exposes atomic logical layer snapshots");
+   if(can_snapshot){
+    GlimsLabLayerSnapshotRow snapshots[2];int32_t snapshot_count=-1;
+    CHECK(api->image_lab_layer_snapshot(engine,id,snapshots,2,&snapshot_count)==GLIMS_STATUS_OK&&
+          snapshot_count==2&&snapshots[0].layer.id==rows[0].id&&snapshots[1].layer.id==rows[1].id&&
+          !strcmp(snapshots[0].layer.name,rows[0].name)&&
+          !memcmp(snapshots[0].uuid,m.entries[0].group,16)&&!memcmp(snapshots[1].uuid,m.entries[1].group,16),
+          "snapshot pairs displayed roots with their document-scoped identities");
+    guint8 unaligned[sizeof(GlimsLabLayerSnapshotRow)+2];memset(unaligned,0xa5,sizeof unaligned);
+    engine->busy++;snapshot_count=-1;
+    GlimsStatus snapshot_status=api->image_lab_layer_snapshot(engine,id,(GlimsLabLayerSnapshotRow*)(unaligned+1),1,&snapshot_count);
+    engine->busy--;
+    GlimsLabLayerSnapshotRow one;memcpy(&one,unaligned+1,sizeof one);
+    CHECK(snapshot_status==GLIMS_STATUS_OK&&snapshot_count==2&&one.layer.id==rows[0].id&&
+          !memcmp(one.uuid,m.entries[0].group,16)&&unaligned[0]==0xa5&&unaligned[sizeof unaligned-1]==0xa5,
+          "busy truncated unaligned snapshot returns the total and preserves adjacent bytes");
+    snapshot_count=-1;
+    CHECK(api->image_lab_layer_snapshot(engine,id,NULL,0,&snapshot_count)==GLIMS_STATUS_OK&&snapshot_count==2,
+          "snapshot supports a count-only read");
+    snapshot_count=-1;
+    CHECK(api->image_lab_layer_snapshot(engine,id,NULL,1,&snapshot_count)==GLIMS_STATUS_INVALID_ARGUMENT&&snapshot_count==0,
+          "snapshot rejects a missing row buffer and clears count");
+    snapshot_count=-1;
+    CHECK(api->image_lab_layer_snapshot(engine,id,snapshots,-1,&snapshot_count)==GLIMS_STATUS_INVALID_ARGUMENT&&snapshot_count==0&&
+          api->image_lab_layer_snapshot(engine,id,snapshots,2,NULL)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "snapshot rejects a negative capacity and a missing count");
+    memset(snapshots,0xa5,sizeof snapshots);GlimsLabLayerSnapshotRow unchanged[2];memcpy(unchanged,snapshots,sizeof unchanged);
+    snapshot_count=-1;
+    CHECK(api->image_lab_layer_snapshot(NULL,id,snapshots,2,&snapshot_count)==GLIMS_STATUS_NOT_RUNNING&&snapshot_count==0&&
+          !memcmp(snapshots,unchanged,sizeof snapshots),
+          "stopped engine snapshot clears count and leaves rows untouched");
+   }
    GlimsStatus identity_status=api->image_lab_layer_identity(engine,id,rows[0].id,(GlimsLabLayerIdentity*)(raw_identity+1));
    GlimsLabLayerIdentity first_identity;memcpy(&first_identity,raw_identity+1,sizeof first_identity);
    CHECK(identity_status==GLIMS_STATUS_OK&&first_identity.struct_size==identity_size&&
@@ -196,15 +310,195 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
    CHECK(api->image_undo_info(engine,id,&identity_after)==GLIMS_STATUS_OK&&
          identity_before.undo_count==identity_after.undo_count&&identity_before.redo_count==identity_after.redo_count,
          "identity reads leave Undo and Redo unchanged");
+   gboolean can_guard_properties=api->struct_size>=offsetof(GlimsEngineAPI,image_change_lab_layer_properties)+
+      sizeof api->image_change_lab_layer_properties && api->image_change_lab_layer_properties;
+   CHECK(can_guard_properties,"identity-guarded Lab layer properties are available");
+   if(can_guard_properties){
+    GlimsImageID isolated=0;error=NULL;
+    gboolean isolated_opened=api->image_open(engine,path,&isolated,&error)==GLIMS_STATUS_OK&&isolated;
+    CHECK(isolated_opened,"guarded property Undo-admission fixture opens");
+    if(error)api->free_string(error);error=NULL;
+    if(isolated_opened){
+     GlimsLayerInfo roots[8],after_roots[8];int32_t root_count=0,after_count=0;
+     GlimsLabLayerIdentity identity={.struct_size=sizeof identity};
+     GlimsOpenImage *opened=glims_lookup_image(engine,isolated);
+     gboolean ready=opened&&api->image_layers(engine,isolated,roots,8,&root_count)==GLIMS_STATUS_OK&&root_count==2&&
+       api->image_lab_layer_identity(engine,isolated,roots[0].id,&identity)==GLIMS_STATUS_OK;
+     CHECK(ready,"guarded property Undo-admission fixture captures a root");
+     if(ready){
+      GlimsLabLayerPropertyChange request={.struct_size=sizeof request,.root=roots[0].id,
+        .change={.struct_size=sizeof(GlimsLayerChange),.properties=GLIMS_LAYER_VISIBLE|GLIMS_LAYER_OPACITY,
+                 .visible=roots[0].visible,.opacity=roots[0].opacity}};
+      memcpy(request.uuid,identity.uuid,16);
+      GlimsUndoInfo before_noop={0},after_noop={0};GlimsImageInfo info_before={0},info_after={0};
+      GlimsLayerChange seed_redo={.struct_size=sizeof seed_redo,.properties=GLIMS_LAYER_OPACITY,.opacity=.625};
+      CHECK(api->layer_change(engine,isolated,roots[0].id,&seed_redo,&error)==GLIMS_STATUS_OK&&
+            api->image_undo(engine,isolated)==GLIMS_STATUS_OK&&
+            api->image_undo_info(engine,isolated,&before_noop)==GLIMS_STATUS_OK&&before_noop.redo_count>0,
+            "guarded property no-op fixture has a real Redo entry");
+      if(error)api->free_string(error);error=NULL;
+      gboolean no_op_ready=api->image_undo_info(engine,isolated,&before_noop)==GLIMS_STATUS_OK&&
+        api->image_info(engine,isolated,&info_before)==GLIMS_STATUS_OK;
+      GlimsStatus no_op=api->image_change_lab_layer_properties(engine,isolated,&request,&error);
+      CHECK(no_op_ready&&no_op==GLIMS_STATUS_OK&&api->image_undo_info(engine,isolated,&after_noop)==GLIMS_STATUS_OK&&
+            api->image_info(engine,isolated,&info_after)==GLIMS_STATUS_OK&&before_noop.undo_count==after_noop.undo_count&&
+            before_noop.redo_count==after_noop.redo_count&&info_before.dirty==info_after.dirty,
+            "unchanged guarded properties preserve Undo, Redo and dirty state");
+      if(error)api->free_string(error);error=NULL;
+      request.change.properties=GLIMS_LAYER_NAME;g_strlcpy(request.change.name,roots[0].name,sizeof request.change.name);
+      no_op=api->image_change_lab_layer_properties(engine,isolated,&request,&error);
+      CHECK(no_op==GLIMS_STATUS_OK&&api->image_undo_info(engine,isolated,&after_noop)==GLIMS_STATUS_OK&&
+            api->image_info(engine,isolated,&info_after)==GLIMS_STATUS_OK&&before_noop.undo_count==after_noop.undo_count&&
+            before_noop.redo_count==after_noop.redo_count&&info_before.dirty==info_after.dirty,
+            "unchanged guarded name preserves Undo, Redo and dirty state");
+      if(error)api->free_string(error);error=NULL;
+      request.change.properties=GLIMS_LAYER_NAME;g_strlcpy(request.change.name,"Must not rename",sizeof request.change.name);
+      CHECK(gimp_image_undo_freeze(opened->image),"guarded property fixture freezes Undo");
+      GlimsStatus frozen=api->image_change_lab_layer_properties(engine,isolated,&request,&error);
+      gboolean frozen_unchanged=api->image_layers(engine,isolated,after_roots,8,&after_count)==GLIMS_STATUS_OK&&
+        after_count==2&&!strcmp(after_roots[0].name,roots[0].name);
+      CHECK(gimp_image_undo_thaw(opened->image),"guarded property fixture thaws Undo");
+      CHECK(frozen==GLIMS_STATUS_BUSY&&frozen_unchanged,"guarded rename refuses frozen Undo without mutation");
+      if(error)api->free_string(error);error=NULL;
+      request.change.properties=GLIMS_LAYER_OPACITY;request.change.opacity=.375;
+      CHECK(gimp_image_undo_group_start(opened->image,GIMP_UNDO_GROUP_ITEM_PROPERTIES,"Fixture"),
+            "guarded property fixture starts an external Undo group");
+      GlimsStatus grouped=api->image_change_lab_layer_properties(engine,isolated,&request,&error);
+      gboolean grouped_unchanged=api->image_layers(engine,isolated,after_roots,8,&after_count)==GLIMS_STATUS_OK&&
+        after_count==2&&fabs(after_roots[0].opacity-roots[0].opacity)<1e-6;
+      CHECK(gimp_image_undo_group_end(opened->image),"guarded property fixture ends its external Undo group");
+      CHECK(grouped==GLIMS_STATUS_BUSY&&grouped_unchanged,"guarded opacity refuses an external Undo group without mutation");
+      if(error)api->free_string(error);error=NULL;
+     }
+     CHECK(api->image_close(engine,isolated)==GLIMS_STATUS_OK,"guarded property Undo-admission fixture closes");
+    }
+    GlimsLabLayerPropertyChange guarded={.struct_size=sizeof guarded,.root=rows[0].id,
+      .change={.struct_size=sizeof(GlimsLayerChange),.properties=GLIMS_LAYER_OPACITY,.opacity=.375}};
+    memcpy(guarded.uuid,first_identity.uuid,16);
+    GlimsUndoInfo before={0},after={0};GlimsLayerInfo changed[8];int32_t changed_count=0;
+    CHECK(api->image_undo_info(engine,id,&before)==GLIMS_STATUS_OK,"guarded properties capture initial history");
+    error=(char*)0x1;
+    CHECK(api->image_change_lab_layer_properties(engine,id,NULL,&error)==GLIMS_STATUS_INVALID_ARGUMENT&&error==NULL,
+          "guarded properties reject null settings and clear the error");
+    GlimsLabLayerPropertyChange invalid=guarded;invalid.struct_size=sizeof invalid-1;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject a short outer prefix");
+    invalid=guarded;invalid.change.struct_size=sizeof invalid.change-1;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject a short change prefix");
+    invalid=guarded;memset(invalid.uuid,0,sizeof invalid.uuid);
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject a zero UUID");
+    invalid=guarded;invalid.root=0;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject a missing root");
+    invalid=guarded;invalid.root=INT32_MAX;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_NOT_FOUND&&error,
+          "guarded properties reject a nonmember root with an explanation");
+    if(error)api->free_string(error);error=NULL;
+    invalid=guarded;invalid.change.opacity=NAN;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject a nonfinite opacity");
+    if(error)api->free_string(error);error=NULL;
+    invalid=guarded;invalid.change.properties=GLIMS_LAYER_MODE;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject unsupported blend modes");
+    if(error)api->free_string(error);error=NULL;
+    invalid=guarded;invalid.change.properties=GLIMS_LAYER_NAME;memset(invalid.change.name,'x',sizeof invalid.change.name);
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject an unterminated name");
+    invalid=guarded;invalid.change.properties=GLIMS_LAYER_NAME;invalid.change.name[0]=(char)0xff;invalid.change.name[1]=0;
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject an invalid UTF-8 name");
+    invalid=guarded;invalid.change.properties=GLIMS_LAYER_VISIBLE;
+    memset(&invalid.change.visible,0xff,sizeof invalid.change.visible);
+    CHECK(api->image_change_lab_layer_properties(engine,id,&invalid,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded properties reject invalid boolean representations");
+    engine->busy++;
+    GlimsStatus busy=api->image_change_lab_layer_properties(engine,id,&guarded,&error);
+    engine->busy--;
+    CHECK(busy==GLIMS_STATUS_BUSY,"guarded properties refuse while the engine is busy");
+    if(error)api->free_string(error);error=NULL;
+    GlimsLabLayerPropertyChange stale=guarded;stale.uuid[0]^=0x80;
+    GlimsStatus refused=api->image_change_lab_layer_properties(engine,id,&stale,&error);
+    CHECK(refused==GLIMS_STATUS_INVALID_ARGUMENT&&error,"guarded properties refuse a stale logical UUID");
+    if(error)api->free_string(error);error=NULL;
+    stale=guarded;memcpy(stale.uuid,m.entries[1].group,16);
+    CHECK(api->image_change_lab_layer_properties(engine,id,&stale,&error)==GLIMS_STATUS_INVALID_ARGUMENT&&error,
+          "guarded properties reject another root's UUID");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_undo_info(engine,id,&after)==GLIMS_STATUS_OK&&before.undo_count==after.undo_count&&
+          before.redo_count==after.redo_count&&api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&
+          changed_count==2&&fabs(changed[0].opacity-rows[0].opacity)<1e-6&&changed[0].visible==rows[0].visible,
+          "refused guarded properties preserve layer state and history");
+    CHECK(api->image_change_lab_layer_properties(engine,id,&guarded,&error)==GLIMS_STATUS_OK&&
+          api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&changed_count==2&&
+          fabs(changed[0].opacity-.375)<1e-6,"guarded Lab opacity changes the captured root");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&
+          fabs(changed[0].opacity-rows[0].opacity)<1e-6,"one Undo restores guarded Lab opacity");
+    guarded.change.properties=GLIMS_LAYER_VISIBLE;guarded.change.visible=!rows[0].visible;
+    guint8 unaligned[sizeof guarded+10];memset(unaligned,0xa5,sizeof unaligned);memcpy(unaligned+1,&guarded,sizeof guarded);
+    guint32 future_size=sizeof guarded+8;memcpy(unaligned+1,&future_size,sizeof future_size);
+    CHECK(api->image_change_lab_layer_properties(engine,id,(GlimsLabLayerPropertyChange*)(unaligned+1),&error)==GLIMS_STATUS_OK&&
+          api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&changed[0].visible!=rows[0].visible&&
+          unaligned[0]==0xa5&&!memcmp(unaligned+1+sizeof guarded,"\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5",8)&&
+          unaligned[sizeof unaligned-1]==0xa5,
+          "unaligned future-sized guarded visibility changes only the captured root");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&
+          changed[0].visible==rows[0].visible,"one Undo restores guarded Lab visibility");
+    guarded.change.properties=GLIMS_LAYER_NAME;g_strlcpy(guarded.change.name,"Guarded Lab layer",sizeof guarded.change.name);
+    CHECK(api->image_change_lab_layer_properties(engine,id,&guarded,&error)==GLIMS_STATUS_OK&&
+          api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&
+          !strcmp(changed[0].name,"Guarded Lab layer"),"guarded Lab rename changes the captured root");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&api->image_layers(engine,id,changed,8,&changed_count)==GLIMS_STATUS_OK&&
+          !strcmp(changed[0].name,rows[0].name),"one Undo restores guarded Lab layer name");
+   }
    GlimsImageID ordinary=0;error=NULL;
    CHECK(api->image_new(engine,2,2,&ordinary,&error)==GLIMS_STATUS_OK&&ordinary,
          "ordinary image fixture for identity refusal opens");if(error)api->free_string(error);error=NULL;
    if(ordinary){
+    if(can_snapshot){
+     GlimsLabLayerSnapshotRow snapshot,unchanged;memset(&snapshot,0xa5,sizeof snapshot);unchanged=snapshot;
+     int32_t n=-1;
+     CHECK(api->image_lab_layer_snapshot(engine,ordinary,&snapshot,1,&n)==GLIMS_STATUS_UNSUPPORTED&&n==0&&
+           !memcmp(&snapshot,&unchanged,sizeof snapshot),
+           "ordinary image snapshot is refused without changing the output row");
+    }
+    if(can_guard_properties){
+     GlimsLabLayerPropertyChange guarded={.struct_size=sizeof guarded,.root=rows[0].id,
+       .change={.struct_size=sizeof(GlimsLayerChange),.properties=GLIMS_LAYER_OPACITY,.opacity=.5}};
+     memcpy(guarded.uuid,first_identity.uuid,16);
+     CHECK(api->image_change_lab_layer_properties(engine,ordinary,&guarded,&error)==GLIMS_STATUS_UNSUPPORTED,
+           "ordinary images reject guarded Lab layer properties");
+     if(error)api->free_string(error);error=NULL;
+    }
+    GlimsSampledColor ordinary_sample={1,1,1,1};
+    CHECK(can_sample&&api->image_sample_layered_lab(engine,ordinary,0,0,&ordinary_sample,&error)==GLIMS_STATUS_UNSUPPORTED&&
+          ordinary_sample.red==0&&ordinary_sample.alpha==0,"ordinary image refuses the layered Lab sampler");
+    if(error)api->free_string(error);error=NULL;
     memset(second_identity.uuid,0xa5,sizeof second_identity.uuid);
     CHECK(api->image_lab_layer_identity(engine,ordinary,rows[0].id,&second_identity)==GLIMS_STATUS_UNSUPPORTED&&
           !memcmp(second_identity.uuid,"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",16),
           "ordinary image refuses a Lab root identity and clears the output");
     CHECK(api->image_close(engine,ordinary)==GLIMS_STATUS_OK,"ordinary identity fixture closes");
+   }
+   if(can_guard_properties){
+    GlimsImageID flat=0;error=NULL;
+    GlimsStatus flat_opened=api->image_new_lab(engine,2,2,GLIMS_COLOR_COMPONENT_U8,&flat,&error);
+    CHECK(flat_opened==GLIMS_STATUS_OK&&flat,"flat Lab fixture for guarded property refusal opens");
+    if(error)api->free_string(error);error=NULL;
+    if(flat){
+     GlimsLabLayerPropertyChange guarded={.struct_size=sizeof guarded,.root=rows[0].id,
+       .change={.struct_size=sizeof(GlimsLayerChange),.properties=GLIMS_LAYER_OPACITY,.opacity=.5}};
+     memcpy(guarded.uuid,first_identity.uuid,16);
+     CHECK(api->image_change_lab_layer_properties(engine,flat,&guarded,&error)==GLIMS_STATUS_UNSUPPORTED,
+           "flat Lab images reject guarded layer properties");
+     if(error)api->free_string(error);error=NULL;
+     CHECK(api->image_close(engine,flat)==GLIMS_STATUS_OK,"flat Lab guarded property fixture closes");
+    }
    }
    CHECK(api->layer_select(engine,id,rows[0].id)==GLIMS_STATUS_OK,"fill fixture selects its captured root");
    GlimsLabLayerBrushSettings brush={.struct_size=sizeof brush,.root=rows[0].id,
@@ -317,6 +611,82 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
        brush_raw(engine,id,0,brush_after)&&!memcmp(brush_before,brush_after,sizeof brush_before),
        "mismatched fingerprint refuses before painting and clears returned facts");
      if(error)api->free_string(error);error=NULL;
+     CHECK(api->stroke_begin_lab_layer_empty_selection!=NULL,"selection-guarded capture entry is available");
+     if(api->stroke_begin_lab_layer_empty_selection){
+      GimpChannel *mask=gimp_image_get_mask(identity_open->image);
+      gimp_channel_all(mask,FALSE);
+      GlimsStrokeCaptureFacts guarded={.struct_size=sizeof guarded};capture_id=123;
+      GlimsStatus blocked=api->stroke_begin_lab_layer_empty_selection(engine,id,captured_brush,&brush,false,
+        &brush_packet,facts.fingerprint,&capture_id,&guarded,&error);
+      CHECK(blocked!=GLIMS_STATUS_OK&&!capture_id&&!guarded.fingerprint&&brush_raw(engine,id,0,brush_after)&&
+        !memcmp(brush_before,brush_after,sizeof brush_before),"active selection refuses guarded replay before painting");
+      if(error)api->free_string(error);error=NULL;
+      guarded.struct_size=sizeof guarded;capture_id=123;
+      blocked=api->stroke_begin_lab_layer_empty_selection(engine,id,0,&brush,false,
+        &brush_packet,NULL,&capture_id,&guarded,&error);
+      CHECK(blocked!=GLIMS_STATUS_OK&&!capture_id&&!guarded.fingerprint&&brush_raw(engine,id,0,brush_after)&&
+        !memcmp(brush_before,brush_after,sizeof brush_before),"active selection refuses guarded live capture before painting");
+      if(error)api->free_string(error);error=NULL;
+      guarded.struct_size=sizeof guarded;capture_id=0;
+      GlimsStatus legacy=api->stroke_begin_lab_layer_with_capture_facts(engine,id,captured_brush,&brush,false,
+        &brush_packet,NULL,&capture_id,&guarded,&error);
+      CHECK(legacy==GLIMS_STATUS_OK&&capture_id,"older capture entry still supports selected live painting");
+      if(error)api->free_string(error);error=NULL;
+      if(capture_id)api->stroke_cancel_lab_layer(engine,capture_id);
+      api->free_string(guarded.brush_name);api->free_string(guarded.brush_collection);api->free_string(guarded.fingerprint);
+      gimp_channel_clear(mask,NULL,FALSE);
+      guarded=(GlimsStrokeCaptureFacts){.struct_size=sizeof guarded};capture_id=0;
+      GlimsStatus live=api->stroke_begin_lab_layer_empty_selection(engine,id,0,&brush,true,
+        &brush_packet,NULL,&capture_id,&guarded,&error);
+      CHECK(live==GLIMS_STATUS_OK&&capture_id&&guarded.fingerprint,"empty selection admits pressure capture");
+      if(error)api->free_string(error);error=NULL;
+      if(capture_id)api->stroke_cancel_lab_layer(engine,capture_id);
+      api->free_string(guarded.brush_name);api->free_string(guarded.brush_collection);api->free_string(guarded.fingerprint);
+      guarded=(GlimsStrokeCaptureFacts){.struct_size=sizeof guarded};capture_id=0;
+      GlimsStatus begin=api->stroke_begin_lab_layer_empty_selection(engine,id,captured_brush,&brush,false,
+        &brush_packet,facts.fingerprint,&capture_id,&guarded,&error);
+      CHECK(begin==GLIMS_STATUS_OK&&capture_id&&guarded.fingerprint,"empty selection admits verified replay");
+      if(error)api->free_string(error);error=NULL;
+      if(capture_id){
+       gimp_channel_all(mask,FALSE);brush_point.time_ms=2;
+       GlimsStatus continued=api->stroke_continue_v2(engine,capture_id,&brush_packet,&error);
+       CHECK(continued!=GLIMS_STATUS_OK&&brush_raw(engine,id,0,brush_after)&&
+         !memcmp(brush_before,brush_after,sizeof brush_before)&&
+         api->stroke_cancel_lab_layer(engine,capture_id)==GLIMS_STATUS_NOT_FOUND,
+         "a selection changed during replay cancels and restores the whole stroke");
+       if(error)api->free_string(error);error=NULL;
+       brush_point.time_ms=1;gimp_channel_clear(mask,NULL,FALSE);
+      }
+      api->free_string(guarded.brush_name);api->free_string(guarded.brush_collection);api->free_string(guarded.fingerprint);
+      guarded=(GlimsStrokeCaptureFacts){.struct_size=sizeof guarded};capture_id=0;
+      begin=api->stroke_begin_lab_layer_empty_selection(engine,id,captured_brush,&brush,false,
+        &brush_packet,facts.fingerprint,&capture_id,&guarded,&error);
+      CHECK(begin==GLIMS_STATUS_OK&&capture_id,"empty selection admits stroke before finalization test");
+      if(error)api->free_string(error);error=NULL;
+      if(capture_id){
+       gimp_channel_all(mask,FALSE);
+       CHECK(api->stroke_end(engine,capture_id)!=GLIMS_STATUS_OK&&brush_raw(engine,id,0,brush_after)&&
+         !memcmp(brush_before,brush_after,sizeof brush_before)&&
+         api->stroke_cancel_lab_layer(engine,capture_id)==GLIMS_STATUS_NOT_FOUND,
+         "a selection changed before stroke end cancels and restores the stroke");
+       gimp_channel_clear(mask,NULL,FALSE);
+      }
+      api->free_string(guarded.brush_name);api->free_string(guarded.brush_collection);api->free_string(guarded.fingerprint);
+      BrushMaskMutation mutation={identity_open->image,FALSE};
+      gulong changed_handler=g_signal_connect(identity_storage.layers[0].planes[0],"update",G_CALLBACK(select_all_on_brush_update),&mutation);
+      guarded=(GlimsStrokeCaptureFacts){.struct_size=sizeof guarded};capture_id=123;
+      GlimsStatus changed_at_begin=api->stroke_begin_lab_layer_empty_selection(engine,id,captured_brush,&brush,false,
+        &brush_packet,facts.fingerprint,&capture_id,&guarded,&error);
+      g_signal_handler_disconnect(identity_storage.layers[0].planes[0],changed_handler);
+      CHECK(mutation.fired&&changed_at_begin!=GLIMS_STATUS_OK&&!capture_id&&!guarded.fingerprint&&
+        brush_raw(engine,id,0,brush_after)&&!memcmp(brush_before,brush_after,sizeof brush_before),
+        "a synchronous selection change during the first dab rolls back and returns no facts");
+      if(error)api->free_string(error);error=NULL;
+      gimp_channel_clear(mask,NULL,FALSE);
+      CHECK(api->image_undo_info(engine,id,&brush_history_after)==GLIMS_STATUS_OK&&
+        brush_history_before.undo_count==brush_history_after.undo_count&&brush_history_before.redo_count==brush_history_after.redo_count,
+        "selection guard refusals and rollback preserve history");
+     }
      capture_id=0;replayed.struct_size=sizeof replayed;
      GlimsStatus replay_status=api->stroke_begin_lab_layer_with_capture_facts(engine,id,captured_brush,
        &brush,false,&brush_packet,facts.fingerprint,&capture_id,&replayed,&error);
@@ -595,6 +965,21 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
          "public fill fixture captures the original pixels");
    GlimsUndoInfo fill_undo_before={0},fill_undo_after={0};
    CHECK(api->image_undo_info(engine,id,&fill_undo_before)==GLIMS_STATUS_OK,"public fill captures selection history");
+   gboolean can_record_fill=api->struct_size>=offsetof(GlimsEngineAPI,image_fill_lab_layer_srgb_empty_selection)+
+      sizeof api->image_fill_lab_layer_srgb_empty_selection && api->image_fill_lab_layer_srgb_empty_selection;
+   CHECK(can_record_fill,"selection-guarded Lab color fill is available");
+   GlimsLabLayerColorFillSettings guarded_fill={.struct_size=sizeof guarded_fill,.root=rows[0].id,
+     .color={1,0,0,1},.opacity=1};memcpy(guarded_fill.uuid,first_identity.uuid,16);
+   if(can_record_fill){
+    GlimsStatus blocked=api->image_fill_lab_layer_srgb_empty_selection(engine,id,&guarded_fill,&error);
+    CHECK(blocked==GLIMS_STATUS_INVALID_ARGUMENT&&error,
+          "guarded Lab color fill refuses a nonempty selection with an explanation");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},fill_inside_after,4)==GLIMS_STATUS_OK&&
+          !memcmp(fill_inside_before,fill_inside_after,4)&&api->image_undo_info(engine,id,&fill_undo_after)==GLIMS_STATUS_OK&&
+          fill_undo_before.undo_count==fill_undo_after.undo_count&&fill_undo_before.redo_count==fill_undo_after.redo_count,
+          "refused guarded fill preserves selected pixels and history");
+   }
    GlimsLabLayerFillSettings short_fill=fill;short_fill.struct_size=sizeof short_fill-1;
    CHECK(api->image_fill_lab_layer(engine,id,&short_fill,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
          "public fill refuses a short request");if(error)api->free_string(error);error=NULL;
@@ -674,18 +1059,98 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
     }
    }
    CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK,"public fill fixture restores the empty selection");
+   if(can_record_fill){
+    GlimsOpenImage *guard_open=glims_lookup_image(engine,id);
+    fill_selection_image=guard_open?guard_open->image:NULL;
+    request_fill_selection_change=TRUE;fill_selection_scheduled=FALSE;fill_selection_changed=FALSE;
+    CHECK(api->image_undo_info(engine,id,&fill_undo_before)==GLIMS_STATUS_OK,"guarded fill captures history before progress");
+    GlimsStatus changed_selection=api->image_fill_lab_layer_srgb_empty_selection(engine,id,&guarded_fill,&error);
+    request_fill_selection_change=FALSE;fill_selection_image=NULL;
+    if(fill_selection_source){g_source_remove(fill_selection_source);fill_selection_source=0;}
+    CHECK(fill_selection_scheduled&&fill_selection_changed&&changed_selection==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded fill refuses a selection changed during progress");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},fill_inside_after,4)==GLIMS_STATUS_OK&&
+          !memcmp(fill_inside_before,fill_inside_after,4)&&api->image_undo_info(engine,id,&fill_undo_after)==GLIMS_STATUS_OK&&
+          fill_undo_before.undo_count==fill_undo_after.undo_count&&fill_undo_before.redo_count==fill_undo_after.redo_count,
+          "selection changed during guarded fill publishes no pixels or history");
+    if(guard_open)gimp_channel_clear(gimp_image_get_mask(guard_open->image),NULL,FALSE);
+    error=(char*)0x1;
+    CHECK(api->image_fill_lab_layer_srgb_empty_selection(engine,id,NULL,&error)==GLIMS_STATUS_INVALID_ARGUMENT&&error==NULL,
+          "guarded fill refuses null settings and clears the error");
+    GlimsLabLayerColorFillSettings short_guard=guarded_fill;short_guard.struct_size=sizeof short_guard-1;
+    CHECK(api->image_fill_lab_layer_srgb_empty_selection(engine,id,&short_guard,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded fill refuses a short settings prefix");
+    if(error)api->free_string(error);error=NULL;
+    request_fill_cancel=TRUE;fill_cancel_scheduled=FALSE;fill_cancelled=FALSE;
+    CHECK(api->image_undo_info(engine,id,&fill_undo_before)==GLIMS_STATUS_OK,"guarded fill captures history before cancellation");
+    GlimsStatus guarded_cancel=api->image_fill_lab_layer_srgb_empty_selection(engine,id,&guarded_fill,&error);
+    request_fill_cancel=FALSE;
+    if(fill_cancel_source){g_source_remove(fill_cancel_source);fill_cancel_source=0;}
+    CHECK(fill_cancel_scheduled&&fill_cancelled&&guarded_cancel==GLIMS_STATUS_CANCELLED,
+          "guarded fill honors cancellation after staging");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},fill_inside_after,4)==GLIMS_STATUS_OK&&
+          !memcmp(fill_inside_before,fill_inside_after,4)&&api->image_undo_info(engine,id,&fill_undo_after)==GLIMS_STATUS_OK&&
+          fill_undo_before.undo_count==fill_undo_after.undo_count&&fill_undo_before.redo_count==fill_undo_after.redo_count,
+          "cancelled guarded fill preserves pixels and history");
+    GlimsLabLayerColorFillSettings stale_guard=guarded_fill;stale_guard.uuid[0]^=0xff;
+    CHECK(api->image_fill_lab_layer_srgb_empty_selection(engine,id,&stale_guard,&error)==GLIMS_STATUS_INVALID_ARGUMENT,
+          "guarded fill refuses a stale captured layer identity");
+    if(error)api->free_string(error);error=NULL;
+    guint8 unaligned_guard[sizeof guarded_fill+2];memset(unaligned_guard,0xa5,sizeof unaligned_guard);
+    memcpy(unaligned_guard+1,&guarded_fill,sizeof guarded_fill);
+    CHECK(api->image_undo_info(engine,id,&fill_undo_before)==GLIMS_STATUS_OK&&
+          api->image_fill_lab_layer_srgb_empty_selection(engine,id,(const GlimsLabLayerColorFillSettings*)(unaligned_guard+1),&error)==GLIMS_STATUS_OK&&
+          unaligned_guard[0]==0xa5&&unaligned_guard[sizeof unaligned_guard-1]==0xa5,
+          "guarded Lab color fill accepts an unaligned request and an empty selection");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},fill_inside_after,4)==GLIMS_STATUS_OK&&
+          memcmp(fill_inside_before,fill_inside_after,4)&&api->image_undo_info(engine,id,&fill_undo_after)==GLIMS_STATUS_OK&&
+          fill_undo_after.undo_count==fill_undo_before.undo_count+1,
+          "guarded fill publishes the expected pixels in one Undo step");
+    CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&
+          api->image_render(engine,id,1,(GlimsRect){1,1,1,1},fill_inside_after,4)==GLIMS_STATUS_OK&&
+          !memcmp(fill_inside_before,fill_inside_after,4),"Undo restores a guarded fill");
+   }
    GlimsLabLayerColorFillSettings color_fill={.struct_size=sizeof color_fill,.root=rows[0].id,
      .color={1,0,0,1},.opacity=1};memcpy(color_fill.uuid,first_identity.uuid,16);
+   GlimsSampledColor before_color_fill={0};
+   CHECK(can_sample&&api->image_sample_layered_lab(engine,id,1,1,&before_color_fill,&error)==GLIMS_STATUS_OK,
+         "sample cache is populated before a color fill");
+   if(error)api->free_string(error);error=NULL;
+   GlimsLabLayerFillSettings extreme=fill;extreme.lightness=50;extreme.a=127;extreme.b=-128;
+   GlimsStatus extreme_status=api->image_fill_lab_layer(engine,id,&extreme,&error);
+   CHECK(extreme_status==GLIMS_STATUS_OK,"out-of-gamut Lab sampling fixture fills");
+   if(error)api->free_string(error);error=NULL;
+   if(extreme_status==GLIMS_STATUS_OK){
+    GlimsSampledColor wide={0};
+    CHECK(can_sample&&api->image_sample_layered_lab(engine,id,1,1,&wide,&error)==GLIMS_STATUS_OK&&
+          (wide.red<0||wide.red>1||wide.green<0||wide.green>1||wide.blue<0||wide.blue>1),
+          "layered Lab sample retains out-of-sRGB values before UI clipping");
+    if(error)api->free_string(error);error=NULL;
+    CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK,"out-of-gamut sampling fixture restores its pixels");
+   }
    guint8 color_request[sizeof color_fill+2];memset(color_request,0xa5,sizeof color_request);
    memcpy(color_request+1,&color_fill,sizeof color_fill);
    GlimsStatus color_status=api->image_fill_lab_layer_srgb(engine,id,(const GlimsLabLayerColorFillSettings*)(color_request+1),&error);
    CHECK(color_status==GLIMS_STATUS_OK&&color_request[0]==0xa5&&color_request[sizeof color_request-1]==0xa5,
          "unaligned sRGB fill request succeeds");if(error)api->free_string(error);error=NULL;
    if(color_status==GLIMS_STATUS_OK){
+    GlimsSampledColor red_sample={0},undo_sample={0};
+    CHECK(can_sample&&api->image_sample_layered_lab(engine,id,1,1,&red_sample,&error)==GLIMS_STATUS_OK&&
+          red_sample.red>.95&&red_sample.green<.08&&red_sample.blue<.08&&red_sample.alpha>.999,
+          "layered Lab sample sees the new red pixels immediately after fill");
+    if(error)api->free_string(error);error=NULL;
     guint8 red[4]={0};
     CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},red,4)==GLIMS_STATUS_OK&&
           red[0]>245&&red[1]<20&&red[2]<20&&red[3]==255,"sRGB red fills the logical Lab root as red");
     CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK,"one Undo restores the sRGB fill");
+    CHECK(can_sample&&api->image_sample_layered_lab(engine,id,1,1,&undo_sample,&error)==GLIMS_STATUS_OK&&
+          fabs(undo_sample.red-before_color_fill.red)<1e-5&&fabs(undo_sample.green-before_color_fill.green)<1e-5&&
+          fabs(undo_sample.blue-before_color_fill.blue)<1e-5&&fabs(undo_sample.alpha-before_color_fill.alpha)<1e-5,
+          "layered Lab sample sees restored pixels immediately after Undo");
+    if(error)api->free_string(error);error=NULL;
    }
    cmsHPROFILE color_srgb=cmsCreate_sRGBProfile(),color_lab=cmsCreateLab4Profile(NULL);
    cmsHTRANSFORM color_oracle=color_srgb&&color_lab?cmsCreateTransform(color_srgb,TYPE_RGB_DBL,color_lab,TYPE_Lab_DBL,INTENT_RELATIVE_COLORIMETRIC,0):NULL;
@@ -893,6 +1358,13 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
     GlimsLabLayerIdentity reordered_identity={.struct_size=sizeof reordered_identity};
     CHECK(api->image_lab_layer_identity(engine,id,rows[0].id,&reordered_identity)==GLIMS_STATUS_OK&&
           !memcmp(reordered_identity.uuid,first_identity.uuid,16),"root UUID remains stable across reorder");
+    if(can_snapshot){
+     GlimsLabLayerSnapshotRow snapshots[2];int32_t count=0;
+     CHECK(api->image_lab_layer_snapshot(engine,id,snapshots,2,&count)==GLIMS_STATUS_OK&&count==2&&
+           snapshots[0].layer.id==rows[1].id&&!memcmp(snapshots[0].uuid,m.entries[1].group,16)&&
+           snapshots[1].layer.id==rows[0].id&&!memcmp(snapshots[1].uuid,first_identity.uuid,16),
+           "snapshot keeps UUIDs attached to their roots after reorder");
+    }
     CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},order_after,4)==GLIMS_STATUS_OK&&
           order_after[0]>order_before[0]+20,"reorder changes the visible composite");
     CHECK(api->image_undo(engine,id)==GLIMS_STATUS_OK&&api->image_layers(engine,id,ordered,8,&n)==GLIMS_STATUS_OK&&
@@ -1302,6 +1774,10 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
    CHECK(api->image_render(engine,id,1,(GlimsRect){1,1,1,1},pixel,4)==GLIMS_STATUS_UNSUPPORTED &&
          pixel[0]==0x5a&&pixel[1]==0x5a&&pixel[2]==0x5a&&pixel[3]==0x5a,
          "render rejects damaged storage without writing output");
+   GlimsSampledColor damaged_sample={1,1,1,1};error=NULL;
+   CHECK(can_sample&&api->image_sample_layered_lab(engine,id,1,1,&damaged_sample,&error)==GLIMS_STATUS_UNSUPPORTED&&
+         damaged_sample.red==0&&damaged_sample.alpha==0,"damaged storage refuses and clears the layered Lab sample");
+   if(error)api->free_string(error);error=NULL;
    if(count==2)CHECK(api->layer_select(engine,id,rows[0].id)==GLIMS_STATUS_UNSUPPORTED,
                      "selection rejects damaged storage");
    if(count==2){
@@ -1318,6 +1794,13 @@ static GlimsStatus worker(GlimsEngine *engine,gpointer work){
    if(count==2)CHECK(api->layer_change(engine,id,rows[0].id,&damaged_change,&error)==GLIMS_STATUS_UNSUPPORTED,
                      "layer edits reject damaged storage");
    if(error)api->free_string(error);error=NULL;
+   if(count==2 && api->struct_size>=offsetof(GlimsEngineAPI,image_change_lab_layer_properties)+
+      sizeof api->image_change_lab_layer_properties && api->image_change_lab_layer_properties){
+    GlimsLabLayerPropertyChange guarded={.struct_size=sizeof guarded,.root=rows[0].id,.uuid={1},.change=damaged_change};
+    CHECK(api->image_change_lab_layer_properties(engine,id,&guarded,&error)==GLIMS_STATUS_UNSUPPORTED,
+          "guarded Lab layer properties reject damaged storage");
+    if(error)api->free_string(error);error=NULL;
+   }
    if(count==2)CHECK(api->layer_command(engine,id,rows[0].id,GLIMS_LAYER_DUPLICATE,NULL,&error)==GLIMS_STATUS_UNSUPPORTED,
                      "duplication rejects damaged storage");
    if(error)api->free_string(error);error=NULL;

@@ -43,8 +43,18 @@ jobs:
         run: bash scripts/test-cmyk-psd-reader.sh
       - name: Check optimized and sanitized native CMYK PSD file transaction
         run: bash scripts/test-cmyk-psd-file.sh
+      - name: Check optimized and sanitized Duotone PSD codec
+        run: bash scripts/test-duotone-psd-codec.sh
+      - name: Check optimized and sanitized Duotone settings
+        run: bash scripts/test-duotone-options.sh
+      - name: Check optimized and sanitized Duotone preview table
+        run: bash scripts/test-duotone-preview-table.sh
+      - name: Check optimized and sanitized Duotone PSD file transaction
+        run: bash scripts/test-duotone-psd-file.sh
       - name: Check optimized and sanitized Bitmap PSD file transaction
         run: bash scripts/test-bitmap-psd-file.sh
+      - name: Check optimized and sanitized Bitmap diffusion
+        run: bash scripts/test-bitmap-diffusion.sh
       - name: Check optimized and sanitized Bitmap PSD transaction faults
         run: bash scripts/test-bitmap-psd-file-faults.sh
       - name: Check optimized and sanitized CMYK PSD transaction faults
@@ -55,6 +65,14 @@ jobs:
         run: bash scripts/test-component-levels.sh
       - name: Check scalar ink Curves
         run: bash scripts/test-component-curves.sh
+      - name: Check optimized and sanitized Color Range math
+        run: python3 scripts/test-color-range-math.py
+      - name: Check optimized and sanitized Replace Color math
+        run: python3 scripts/test-replace-color-math.py
+      - name: Check optimized and sanitized Apply Image math
+        run: python3 scripts/test-apply-image-math.py
+      - name: Check optimized and sanitized Trap math
+        run: python3 scripts/test-trap-math.py
       - name: Check optimized and sanitized Lab samples
         run: python3 scripts/test-lab-samples.py
       - name: Check optimized and sanitized physical Lab fills
@@ -74,6 +92,9 @@ jobs:
 
   build-test:
     name: Build, Test & Package
+    # GitHub has few Mac machines. Only releases and runs started by hand use
+    # them: gh workflow run ci.yml --ref <branch>
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     timeout-minutes: 30   # a wedged build shouldn't burn the 6h default job limit
     steps:
@@ -127,9 +148,24 @@ jobs:
       - name: Check native CMYK PSD file transaction
         timeout-minutes: 5
         run: bash scripts/test-cmyk-psd-file.sh optimized
+      - name: Check private Duotone PSD codec
+        timeout-minutes: 5
+        run: bash scripts/test-duotone-psd-codec.sh optimized
+      - name: Check private Duotone settings
+        timeout-minutes: 5
+        run: bash scripts/test-duotone-options.sh optimized
+      - name: Check private Duotone preview table
+        timeout-minutes: 5
+        run: bash scripts/test-duotone-preview-table.sh optimized
+      - name: Check Duotone PSD file transaction
+        timeout-minutes: 5
+        run: bash scripts/test-duotone-psd-file.sh optimized
       - name: Check Bitmap PSD file transaction
         timeout-minutes: 5
         run: bash scripts/test-bitmap-psd-file.sh optimized
+      - name: Check Bitmap diffusion
+        timeout-minutes: 5
+        run: bash scripts/test-bitmap-diffusion.sh optimized
       - name: Check Bitmap PSD transaction faults
         timeout-minutes: 5
         run: bash scripts/test-bitmap-psd-file-faults.sh optimized
@@ -145,6 +181,18 @@ jobs:
         run: bash scripts/test-component-levels.sh optimized
       - name: Check scalar ink Curves on macOS
         run: bash scripts/test-component-curves.sh optimized
+
+      - name: Check Color Range math
+        timeout-minutes: 5
+        run: python3 scripts/test-color-range-math.py optimized
+
+      - name: Check Replace Color math
+        timeout-minutes: 5
+        run: python3 scripts/test-replace-color-math.py optimized
+
+      - name: Check Apply Image math
+        timeout-minutes: 5
+        run: python3 scripts/test-apply-image-math.py optimized
 
       - name: Check Lab samples
         timeout-minutes: 5

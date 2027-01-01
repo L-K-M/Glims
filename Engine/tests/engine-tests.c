@@ -553,6 +553,27 @@ test_editing (void)
          "raising it one step");
   CHECK (api->layer_command (engine, image, copy, GLIMS_LAYER_DELETE, NULL, NULL) == GLIMS_STATUS_OK && layer_count (image) == 2,
          "deleting it");
+
+  /* Merge Visible (slot 235). The layer is still hidden here, so its
+   * copy is too and only the background is visible. */
+  CHECK (api->layer_command (engine, image, layer, GLIMS_LAYER_DUPLICATE, &copy, NULL) == GLIMS_STATUS_OK &&
+         layer_count (image) == 3, "duplicating the hidden layer for Merge Visible");
+  merged = 42;
+  CHECK (api->image_merge_visible (engine, image, &merged, &error) == GLIMS_STATUS_FAILED && error && merged == 0 &&
+         layer_count (image) == 3, "Merge Visible refuses a single visible layer");
+  api->free_string (error);
+  error = NULL;
+  change.properties = GLIMS_LAYER_VISIBLE;
+  change.visible    = true;
+  api->layer_change (engine, image, layer, &change, NULL);
+  CHECK (api->image_merge_visible (engine, image, &merged, NULL) == GLIMS_STATUS_OK && merged > 0 &&
+         api->image_layers (engine, image, rows, 4, &n) == GLIMS_STATUS_OK && n == 2 &&
+         rows[0].id == copy && ! rows[0].visible && rows[1].id == merged && rows[1].visible && rows[1].selected,
+         "Merge Visible merges the visible layers, keeps the hidden copy and selects the result");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && layer_count (image) == 3,
+         "one undo restores the merged layers");
+  CHECK (api->layer_command (engine, image, copy, GLIMS_LAYER_DELETE, NULL, NULL) == GLIMS_STATUS_OK && layer_count (image) == 2,
+         "deleting the hidden copy");
   change.properties = GLIMS_LAYER_VISIBLE;
   change.visible    = true;
   api->layer_change (engine, image, layer, &change, NULL);
@@ -1737,6 +1758,57 @@ install_slow_load_plug_in (const char *user_dir)
     }
 }
 
+/* ---- Frozen undo -------------------------------------------------------
+ *
+ * A plug-in that leaves the image's undo disabled, as GIMP lets it: the
+ * PDB's cleanup for this is compiled out. Laid out like the slow loader.
+ */
+static const char freeze_undo_source[] =
+"#!/usr/bin/env python3\n"
+"import gi\n"
+"gi.require_version('Gimp', '3.0')\n"
+"from gi.repository import Gimp\n"
+"from gi.repository import GLib\n"
+"import sys\n"
+"\n"
+"def freeze(procedure, run_mode, image, drawables, config, data):\n"
+"    image.undo_disable()\n"
+"    return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())\n"
+"\n"
+"class GlimsFreezeUndo(Gimp.PlugIn):\n"
+"    def do_query_procedures(self):\n"
+"        return ['plug-in-glims-freeze-undo']\n"
+"    def do_create_procedure(self, name):\n"
+"        procedure = Gimp.ImageProcedure.new(self, name, Gimp.PDBProcType.PLUGIN, freeze, None)\n"
+"        procedure.set_image_types('*')\n"
+"        procedure.set_menu_label('Glims freeze-undo fixture')\n"
+"        procedure.set_documentation('disable undo', 'disables undo', name)\n"
+"        procedure.add_menu_path('<Image>/Filters/Glims Freeze Undo')\n"
+"        return procedure\n"
+"\n"
+"Gimp.main(GlimsFreezeUndo.__gtype__, sys.argv)\n";
+
+static void
+install_freeze_undo_plug_in (const char *user_dir)
+{
+  char  path[1100];
+  FILE *file;
+
+  mkdir (user_dir, 0755);
+  snprintf (path, sizeof path, "%s/plug-ins", user_dir);
+  mkdir (path, 0755);
+  snprintf (path, sizeof path, "%s/plug-ins/glims-freeze-undo", user_dir);
+  mkdir (path, 0755);
+  snprintf (path, sizeof path, "%s/plug-ins/glims-freeze-undo/glims-freeze-undo.py", user_dir);
+  file = fopen (path, "w");
+  if (file)
+    {
+      fputs (freeze_undo_source, file);
+      fclose (file);
+      chmod (path, 0755);
+    }
+}
+
 /* ---- Metadata preservation fixtures (.gmeta loader + oracle) -----------
  *
  * The glims-metadata-loader Python plug-in (Engine/tests/metadata-loader.py,
@@ -2126,6 +2198,44 @@ test_transforms (void)
          "a zero size is refused");
   api->free_string (error);
   error = NULL;
+
+  {
+    /* Explicit Image Size resampling: nearest neighbour only repeats the
+     * row's existing values, linear blends the strip edge into new ones. */
+    bool     seen[256] = { false }, nearest_only_existing = true, linear_blends = false;
+    int      depth = undo_depth (image);
+
+    for (int32_t x = 0; x < 50; x++)
+      {
+        int red = red_at (image, x, 15);
+        if (red >= 0) seen[red] = true;
+      }
+    CHECK (api->image_scale_with_interpolation (engine, image, 100, 60, GLIMS_INTERPOLATION_NONE, NULL) ==
+           GLIMS_STATUS_OK && api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+           info.width == 100 && info.height == 60 && undo_depth (image) == depth + 1,
+           "Image Size with nearest neighbour scales to 100x60 as one undo step");
+    for (int32_t x = 0; x < 100; x++)
+      {
+        int red = red_at (image, x, 30);
+        if (red < 0 || ! seen[red]) nearest_only_existing = false;
+      }
+    CHECK (nearest_only_existing, "nearest neighbour introduces no new values");
+    CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+           api->image_scale_with_interpolation (engine, image, 100, 60, GLIMS_INTERPOLATION_LINEAR, NULL) ==
+           GLIMS_STATUS_OK && api->image_info (engine, image, &info) == GLIMS_STATUS_OK && info.width == 100,
+           "Image Size with linear interpolation scales the same image");
+    for (int32_t x = 0; x < 100; x++)
+      {
+        int red = red_at (image, x, 30);
+        if (red >= 0 && ! seen[red]) linear_blends = true;
+      }
+    CHECK (linear_blends, "linear interpolation blends the strip edge into new values");
+    CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+           api->image_scale_with_interpolation (engine, image, 100, 60, 99, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+           api->image_info (engine, image, &info) == GLIMS_STATUS_OK && info.width == 50 && info.height == 30 &&
+           undo_depth (image) == depth,
+           "an unknown interpolation is refused without changing the image");
+  }
 
   CHECK (api->image_resize_canvas (engine, image, 70, 50, 10, 10, &blue, NULL) == GLIMS_STATUS_OK &&
          api->image_info (engine, image, &info) == GLIMS_STATUS_OK && info.width == 70 && info.height == 50 &&
@@ -2570,6 +2680,208 @@ test_captured_layer_transform (void)
          undo_depth (image) == before,
          "captured commits retain ordinary horizon admission");
   api->image_close (engine, image);
+}
+
+/* Slots 250 and 251: Free Transform on a saved selection and on the
+ * Quick Mask's channel, the 1996 route to transforming a selection. */
+static bool
+channel_box (GlimsImageID image, GlimsItemID channel, int x, int y, int width, int height)
+{
+  bool empty = true;
+  GlimsRect bounds = { 0 };
+
+  return api->channel_bounds (engine, image, channel, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, x, y, width, height);
+}
+
+static bool
+selection_box (GlimsImageID image, int x, int y, int width, int height)
+{
+  bool empty = true;
+  GlimsRect bounds = { 0 };
+
+  return api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, x, y, width, height);
+}
+
+static void
+test_channel_transform (void)
+{
+  GlimsImageID image = 0, other = 0;
+  GlimsItemID saved = 0, blank = 0, quick = 0, foreign = 0, layer;
+  GlimsChannelInfo rows[8];
+  int32_t count = 0;
+  GlimsRect bounds = { 0 };
+  bool empty = false;
+  const GlimsLayerTransformRequest move = {
+    .struct_size = sizeof move,
+    .expected_bounds = { 4, 6, 10, 8 },
+    .matrix = { .m = { { 1, 0, 12 }, { 0, 1, 5 }, { 0, 0, 1 } } },
+    .interpolation = GLIMS_INTERPOLATION_NONE
+  };
+  GlimsLayerTransformRequest request = move;
+  uint8_t unaligned[sizeof move + 1];
+  char *error = NULL;
+  int before, selected;
+
+  CHECK (api->image_new (engine, 40, 30, &image, NULL) == GLIMS_STATUS_OK,
+         "the channel transform image opens");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  CHECK (api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 4, 6 }, { 14, 14 } }, 2, NULL) == GLIMS_STATUS_OK &&
+         api->channel_from_selection (engine, image, "Saved", &saved, NULL) == GLIMS_STATUS_OK &&
+         saved > 0,
+         "a rectangle is saved as a channel");
+  CHECK (channel_box (image, saved, 4, 6, 10, 8), "channel_bounds reports the covered box");
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+  CHECK (api->channel_from_selection (engine, image, "Blank", &blank, NULL) == GLIMS_STATUS_OK &&
+         api->channel_bounds (engine, image, blank, &empty, &bounds) == GLIMS_STATUS_OK &&
+         empty && rect_equals (bounds, 0, 0, 0, 0),
+         "an empty channel reports no box");
+
+  /* A commit is one undo step; Undo restores the coverage. */
+  before = undo_depth (image);
+  memcpy (unaligned + 1, &move, sizeof move);
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved,
+           (const GlimsLayerTransformRequest *) (unaligned + 1), &error) == GLIMS_STATUS_OK &&
+         error == NULL && undo_depth (image) == before + 1,
+         "a channel transform reads an unaligned request and is one undo step%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (channel_box (image, saved, 16, 11, 10, 8), "the transform moves the channel's coverage");
+  selected = undo_depth (image);
+  CHECK (api->channel_to_selection (engine, image, saved, GLIMS_SELECT_REPLACE, NULL) == GLIMS_STATUS_OK &&
+         selection_box (image, 16, 11, 10, 8),
+         "the transformed channel loads as the moved selection");
+  while (undo_depth (image) > selected && api->image_undo (engine, image) == GLIMS_STATUS_OK)
+    ;
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && undo_depth (image) == before &&
+         channel_box (image, saved, 4, 6, 10, 8),
+         "Undo restores the channel's coverage");
+
+  /* The channel keeps the canvas size, as in GIMP: coverage past the
+   * canvas is lost. A scale doubles the box about its own origin. */
+  request.matrix.m[0][2] = 30;
+  request.matrix.m[1][2] = 0;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_OK &&
+         channel_box (image, saved, 34, 6, 6, 8) && api->image_undo (engine, image) == GLIMS_STATUS_OK,
+         "coverage moved past the canvas is clipped to it");
+  request.matrix = (GlimsMatrix) { .m = { { 2, 0, -4 }, { 0, 2, -6 }, { 0, 0, 1 } } };
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_OK &&
+         channel_box (image, saved, 4, 6, 20, 16) && api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         channel_box (image, saved, 4, 6, 10, 8),
+         "a scale resizes the coverage and undoes");
+
+  /* Refusals change nothing. */
+  before = undo_depth (image);
+  request = move;
+  request.expected_bounds.x = 5;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, &error) == GLIMS_STATUS_FAILED &&
+         error && strstr (error, "channel changed") && undo_depth (image) == before &&
+         channel_box (image, saved, 4, 6, 10, 8),
+         "a stale box refuses the transform");
+  api->free_string (error); error = NULL;
+  request = move;
+  request.expected_bounds = (GlimsRect) { 0, 0, 40, 30 };
+  CHECK (api->channel_transform_matrix_captured (engine, image, blank, &request, &error) == GLIMS_STATUS_FAILED &&
+         error && strstr (error, "empty") && undo_depth (image) == before,
+         "an empty channel refuses the transform");
+  api->free_string (error); error = NULL;
+  request = move;
+  request.struct_size = sizeof request - 1;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->channel_transform_matrix_captured (engine, image, saved, NULL, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->channel_transform_matrix_captured (engine, image, 0, &move, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a short or missing request and channel 0 are refused");
+  request = move;
+  request.expected_bounds.width = 0;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a box without area is refused");
+  request = move;
+  request.matrix.m[0][0] = NAN;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a non-finite matrix is refused");
+  request = move;
+  request.interpolation = 99;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, &error) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         error && strstr (error, "interpolation") && undo_depth (image) == before,
+         "an unknown interpolation method is refused with a message");
+  api->free_string (error); error = NULL;
+  request = move;
+  request.matrix.m[0][0] = 0;
+  request.matrix.m[0][1] = 0;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a flattening matrix is refused");
+  request = move;
+  request.matrix.m[2][0] = -.2;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a perspective horizon across the box is refused");
+  request = move;
+  request.interpolation = 99;
+  CHECK (api->channel_transform_matrix_captured (engine, image, saved, &request, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown interpolation is refused");
+  api->image_new (engine, 8, 8, &other, NULL);
+  api->select_command (engine, other, GLIMS_SELECT_ALL, 0, NULL);
+  api->channel_from_selection (engine, other, "Foreign", &foreign, NULL);
+  CHECK (api->channel_transform_matrix_captured (engine, image, layer, &move, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->channel_transform_matrix_captured (engine, image, foreign, &move, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->channel_transform_matrix_captured (engine, 99999, saved, &move, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->channel_bounds (engine, image, layer, &empty, &bounds) == GLIMS_STATUS_NOT_FOUND &&
+         api->channel_bounds (engine, image, foreign, &empty, &bounds) == GLIMS_STATUS_NOT_FOUND &&
+         api->channel_bounds (engine, image, saved, NULL, &bounds) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "layers, foreign channels and unknown images are not channels of this image");
+  api->image_close (engine, other);
+  CHECK (undo_depth (image) == before && channel_box (image, saved, 4, 6, 10, 8),
+         "every refusal left the channel and the history alone");
+
+  /* Quick Mask > Free Transform > Quick Mask transforms the selection. */
+  CHECK (api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 4, 6 }, { 14, 14 } }, 2, NULL) == GLIMS_STATUS_OK &&
+         api->image_set_quick_mask (engine, image, true, NULL) == GLIMS_STATUS_OK &&
+         api->image_channels (engine, image, rows, 8, &count) == GLIMS_STATUS_OK,
+         "Quick Mask turns on over a rectangle");
+  for (int32_t i = 0; i < count && i < 8; i++)
+    if (rows[i].quick_mask)
+      quick = rows[i].id;
+  CHECK (quick > 0 && channel_box (image, quick, 4, 6, 10, 8),
+         "the Quick Mask's channel covers the selected rectangle");
+  before = undo_depth (image);
+  CHECK (api->channel_transform_matrix_captured (engine, image, quick, &move, &error) == GLIMS_STATUS_OK &&
+         undo_depth (image) == before + 1 && channel_box (image, quick, 16, 11, 10, 8),
+         "the Quick Mask's channel transforms as one undo step%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (api->image_set_quick_mask (engine, image, false, NULL) == GLIMS_STATUS_OK &&
+         selection_box (image, 16, 11, 10, 8),
+         "turning Quick Mask off leaves the transformed selection");
+  api->image_close (engine, image);
+
+  /* The result is a new canvas-sized buffer, bounded like a layer's
+   * destinations: a channel of a 23200 x 23200 8-bit image needs
+   * 538,240,000 bytes, over 512 MiB. The transparent image stays sparse,
+   * so nothing that large is ever written. */
+  {
+    GlimsImageID huge = 0;
+    GlimsItemID big = 0;
+
+    CHECK (api->image_new_filled (engine, 23200, 23200, GLIMS_NEW_IMAGE_TRANSPARENT, NULL, &huge, NULL)
+             == GLIMS_STATUS_OK &&
+           api->select_shape (engine, huge, GLIMS_SHAPE_RECTANGLE,
+                              (GlimsPoint[]) { { 4, 6 }, { 14, 14 } }, 2, NULL) == GLIMS_STATUS_OK &&
+           api->channel_from_selection (engine, huge, "Saved", &big, NULL) == GLIMS_STATUS_OK &&
+           channel_box (huge, big, 4, 6, 10, 8),
+           "a rectangle is saved as a channel of a 23200 x 23200 image");
+    before = undo_depth (huge);
+    CHECK (api->channel_transform_matrix_captured (engine, huge, big, &move, &error) == GLIMS_STATUS_INVALID_ARGUMENT &&
+           error && strstr (error, "output limit") && undo_depth (huge) == before &&
+           channel_box (huge, big, 4, 6, 10, 8),
+           "a channel whose canvas-sized result exceeds 512 MiB is refused unchanged%s%s",
+           error ? ": " : "", error ? error : "");
+    api->free_string (error); error = NULL;
+    if (huge)
+      api->image_close (engine, huge);
+  }
 }
 
 static void
@@ -5059,6 +5371,29 @@ test_channels (const char *work)
                rows[i].color.blue > 0.9;
     CHECK (attrs, "the row reports visibility, opacity and color");
   }
+  /* The attributes sheet sends only what was edited: an opacity alone
+   * has to reach the color's alpha, which is where GIMP keeps it. */
+  memset (&change, 0, sizeof change);
+  change.struct_size = sizeof change;
+  change.properties  = GLIMS_CHANNEL_OPACITY;
+  change.opacity     = 0.25;
+  before = undo_depth (image);
+  CHECK (api->channel_change (engine, image, saved, &change, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == before + 1,
+         "an opacity alone is one undo step");
+  {
+    bool faded = false;
+
+    api->image_channels (engine, image, rows, 8, &count);
+    for (int32_t i = 0; i < count && i < 8; i++)
+      faded |= rows[i].id == saved &&
+               rows[i].opacity > 0.24 && rows[i].opacity < 0.26 &&
+               rows[i].color.alpha > 0.24 && rows[i].color.alpha < 0.26 &&
+               rows[i].color.blue > 0.9;
+    CHECK (faded, "an opacity alone moves the color's alpha and keeps the color");
+  }
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && undo_depth (image) == before,
+         "the opacity step undoes");
   memset (&change, 0, sizeof change);
   change.struct_size = sizeof change;
   change.properties  = GLIMS_CHANNEL_VISIBLE;
@@ -7903,6 +8238,50 @@ test_filters (GlimsImageID image, const char *work)
  * come from the engine's GEGL sources: gegl:gaussian-blur (a double, an
  * enum and a boolean), gegl:median-blur (an int), gegl:color-overlay (a
  * color), gegl:displace (auxiliary input), gimp:curves (config object). */
+/* GIMP changes an image whose undo is frozen without an undo event. The
+ * history revision must still move: recovery copies and History's
+ * stale-click refusal have nothing else to tell them the image changed. */
+static void
+test_history_while_undo_is_frozen (void)
+{
+  GlimsImageID     image = 0;
+  GlimsHistoryInfo before = { 0 }, after = { 0 }, again = { 0 };
+  GlimsLayerChange change = { .struct_size = sizeof change, .properties = GLIMS_LAYER_NAME };
+  GlimsItemID      layer;
+  char            *error = NULL;
+  int              events;
+
+  CHECK (api->image_new (engine, 16, 16, &image, NULL) == GLIMS_STATUS_OK,
+         "the frozen-undo image opens");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  CHECK (api->procedure_run (engine, image, "plug-in-glims-freeze-undo",
+                             GLIMS_RUN_WITH_LAST_VALUES, &error) == GLIMS_STATUS_OK,
+         "a plug-in leaves undo frozen%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+
+  CHECK (api->image_history (engine, image, NULL, 0, &before) == GLIMS_STATUS_OK,
+         "history reads before the frozen edit");
+  strcpy (change.name, "Edited while frozen");
+  events = atomic_load (&undo_events);
+  CHECK (api->layer_change (engine, image, layer, &change, NULL) == GLIMS_STATUS_OK &&
+         api->image_history (engine, image, NULL, 0, &after) == GLIMS_STATUS_OK &&
+         after.count == before.count,
+         "an edit with undo frozen succeeds and adds no history state");
+  CHECK (after.revision != before.revision,
+         "an edit with undo frozen moves the history revision");
+  CHECK (atomic_load (&undo_events) > events,
+         "an edit with undo frozen reports changed history, so the app reads it again");
+  CHECK (api->image_history_move (engine, image, before.revision, 0, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a revision from before a frozen edit is stale");
+  CHECK (api->layer_change (engine, image, layer, &change, NULL) == GLIMS_STATUS_OK &&
+         api->image_history (engine, image, NULL, 0, &again) == GLIMS_STATUS_OK &&
+         again.revision == after.revision,
+         "an unchanged command with undo frozen leaves the revision alone");
+  api->image_close (engine, image);
+}
+
 static void
 test_history_and_snapshots (void)
 {
@@ -9975,6 +10354,480 @@ out:
   free (renderBefore);
 }
 
+/* Paint options (GlimsBrushSettings paint_mode through clone_pattern),
+ * through the facade only. Modes are checked where they differ exactly
+ * from Normal: a hard Pencil at full opacity over black and white. */
+static int
+alpha_at (GlimsImageID image, int32_t x, int32_t y)
+{
+  uint8_t pixel[4];
+
+  render_pixel (image, x, y, pixel);
+  return pixel[3];
+}
+
+static int
+painted_columns (GlimsImageID image, int32_t y, int32_t width)
+{
+  int x, painted = 0;
+
+  for (x = 0; x < width; x++)
+    if (alpha_at (image, x, y) > 0)
+      painted++;
+  return painted;
+}
+
+/* 1 when the stroke returns capture facts, 0 when it paints without
+ * them, -1 when it fails; `fingerprint` (optional) receives a copy. */
+static int
+stroke_captures (GlimsImageID image, GlimsItemID layer, const GlimsBrushSettings *brush,
+                 double x, double y, char fingerprint[65])
+{
+  GlimsStrokePoint        first = { x, y, 1.0, 0.0, 0.0, 0 };
+  GlimsStrokeCaptureFacts facts = { .struct_size = sizeof facts };
+  GlimsStrokeID           stroke = 0;
+  int                     captured;
+
+  if (api->stroke_begin_with_capture_facts (engine, image, layer, 0, brush, &first, NULL, &stroke,
+                                            &facts, NULL) != GLIMS_STATUS_OK)
+    return -1;
+  api->stroke_end (engine, stroke);
+  captured = facts.fingerprint != NULL;
+  if (fingerprint)
+    snprintf (fingerprint, 65, "%s", facts.fingerprint ? facts.fingerprint : "");
+  api->free_string (facts.brush_name);
+  api->free_string (facts.brush_collection);
+  api->free_string (facts.fingerprint);
+  return captured;
+}
+
+static void
+test_paint_options (void)
+{
+  GlimsImageID       image = 0, clear = 0, faded = 0, colored = 0, cloned = 0;
+  GlimsItemID        layer, clear_layer, faded_layer, colored_layer, cloned_layer;
+  GlimsBrushSettings brush;
+  GlimsResourceID    patterns[2] = { 0, 0 };
+  GlimsPixelBuffer   thumbs[2]   = { { 0 }, { 0 } };
+  char              *error = NULL, plain[65], normal[65];
+  int32_t            before;
+  int                value, worst, covered, spaced, dense, found;
+  uint8_t            px[4];
+
+  CHECK (api->struct_size >= offsetof (GlimsEngineAPI, brush_settings_features) + sizeof api->brush_settings_features &&
+         api->brush_settings_features && (api->brush_settings_features () & GLIMS_BRUSH_FEATURE_PAINT_OPTIONS),
+         "the engine advertises the paint options tail");
+
+  /* Blend modes, each where it differs from Normal: a black band on
+   * white, crossed by vertical Pencil lines. */
+  api->image_new (engine, 128, 48, &image, NULL);
+  layer = first_layer (image);
+  brush = brush_for (GLIMS_PAINT_PENCIL, 5.0);
+  stroke_line (image, layer, &brush, 4, 24, 124, 24, NULL);
+  before = undo_depth (image);
+
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "lighten-only");
+  CHECK (stroke_line (image, layer, &brush, 20, 4, 20, 44, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 20, 10) == 255 && red_at (image, 20, 24) == 0,
+         "Lighten Only paints black over white and black without a change (%d, %d)",
+         red_at (image, 20, 10), red_at (image, 20, 24));
+
+  brush.red = brush.green = brush.blue = 1.0;
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "darken-only");
+  CHECK (stroke_line (image, layer, &brush, 40, 4, 40, 44, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 40, 24) == 0 && red_at (image, 40, 10) == 255,
+         "Darken Only paints white over the band without a change (%d)", red_at (image, 40, 24));
+
+  brush.red = brush.green = brush.blue = 0.5;
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply");
+  value = red_at (image, 60, 10);
+  CHECK (stroke_line (image, layer, &brush, 60, 4, 60, 44, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 60, 24) == 0 && red_at (image, 60, 10) > 100 && red_at (image, 60, 10) < 160,
+         "Multiply keeps the band black and grays the white (%d, %d before)", red_at (image, 60, 10), value);
+
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "screen");
+  CHECK (stroke_line (image, layer, &brush, 80, 4, 80, 44, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 80, 10) == 255 && red_at (image, 80, 24) > 60,
+         "Screen keeps the white and lightens the band (%d)", red_at (image, 80, 24));
+
+  /* "normal" is the default, also for the Recorder's capture. */
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  CHECK (stroke_captures (image, layer, &brush, 100, 10, plain) == 1, "a plain Pencil stroke has capture facts");
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "normal");
+  CHECK (stroke_captures (image, layer, &brush, 100, 12, normal) == 1 && ! strcmp (plain, normal),
+         "an explicit \"normal\" mode captures exactly as the default");
+
+  /* Pencil and Paintbrush record their paint options, each bound to the
+   * digest; the Eraser records only spacing. */
+  {
+    char modes[65], gapped[65], denser[65];
+
+    snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply");
+    CHECK (stroke_captures (image, layer, &brush, 100, 14, modes) == 1 && strcmp (plain, modes),
+           "a Multiply Pencil captures with a digest of its own");
+    brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+    brush.spacing = 0.5;
+    CHECK (stroke_captures (image, layer, &brush, 100, 16, gapped) == 1 && strcmp (plain, gapped),
+           "spacing captures with a digest of its own");
+    snprintf (brush.paint_mode, sizeof brush.paint_mode, "normal");
+    CHECK (stroke_captures (image, layer, &brush, 100, 18, normal) == 1 && ! strcmp (gapped, normal),
+           "an explicit \"normal\" plus spacing captures as spacing alone");
+    brush.paint_mode[0] = 0;
+    brush.spacing = 0.6;
+    CHECK (stroke_captures (image, layer, &brush, 100, 20, denser) == 1 && strcmp (gapped, denser),
+           "different spacing changes the digest");
+    brush = brush_for (GLIMS_PAINT_PAINTBRUSH, 3.0);
+    brush.spacing = 0.5;
+    CHECK (stroke_captures (image, layer, &brush, 100, 22, normal) == 1 && strcmp (gapped, normal),
+           "a spaced Paintbrush captures in its own tool domain");
+    brush = brush_for (GLIMS_PAINT_SPONGE_DESATURATE, 6.0);
+    brush.spacing = 0.5;
+    CHECK (stroke_captures (image, layer, &brush, 100, 24, NULL) == 0,
+           "a Sponge with spacing still paints without capture facts");
+  }
+  CHECK (undo_depth (image) == before + 12, "each mode stroke is one undo step (%d)", undo_depth (image) - before);
+
+  /* A guarded replay under the recorded fingerprint paints the same
+   * pixels as the live stroke; a changed or removed option refuses
+   * before any paint or undo step. */
+  {
+    GlimsImageID            live = 0, again = 0;
+    GlimsItemID             live_layer, again_layer;
+    GlimsStrokeCaptureFacts facts = { .struct_size = sizeof facts }, matched = { .struct_size = sizeof matched };
+    GlimsStrokePoint        first = { 60, 20, 1.0, 0.0, 0.0, 0 };
+    GlimsStrokeID           stroke = 0;
+    GlimsResourceID         resource = 0;
+    GlimsStatus             status;
+    uint8_t                *live_pixels = NULL, *again_pixels = NULL;
+    int32_t                 lw = 0, lh = 0, aw = 0, ah = 0;
+
+    api->image_new (engine, 128, 48, &live, NULL);
+    live_layer = first_layer (live);
+    api->image_new (engine, 128, 48, &again, NULL);
+    again_layer = first_layer (again);
+    brush = brush_for (GLIMS_PAINT_PENCIL, 5.0);
+    snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply");
+    brush.spacing = 0.5;
+    brush.fade_steps = 10;
+    brush.fade_target = GLIMS_FADE_TO_BACKGROUND;
+    brush.fade_background_blue = 1.0;
+    CHECK (api->stroke_begin_with_capture_facts (engine, live, live_layer, 0, &brush, &first, NULL,
+                                                 &stroke, &facts, NULL) == GLIMS_STATUS_OK && facts.fingerprint,
+           "a live stroke with options captures its facts");
+    api->stroke_end (engine, stroke); stroke = 0;
+    live_pixels = render_all (live, &lw, &lh);
+    CHECK (api->resource_resolve (engine, GLIMS_RESOURCE_BRUSH, facts.brush_name, facts.brush_collection,
+                                  facts.brush_internal, &resource, NULL) == GLIMS_STATUS_OK && resource,
+           "the captured brush identity resolves for replay");
+    before = undo_depth (again);
+    CHECK (api->stroke_begin_with_capture_facts (engine, again, again_layer, resource, &brush, &first,
+                                                 facts.fingerprint, &stroke, &matched, NULL) == GLIMS_STATUS_OK &&
+           matched.fingerprint && ! strcmp (matched.fingerprint, facts.fingerprint),
+           "the same options replay under the recorded fingerprint");
+    api->stroke_end (engine, stroke); stroke = 0;
+    api->free_string (matched.brush_name);
+    api->free_string (matched.brush_collection);
+    api->free_string (matched.fingerprint);
+    matched = (GlimsStrokeCaptureFacts) { .struct_size = sizeof matched };
+    again_pixels = render_all (again, &aw, &ah);
+    CHECK (lw == aw && lh == ah && live_pixels && again_pixels &&
+           ! memcmp (live_pixels, again_pixels, (size_t) lw * lh * 4),
+           "the replay paints the same pixels as the live stroke");
+
+    snprintf (brush.paint_mode, sizeof brush.paint_mode, "screen");
+    status = api->stroke_begin_with_capture_facts (engine, again, again_layer, resource, &brush, &first,
+                                                   facts.fingerprint, &stroke, &matched, NULL);
+    CHECK (status == GLIMS_STATUS_FAILED && stroke == 0 && undo_depth (again) == before + 1,
+           "a changed mode refuses before paint (%d)", status);
+    api->free_string (matched.fingerprint);
+    matched = (GlimsStrokeCaptureFacts) { .struct_size = sizeof matched };
+    snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply");
+    brush.fade_steps = 12;
+    status = api->stroke_begin_with_capture_facts (engine, again, again_layer, resource, &brush, &first,
+                                                   facts.fingerprint, &stroke, &matched, NULL);
+    CHECK (status == GLIMS_STATUS_FAILED && stroke == 0 && undo_depth (again) == before + 1,
+           "changed fade steps refuse before paint (%d)", status);
+    api->free_string (matched.fingerprint);
+    matched = (GlimsStrokeCaptureFacts) { .struct_size = sizeof matched };
+    brush.fade_steps = 10;
+    brush.spacing = 0.6;
+    status = api->stroke_begin_with_capture_facts (engine, again, again_layer, resource, &brush, &first,
+                                                   facts.fingerprint, &stroke, &matched, NULL);
+    CHECK (status == GLIMS_STATUS_FAILED && stroke == 0 && undo_depth (again) == before + 1,
+           "changed spacing refuses before paint (%d)", status);
+    api->free_string (matched.fingerprint);
+    matched = (GlimsStrokeCaptureFacts) { .struct_size = sizeof matched };
+    brush.spacing = 0.5;
+    brush.fade_background_red = 1.0;
+    status = api->stroke_begin_with_capture_facts (engine, again, again_layer, resource, &brush, &first,
+                                                   facts.fingerprint, &stroke, &matched, NULL);
+    CHECK (status == GLIMS_STATUS_FAILED && stroke == 0 && undo_depth (again) == before + 1,
+           "a changed fade background refuses before paint (%d)", status);
+    api->free_string (matched.fingerprint);
+    matched = (GlimsStrokeCaptureFacts) { .struct_size = sizeof matched };
+    brush = brush_for (GLIMS_PAINT_PENCIL, 5.0);
+    status = api->stroke_begin_with_capture_facts (engine, again, again_layer, resource, &brush, &first,
+                                                   facts.fingerprint, &stroke, &matched, NULL);
+    CHECK (status == GLIMS_STATUS_FAILED && stroke == 0 && undo_depth (again) == before + 1,
+           "plain settings under an options fingerprint refuse before paint (%d)", status);
+    api->free_string (matched.brush_name);
+    api->free_string (matched.brush_collection);
+    api->free_string (matched.fingerprint);
+    api->free_string (facts.brush_name);
+    api->free_string (facts.brush_collection);
+    api->free_string (facts.fingerprint);
+    free (live_pixels);
+    free (again_pixels);
+    api->image_close (engine, live);
+    api->image_close (engine, again);
+  }
+
+  /* Refusals change nothing. */
+  before = undo_depth (image);
+  value  = red_at (image, 110, 24);
+  brush  = brush_for (GLIMS_PAINT_SMUDGE, 6.0);
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply");
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "Smudge refuses a blend mode (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "erase");
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "an internal mode (erase) is refused (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply-legacy");
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a legacy mode is refused");
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "no-such-mode");
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown mode is refused");
+  memset (brush.paint_mode, 'a', sizeof brush.paint_mode);
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unterminated mode is refused");
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  brush.spacing = 0.005;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "spacing below 1%% is refused");
+  brush.spacing = NAN;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "non-finite spacing is refused");
+  brush = brush_for (GLIMS_PAINT_SMUDGE, 6.0);
+  brush.fade_steps = 10;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "Smudge refuses a fade (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  brush = brush_for (GLIMS_PAINT_PENCIL, 100.0);
+  brush.fade_steps = 9999;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "a fade beyond 32767 pixels is refused (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  brush.fade_steps = 10000;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "more than 9999 fade steps are refused");
+  brush.fade_steps  = 10;
+  brush.fade_target = 2;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown fade target is refused");
+  brush.fade_target = GLIMS_FADE_TO_BACKGROUND;
+  brush.fade_background_red = 1.5;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a fade background outside 0 ... 1 is refused");
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  brush.clone_source = GLIMS_CLONE_FROM_PATTERN;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "Pencil refuses a pattern source (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  brush = brush_for (GLIMS_PAINT_CLONE, 6.0);
+  brush.clone_source = GLIMS_CLONE_FROM_PATTERN;
+  brush.clone_pattern = 0;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "Clone from pattern handle 0 is refused (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  {
+    GlimsResourceInfo row;
+    int32_t           n = 0;
+
+    if (api->resources (engine, GLIMS_RESOURCE_BRUSH, &row, 1, &n) == GLIMS_STATUS_OK && n > 0)
+      brush.clone_pattern = row.id;
+    CHECK (n > 0 && stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_NOT_FOUND,
+           "Clone from a brush handle as the pattern is NOT_FOUND");
+  }
+  brush.clone_source = 2;
+  CHECK (stroke_line (image, layer, &brush, 110, 20, 110, 30, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown clone source is refused");
+  CHECK (undo_depth (image) == before && red_at (image, 110, 24) == value,
+         "the refusals leave no undo step and no pixel change (%d steps)", undo_depth (image) - before);
+
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "multiply");
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 90, 8 }, { 120, 40 } }, 2, NULL);
+  before = undo_depth (image);
+  CHECK (api->selection_stroke (engine, image, layer, 0, &brush, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error &&
+         undo_depth (image) == before && red_at (image, 110, 24) == value,
+         "Stroke Selection refuses paint options unchanged (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+
+  /* Older callers: a struct that ends before the tail, or inside it,
+   * paints as before whatever lies beyond. */
+  brush = brush_for (GLIMS_PAINT_PENCIL, 3.0);
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "lighten-only");
+  brush.struct_size = (uint32_t) offsetof (GlimsBrushSettings, paint_mode);
+  CHECK (stroke_line (image, layer, &brush, 30, 4, 30, 14, NULL) == GLIMS_STATUS_OK && red_at (image, 30, 8) == 0,
+         "a caller without the tail paints in Normal (%d)", red_at (image, 30, 8));
+  brush.struct_size = (uint32_t) offsetof (GlimsBrushSettings, fade_steps);
+  CHECK (stroke_line (image, layer, &brush, 34, 4, 34, 14, NULL) == GLIMS_STATUS_OK && red_at (image, 34, 8) == 0,
+         "a partial tail is not read (%d)", red_at (image, 34, 8));
+  api->image_close (engine, image);
+
+  /* Behind paints only where the layer is transparent. */
+  api->image_new_filled (engine, 64, 16, GLIMS_NEW_IMAGE_TRANSPARENT, NULL, &clear, NULL);
+  clear_layer = first_layer (clear);
+  brush = brush_for (GLIMS_PAINT_PENCIL, 5.0);
+  brush.red = 1.0;
+  stroke_line (clear, clear_layer, &brush, 2, 8, 30, 8, NULL);
+  brush.red = 0.0; brush.blue = 1.0;
+  snprintf (brush.paint_mode, sizeof brush.paint_mode, "behind");
+  CHECK (stroke_line (clear, clear_layer, &brush, 2, 8, 60, 8, NULL) == GLIMS_STATUS_OK, "a Behind stroke runs");
+  render_pixel (clear, 16, 8, px);
+  value = px[0] == 255 && px[2] == 0;
+  render_pixel (clear, 46, 8, px);
+  CHECK (value && px[0] == 0 && px[2] == 255 && px[3] == 255,
+         "Behind keeps the red paint and fills the transparent pixels blue (%d %d %d %d)",
+         px[0], px[1], px[2], px[3]);
+  api->image_close (engine, clear);
+
+  /* Spacing: 500% of a 4-pixel Pencil leaves gaps of 16 pixels. */
+  api->image_new_filled (engine, 128, 16, GLIMS_NEW_IMAGE_TRANSPARENT, NULL, &clear, NULL);
+  clear_layer = first_layer (clear);
+  brush = brush_for (GLIMS_PAINT_PENCIL, 4.0);
+  brush.spacing = 5.0;
+  stroke_line (clear, clear_layer, &brush, 10, 4, 110, 4, NULL);
+  spaced = painted_columns (clear, 4, 128);
+  brush.spacing = 0;
+  stroke_line (clear, clear_layer, &brush, 10, 12, 110, 12, NULL);
+  dense = painted_columns (clear, 12, 128);
+  CHECK (spaced > 10 && spaced < 50 && dense > 98,
+         "500%% spacing paints separate dabs (%d of %d columns painted at the default)", spaced, dense);
+  api->image_close (engine, clear);
+
+  /* Fade to transparent over 40 one-pixel dabs. */
+  api->image_new_filled (engine, 140, 16, GLIMS_NEW_IMAGE_TRANSPARENT, NULL, &faded, NULL);
+  faded_layer = first_layer (faded);
+  before = undo_depth (faded);
+  brush = brush_for (GLIMS_PAINT_PENCIL, 4.0);
+  brush.spacing = 0.25;
+  brush.fade_steps = 40;
+  CHECK (stroke_line (faded, faded_layer, &brush, 10, 8, 130, 8, NULL) == GLIMS_STATUS_OK &&
+         alpha_at (faded, 12, 8) > 200 && alpha_at (faded, 30, 8) > 60 && alpha_at (faded, 30, 8) < 200 &&
+         alpha_at (faded, 60, 8) == 0 && alpha_at (faded, 120, 8) == 0,
+         "a Pencil fade reaches transparency after 40 dabs (%d, %d, %d, %d)", alpha_at (faded, 12, 8),
+         alpha_at (faded, 30, 8), alpha_at (faded, 60, 8), alpha_at (faded, 120, 8));
+  brush = brush_for (GLIMS_PAINT_PAINTBRUSH, 4.0);
+  brush.spacing = 0.25;
+  brush.fade_steps = 40;
+  brush.pressure_size = true;
+  CHECK (stroke_line (faded, faded_layer, &brush, 10, 3, 130, 3, NULL) == GLIMS_STATUS_OK &&
+         alpha_at (faded, 12, 3) > 100 && alpha_at (faded, 80, 3) == 0,
+         "with pen pressure on, a Paintbrush still fades (%d, %d)", alpha_at (faded, 12, 3), alpha_at (faded, 80, 3));
+
+  /* A fade binds its private dynamics under its own fingerprint. */
+  {
+    char pressured[65], transparent[65], shorter[65], background[65], recolored[65];
+
+    CHECK (stroke_captures (faded, faded_layer, &brush, 20, 13, pressured) == 1,
+           "a fade with pen pressure captures its facts");
+    brush = brush_for (GLIMS_PAINT_PENCIL, 4.0);
+    CHECK (stroke_captures (faded, faded_layer, &brush, 30, 13, shorter) == 1 && strcmp (pressured, shorter),
+           "a plain stroke on the same layer has its own facts");
+    brush.spacing = 0.25;
+    brush.fade_steps = 40;
+    CHECK (stroke_captures (faded, faded_layer, &brush, 40, 13, transparent) == 1 && strcmp (shorter, transparent),
+           "a fade to transparent captures with a digest of its own");
+    brush.fade_steps = 30;
+    CHECK (stroke_captures (faded, faded_layer, &brush, 50, 13, shorter) == 1 && strcmp (transparent, shorter),
+           "a different fade length changes the digest");
+    brush.fade_steps = 40;
+    brush.fade_target = GLIMS_FADE_TO_BACKGROUND;
+    brush.fade_background_blue = 1.0;
+    CHECK (stroke_captures (faded, faded_layer, &brush, 60, 13, background) == 1 && strcmp (transparent, background),
+           "a fade to the background has its own digest");
+    brush.fade_background_red = 1.0;
+    CHECK (stroke_captures (faded, faded_layer, &brush, 70, 13, recolored) == 1 && strcmp (background, recolored),
+           "a different fade background changes the digest");
+    brush = brush_for (GLIMS_PAINT_ERASER, 4.0);
+    brush.spacing = 0.5;
+    CHECK (stroke_captures (faded, faded_layer, &brush, 80, 13, recolored) == 1,
+           "the Eraser records its spacing on an alpha layer");
+  }
+  CHECK (undo_depth (faded) == before + 9, "each faded stroke is one undo step (%d)", undo_depth (faded) - before);
+  api->image_close (engine, faded);
+
+  /* Fade from red to a blue background over 40 dabs, then blue. */
+  api->image_new (engine, 140, 16, &colored, NULL);
+  colored_layer = first_layer (colored);
+  brush = brush_for (GLIMS_PAINT_PENCIL, 4.0);
+  brush.red = 1.0;
+  brush.spacing = 0.25;
+  brush.fade_steps = 40;
+  brush.fade_target = GLIMS_FADE_TO_BACKGROUND;
+  brush.fade_background_blue = 1.0;
+  CHECK (stroke_line (colored, colored_layer, &brush, 10, 8, 130, 8, NULL) == GLIMS_STATUS_OK,
+         "a fade to the background runs");
+  render_pixel (colored, 11, 8, px);
+  value = px[0] > 200 && px[2] < 60;
+  render_pixel (colored, 30, 8, px);
+  value = value && px[0] > 30 && px[2] > 30;
+  render_pixel (colored, 100, 8, px);
+  CHECK (value && px[0] < 8 && px[1] < 8 && px[2] > 247,
+         "the color moves from red to the background and stays there (%d %d %d at 100)", px[0], px[1], px[2]);
+  api->image_close (engine, colored);
+
+  /* Clone from a pattern: aligned strokes share one tiling, unaligned
+   * strokes start at the pattern's center. Inside the dabs only. */
+  found = find_opaque_patterns (patterns, thumbs);
+  CHECK (found >= 1, "a stock opaque pattern renders at native size (%d found)", found);
+  if (found >= 1)
+    {
+      int32_t pw = thumbs[0].bounds.width, ph = thumbs[0].bounds.height, w = 3 * pw + 60, h = ph + 40;
+      int32_t ax = 20, ay = ph / 2 + 20, bx = pw + 37, by = ay + 3;
+
+      api->image_new (engine, w, h, &cloned, NULL);
+      cloned_layer = first_layer (cloned);
+      before = undo_depth (cloned);
+      brush = brush_for (GLIMS_PAINT_CLONE, 24.0);
+      brush.hardness = 1.0;
+      brush.clone_source = GLIMS_CLONE_FROM_PATTERN;
+      brush.clone_pattern = patterns[0];
+      brush.clone_pattern_aligned = true;
+      CHECK (stroke_line (cloned, cloned_layer, &brush, ax, ay, ax + 20, ay, &error) == GLIMS_STATUS_OK &&
+             stroke_line (cloned, cloned_layer, &brush, bx, by, bx + 20, by, NULL) == GLIMS_STATUS_OK,
+             "two aligned pattern strokes run%s%s", error ? ": " : "", error ? error : "");
+      api->free_string (error); error = NULL;
+      worst = tiled_region_diff (cloned, (GlimsRect) { ax + 2, ay - 2, 17, 5 }, -(pw / 2), -(ph / 2), &thumbs[0], &covered);
+      value = tiled_region_diff (cloned, (GlimsRect) { bx + 2, by - 2, 17, 5 }, -(pw / 2), -(ph / 2), &thumbs[0], &covered);
+      CHECK (covered == 85 && worst <= 2 && value <= 2,
+             "aligned strokes show one tiling fixed to the layer (worst %d and %d)", worst, value);
+
+      brush.clone_pattern_aligned = false;
+      ax = 2 * pw + 41;
+      CHECK (stroke_line (cloned, cloned_layer, &brush, ax, ay, ax + 20, ay, NULL) == GLIMS_STATUS_OK,
+             "an unaligned pattern stroke runs");
+      worst = tiled_region_diff (cloned, (GlimsRect) { ax + 2, ay - 2, 17, 5 }, ax - pw / 2, ay - ph / 2, &thumbs[0], &covered);
+      value = tiled_region_diff (cloned, (GlimsRect) { ax + 2, ay - 2, 17, 5 }, -(pw / 2), -(ph / 2), &thumbs[0], &covered);
+      CHECK (worst <= 2 && (value > 2 || (ax % pw == 0 && ay % ph == 0)),
+             "an unaligned stroke starts at the pattern's center (worst %d; %d against the fixed tiling)", worst, value);
+      CHECK (stroke_captures (cloned, cloned_layer, &brush, 10, 10, NULL) == 0,
+             "a pattern clone paints without capture facts");
+      CHECK (undo_depth (cloned) == before + 4, "each pattern stroke is one undo step (%d)", undo_depth (cloned) - before);
+      api->image_close (engine, cloned);
+    }
+  if (thumbs[0].pixels) api->free_pixels (thumbs[0].pixels);
+  if (thumbs[1].pixels) api->free_pixels (thumbs[1].pixels);
+}
+
 /* Selected-resource gradients: the builtin FG to BG (RGB) resolved by
  * its stable internal collection, drawn through every blend space, plus
  * a second stock gradient, reverse, opacity, selection clipping, the
@@ -10424,6 +11277,66 @@ find_guide (GlimsImageID image, GlimsGuideID id, GlimsGuideInfo *out)
         return 1;
       }
   return 0;
+}
+
+static void
+test_guides_clear (void)
+{
+  GlimsImageID       image = 0;
+  GlimsGuideID       a = 0, b = 0, c = 0;
+  GlimsGuideInfo     row;
+  GlimsStrokeID      stroke = 0;
+  GlimsBrushSettings brush = brush_for (GLIMS_PAINT_PAINTBRUSH, 9.0);
+  GlimsStrokePoint   first = { 5, 5, 1.0, 0.0, 0.0, 0 };
+  char              *error = NULL;
+  int32_t            before;
+
+  api->image_new (engine, 100, 80, &image, NULL);
+
+  before = undo_depth (image);
+  CHECK (api->image_clear_guides (engine, image, NULL) == GLIMS_STATUS_OK &&
+         guide_count (image) == 0 && undo_depth (image) == before,
+         "clearing no guides adds no undo step");
+
+  CHECK (api->guide_put (engine, image, &(GlimsGuideInfo) { 0, GLIMS_GUIDE_HORIZONTAL, 10 },
+                         &a, NULL) == GLIMS_STATUS_OK &&
+         api->guide_put (engine, image, &(GlimsGuideInfo) { 0, GLIMS_GUIDE_VERTICAL, 20 },
+                         &b, NULL) == GLIMS_STATUS_OK &&
+         api->guide_put (engine, image, &(GlimsGuideInfo) { 0, GLIMS_GUIDE_VERTICAL, 100 },
+                         &c, NULL) == GLIMS_STATUS_OK && guide_count (image) == 3,
+         "three guides are placed to clear");
+
+  CHECK (api->stroke_begin (engine, image, first_layer (image), &brush, &first, &stroke,
+                            NULL) == GLIMS_STATUS_OK, "a stroke opens before the clear");
+  CHECK (api->image_clear_guides (engine, image, &error) == GLIMS_STATUS_BUSY && error &&
+         guide_count (image) == 3,
+         "clearing during a stroke is BUSY and removes nothing");
+  api->free_string (error);
+  CHECK (api->stroke_end (engine, stroke) == GLIMS_STATUS_OK, "the stroke ends");
+
+  before = undo_depth (image);
+  CHECK (api->image_clear_guides (engine, image, NULL) == GLIMS_STATUS_OK &&
+         guide_count (image) == 0 && undo_depth (image) == before + 1,
+         "clearing three guides is one undo step");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && guide_count (image) == 3 &&
+         find_guide (image, a, &row) && row.position == 10 &&
+         row.orientation == GLIMS_GUIDE_HORIZONTAL &&
+         find_guide (image, b, &row) && row.position == 20 &&
+         row.orientation == GLIMS_GUIDE_VERTICAL &&
+         find_guide (image, c, &row) && row.position == 100 &&
+         row.orientation == GLIMS_GUIDE_VERTICAL,
+         "one undo restores all three guides");
+  CHECK (api->image_redo (engine, image) == GLIMS_STATUS_OK && guide_count (image) == 0,
+         "one redo clears them again");
+  CHECK (api->stroke_begin (engine, image, first_layer (image), &brush, &first, &stroke,
+                            NULL) == GLIMS_STATUS_OK &&
+         api->image_clear_guides (engine, image, NULL) == GLIMS_STATUS_OK &&
+         api->stroke_end (engine, stroke) == GLIMS_STATUS_OK,
+         "clearing no guides during a stroke is still a no-op");
+  CHECK (api->image_clear_guides (engine, 424242, NULL) == GLIMS_STATUS_NOT_FOUND,
+         "clearing an unknown image is NOT_FOUND");
+
+  api->image_close (engine, image);
 }
 
 static void
@@ -12774,6 +13687,4688 @@ test_floating_selection (const char *work)
   api->image_close (engine, other);
 }
 
+/* Layer via Copy / Layer via Cut (selection_to_new_layer, slot 236):
+ * the float plus floating_sel_to_layer as one undo step, the new layer
+ * directly above its source with the command's name, the selection
+ * cleared, the composite unchanged, the cut hole in the source, one
+ * Undo restoring everything, and refusals (empty selection, mask
+ * target, invalid mode) that change nothing. */
+/* Slot 237: Image > Histogram reads one drawable, selection-weighted, and
+ * never touches history. */
+static double
+histogram_sum (const double *bins, uint32_t count)
+{
+  double total = 0.0;
+  for (uint32_t i = 0; bins && i < count; i++) total += bins[i];
+  return total;
+}
+
+static void
+test_drawable_histogram (void)
+{
+  GlimsImageID           image = 0;
+  GlimsItemID            layer;
+  GlimsSelectOptions     sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsHistogramSnapshot h = { .struct_size = sizeof h };
+  GlimsHistogramSnapshot shorter = { .struct_size = sizeof h - 1 };
+  int32_t                before, i;
+  char                  *error = NULL;
+  const int32_t          W = 32, H = 32;
+  uint8_t                known[32 * 32 * 4];
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, drawable_histogram) + sizeof api->drawable_histogram ||
+      ! api->drawable_histogram)
+    {
+      CHECK (false, "the adapter exports slot 237 drawable_histogram");
+      return;
+    }
+  for (i = 0; i < W * H; i++)
+    {
+      known[i * 4]     = (uint8_t) ((i % W) * 8);
+      known[i * 4 + 1] = (uint8_t) ((i / W) * 8);
+      known[i * 4 + 2] = 64;
+      known[i * 4 + 3] = 255;
+    }
+  CHECK (api->image_from_pixels (engine, W, H, known, sizeof known, &image, NULL) == GLIMS_STATUS_OK && image != 0,
+         "the histogram fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  api->layer_select (engine, image, layer);
+  before = undo_depth (image);
+
+  CHECK (api->drawable_histogram (engine, 9999, 0, &h, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->drawable_histogram (engine, image, 0x7FFFFF00, &h, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->drawable_histogram (engine, image, 0, NULL, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->drawable_histogram (engine, image, 0, &shorter, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "histogram: unknown image or drawable NOT_FOUND, missing or short output INVALID_ARGUMENT");
+
+  CHECK (api->drawable_histogram (engine, image, 0, &h, &error) == GLIMS_STATUS_OK,
+         "histogram of the selected layer%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (h.bin_count == 256 && h.trc != GLIMS_COLOR_TRC_UNKNOWN &&
+         h.channels == (GLIMS_HISTOGRAM_VALUE | GLIMS_HISTOGRAM_RED | GLIMS_HISTOGRAM_GREEN |
+                        GLIMS_HISTOGRAM_BLUE | GLIMS_HISTOGRAM_ALPHA | GLIMS_HISTOGRAM_LUMINANCE) &&
+         h.value && h.red && h.green && h.blue && h.alpha && h.luminance,
+         "an 8-bit RGBA layer has 256 bins and every RGBA channel (bins %u, channels %u)", h.bin_count, h.channels);
+  if (h.bin_count == 256 && h.red && h.blue && h.alpha)
+    CHECK (histogram_sum (h.red, 256) == W * H && h.red[0] == 32 && h.red[8] == 32 && h.red[248] == 32 &&
+           h.red[1] == 0 && h.blue[64] == W * H && h.alpha[255] == W * H,
+           "whole-layer bins count each pixel once (red[0] %.1f, red[8] %.1f, blue[64] %.1f)",
+           h.red[0], h.red[8], h.blue[64]);
+  api->free_histogram_snapshot (&h);
+  CHECK (h.bin_count == 0 && h.channels == 0 && ! h.red, "freeing the histogram clears it");
+
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 4, 4 }, { 12, 12 } }, 2, &sel);
+  before = undo_depth (image);
+  CHECK (api->drawable_histogram (engine, image, layer, &h, NULL) == GLIMS_STATUS_OK && h.bin_count == 256 &&
+         h.red && histogram_sum (h.red, 256) == 64 && h.red[32] == 8 && h.red[0] == 0 &&
+         h.green && h.green[88] == 8,
+         "a selection weights the histogram to its 8x8 pixels (red total %.1f)",
+         h.red ? histogram_sum (h.red, 256) : -1.0);
+  api->free_histogram_snapshot (&h);
+  CHECK (undo_depth (image) == before, "reading the histogram adds no undo step");
+
+  api->image_close (engine, image);
+}
+
+/* The selection's weighted pixel count, read through the histogram. */
+static double
+selected_pixels (GlimsImageID image, GlimsItemID layer)
+{
+  GlimsHistogramSnapshot h = { .struct_size = sizeof h };
+  double                 total = -1.0;
+
+  if (api->drawable_histogram (engine, image, layer, &h, NULL) == GLIMS_STATUS_OK)
+    total = h.bin_count && h.value ? histogram_sum (h.value, h.bin_count) : 0.0;
+  api->free_histogram_snapshot (&h);
+  return total;
+}
+
+static void
+test_selection_smooth (void)
+{
+  GlimsImageID       image = 0;
+  GlimsItemID        layer;
+  GlimsSelectOptions sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsRect          bounds;
+  bool               empty = true;
+  int32_t            before;
+  char              *error = NULL;
+  uint8_t            known[32 * 32 * 4];
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, selection_smooth) + sizeof api->selection_smooth ||
+      ! api->selection_smooth)
+    {
+      CHECK (false, "the adapter exports slot 238 selection_smooth");
+      return;
+    }
+  memset (known, 255, sizeof known);
+  CHECK (api->image_from_pixels (engine, 32, 32, known, sizeof known, &image, NULL) == GLIMS_STATUS_OK && image != 0,
+         "the Smooth fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  api->layer_select (engine, image, layer);
+
+  /* Refusals change nothing. */
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+  before = undo_depth (image);
+  CHECK (api->selection_smooth (engine, 9999, 2, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->selection_smooth (engine, image, 0, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->selection_smooth (engine, image, GLIMS_SELECTION_SMOOTH_MAX_RADIUS + 1, NULL) ==
+           GLIMS_STATUS_INVALID_ARGUMENT,
+         "Smooth: unknown image NOT_FOUND, radius 0 or above the maximum INVALID_ARGUMENT");
+  CHECK (api->selection_smooth (engine, image, 2, &error) == GLIMS_STATUS_FAILED && error &&
+         undo_depth (image) == before,
+         "Smooth refuses an empty selection with no undo (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+
+  /* A 16x16 square plus a one-pixel speck. */
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 4, 4 }, { 20, 20 } }, 2, &sel);
+  sel.operation = GLIMS_SELECT_ADD;
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 28, 28 }, { 29, 29 } }, 2, &sel);
+  sel.operation = GLIMS_SELECT_REPLACE;
+  CHECK (api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty &&
+         rect_equals (bounds, 4, 4, 25, 25) && selected_pixels (image, layer) == 257,
+         "the Smooth source is the square and the speck (%.1f pixels)", selected_pixels (image, layer));
+  before = undo_depth (image);
+  CHECK (api->selection_smooth (engine, image, 2, &error) == GLIMS_STATUS_OK && undo_depth (image) == before + 1,
+         "Smooth radius 2 is one undo step%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  /* In a 5x5 square a corner pixel sees 9 selected pixels and its two
+   * neighbors along the edges 12, fewer than half of 25: each corner
+   * loses three pixels and the speck goes. */
+  CHECK (api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty &&
+         rect_equals (bounds, 4, 4, 16, 16) && selected_pixels (image, layer) == 256 - 12,
+         "Smooth drops the speck and rounds the square's corners (%.1f pixels)", selected_pixels (image, layer));
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty &&
+         rect_equals (bounds, 4, 4, 25, 25) && selected_pixels (image, layer) == 257,
+         "one Undo restores the unsmoothed selection");
+
+  /* The canvas edge clamps: Select All stays whole. */
+  api->select_command (engine, image, GLIMS_SELECT_ALL, 0, NULL);
+  CHECK (api->selection_smooth (engine, image, 5, NULL) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty &&
+         rect_equals (bounds, 0, 0, 32, 32) && selected_pixels (image, layer) == 32 * 32,
+         "smoothing Select All keeps every pixel (%.1f)", selected_pixels (image, layer));
+
+  api->image_close (engine, image);
+}
+
+/* One-click adjustments: exact desaturate and alpha pixels, the
+ * selection bound, undo/redo, and every refusal with no history change. */
+/* GIMP 3.2 equalizes non-linear values, as 2.10 did (upstream #14486);
+ * 3.0 equalizes linear light. */
+static int
+equalizes_nonlinear_values (void)
+{
+  int major = 0, minor = 0;
+  sscanf (api->engine_version (engine), "%d.%d", &major, &minor);
+  return major > 3 || (major == 3 && minor >= 2);
+}
+
+static void
+test_everyday_adjustments (void)
+{
+  GlimsImageID       image = 0, levels_image = 0, equalize_image = 0;
+  GlimsImageID       alpha_image = 0, plain_image = 0, gray_image = 0;
+  GlimsItemID        layer, levels_layer, equalize_layer;
+  GlimsItemID        alpha_layer, plain_layer, gray_layer;
+  GlimsItemID        group = 0, mask = 0, channel = 0;
+  GlimsSelectOptions sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsColor         background = { 0, 0, 0, 1 };
+  uint8_t            pixels[16 * 16 * 4];
+  uint8_t            levels_pixels[8 * 8 * 4];
+  uint8_t            equalize_pixels[4 * 4 * 4];
+  uint8_t            alpha_pixels[8 * 8 * 4];
+  uint8_t            plain_pixels[8 * 8 * 4];
+  int32_t            before;
+  char              *error = NULL;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, adjustment_apply) + sizeof api->adjustment_apply ||
+      ! api->adjustment_apply)
+    {
+      CHECK (false, "the adapter exports slot 245 adjustment_apply");
+      return;
+    }
+
+  for (int y = 0; y < 16; y++)
+    for (int x = 0; x < 16; x++)
+      {
+        uint8_t *p = pixels + 4 * (y * 16 + x);
+
+        if (x < 8) { p[0] = 200; p[1] = 100; p[2] = 40; }
+        else        { p[0] = 60;  p[1] = 140; p[2] = 220; }
+        p[3] = 255;
+      }
+  CHECK (api->image_from_pixels (engine, 16, 16, pixels, sizeof pixels, &image, NULL) == GLIMS_STATUS_OK && image != 0,
+         "the adjustment fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  api->layer_select (engine, image, layer);
+
+  /* Desaturate uses HSL lightness: (max + min) / 2, exactly. */
+  before = undo_depth (image);
+  CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_DESATURATE, &background, &error) == GLIMS_STATUS_OK &&
+         undo_depth (image) == before + 1, "Desaturate is one undo step%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (red_at (image, 0, 0) == 120 && red_at (image, 15, 15) == 140,
+         "Desaturate maps lightness exactly (%d, %d)", red_at (image, 0, 0), red_at (image, 15, 15));
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && undo_depth (image) == before &&
+         red_at (image, 0, 0) == 200 && red_at (image, 15, 15) == 60,
+         "one Undo restores the colors");
+
+  /* The selection bounds the change. */
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 0, 0 }, { 7, 15 } }, 2, &sel);
+  CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_DESATURATE, &background, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 0, 0) == 120 && red_at (image, 15, 15) == 60,
+         "the selection bounds Desaturate (%d, %d)", red_at (image, 0, 0), red_at (image, 15, 15));
+  api->image_undo (engine, image);
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+
+  /* Auto Levels stretches the channel range to the full extent. */
+  for (int y = 0; y < 8; y++)
+    for (int x = 0; x < 8; x++)
+      {
+        uint8_t *p = levels_pixels + 4 * (y * 8 + x);
+        uint8_t  v = ((x + y) % 2) ? 200 : 50;
+
+        p[0] = p[1] = p[2] = v;
+        p[3] = 255;
+      }
+  CHECK (api->image_from_pixels (engine, 8, 8, levels_pixels, sizeof levels_pixels, &levels_image, NULL) ==
+         GLIMS_STATUS_OK && levels_image != 0, "the Auto Levels fixture exists");
+  if (levels_image)
+    {
+      levels_layer = first_layer (levels_image);
+      api->layer_select (engine, levels_image, levels_layer);
+      before = undo_depth (levels_image);
+      CHECK (api->adjustment_apply (engine, levels_image, GLIMS_ADJUSTMENT_AUTO_LEVELS, &background, &error) ==
+             GLIMS_STATUS_OK && undo_depth (levels_image) == before + 1,
+             "Auto Levels is one undo step%s%s", error ? ": " : "", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      CHECK (red_at (levels_image, 0, 0) <= 5 && red_at (levels_image, 1, 0) == 255,
+             "Auto Levels stretches the range to its extremes (%d, %d)",
+             red_at (levels_image, 0, 0), red_at (levels_image, 1, 0));
+      CHECK (api->image_undo (engine, levels_image) == GLIMS_STATUS_OK &&
+             red_at (levels_image, 0, 0) == 50 && red_at (levels_image, 1, 0) == 200,
+             "one Undo restores the Auto Levels source");
+    }
+
+  /* Equalize maps the cumulative histogram. */
+  for (int y = 0; y < 4; y++)
+    for (int x = 0; x < 4; x++)
+      {
+        uint8_t *p = equalize_pixels + 4 * (y * 4 + x);
+
+        p[0] = p[1] = p[2] = (uint8_t) ((x + y * 4) * 255 / 15);
+        p[3] = 255;
+      }
+  CHECK (api->image_from_pixels (engine, 4, 4, equalize_pixels, sizeof equalize_pixels, &equalize_image, NULL) ==
+         GLIMS_STATUS_OK && equalize_image != 0, "the Equalize fixture exists");
+  if (equalize_image)
+    {
+      equalize_layer = first_layer (equalize_image);
+      api->layer_select (engine, equalize_image, equalize_layer);
+      before = undo_depth (equalize_image);
+      CHECK (api->adjustment_apply (engine, equalize_image, GLIMS_ADJUSTMENT_EQUALIZE, &background, &error) ==
+             GLIMS_STATUS_OK && undo_depth (equalize_image) == before + 1,
+             "Equalize is one undo step%s%s", error ? ": " : "", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      /* Sixteen equal levels: the cumulative map is k/16 of the range,
+       * which 3.0 applies in linear light: sRGB of 1/16 is 71, of 2/16 99. */
+      int first  = equalizes_nonlinear_values () ? 16 : 71;
+      int second = equalizes_nonlinear_values () ? 32 : 99;
+
+      CHECK (red_at (equalize_image, 0, 0) == first && red_at (equalize_image, 1, 0) == second &&
+             red_at (equalize_image, 15 % 4, 15 / 4) == 255,
+             "Equalize flattens the histogram (%d, %d, %d)", red_at (equalize_image, 0, 0),
+             red_at (equalize_image, 1, 0), red_at (equalize_image, 15 % 4, 15 / 4));
+      CHECK (api->image_undo (engine, equalize_image) == GLIMS_STATUS_OK &&
+             red_at (equalize_image, 0, 0) == 0 && red_at (equalize_image, 1, 0) == 17,
+             "one Undo restores the Equalize source");
+    }
+
+  /* Add Alpha then Remove Alpha: the format state and the composite. */
+  memset (plain_pixels, 255, sizeof plain_pixels);
+  for (size_t i = 3; i < sizeof plain_pixels; i += 4)
+    plain_pixels[i] = 255;
+  CHECK (api->image_new (engine, 8, 8, &plain_image, NULL) == GLIMS_STATUS_OK && plain_image != 0,
+         "the Add Alpha fixture exists");
+  if (plain_image)
+    {
+      plain_layer = first_layer (plain_image);
+      api->layer_select (engine, plain_image, plain_layer);
+      before = undo_depth (plain_image);
+      CHECK (api->adjustment_apply (engine, plain_image, GLIMS_ADJUSTMENT_REMOVE_ALPHA, &background, &error) ==
+             GLIMS_STATUS_FAILED && undo_depth (plain_image) == before,
+             "Remove Alpha refuses a layer without alpha (%s)", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      CHECK (api->adjustment_apply (engine, plain_image, GLIMS_ADJUSTMENT_ADD_ALPHA, &background, &error) ==
+             GLIMS_STATUS_OK && undo_depth (plain_image) == before + 1,
+             "Add Alpha is one undo step%s%s", error ? ": " : "", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      CHECK (red_at (plain_image, 0, 0) == 255, "Add Alpha keeps the pixels");
+      CHECK (api->adjustment_apply (engine, plain_image, GLIMS_ADJUSTMENT_REMOVE_ALPHA, &background, &error) ==
+             GLIMS_STATUS_OK, "the layer now has alpha to remove");
+      api->free_string (error);
+      error = NULL;
+      api->image_undo (engine, plain_image); /* Remove Alpha */
+      api->image_undo (engine, plain_image); /* Add Alpha */
+    }
+
+  for (int i = 0; i < 8 * 8; i++)
+    {
+      alpha_pixels[4 * i + 0] = 200;
+      alpha_pixels[4 * i + 1] = 100;
+      alpha_pixels[4 * i + 2] = 50;
+      alpha_pixels[4 * i + 3] = 128;
+    }
+  CHECK (api->image_from_pixels (engine, 8, 8, alpha_pixels, sizeof alpha_pixels, &alpha_image, NULL) ==
+         GLIMS_STATUS_OK && alpha_image != 0, "the Remove Alpha fixture exists");
+  if (alpha_image)
+    {
+      alpha_layer = first_layer (alpha_image);
+      api->layer_select (engine, alpha_image, alpha_layer);
+      before = undo_depth (alpha_image);
+      CHECK (api->adjustment_apply (engine, alpha_image, GLIMS_ADJUSTMENT_REMOVE_ALPHA, &background, &error) ==
+             GLIMS_STATUS_OK && undo_depth (alpha_image) == before + 1,
+             "Remove Alpha composites on the background as one undo step%s%s",
+             error ? ": " : "", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      {
+        uint8_t black[4];
+
+        render_pixel (alpha_image, 0, 0, black);
+        CHECK (black[0] == 147 && black[1] == 72 && black[2] == 34 && black[3] == 255,
+               "Remove Alpha composites on black exactly (%d, %d, %d, %d)",
+               black[0], black[1], black[2], black[3]);
+      }
+      CHECK (api->image_undo (engine, alpha_image) == GLIMS_STATUS_OK && undo_depth (alpha_image) == before,
+             "one Undo restores the alpha layer");
+    }
+
+  /* Refusals change nothing. */
+  before = undo_depth (image);
+  CHECK (api->adjustment_apply (engine, 9999, GLIMS_ADJUSTMENT_DESATURATE, &background, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->adjustment_apply (engine, image, 99, &background, NULL) == GLIMS_STATUS_FAILED &&
+         api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_REMOVE_ALPHA, NULL, NULL) == GLIMS_STATUS_FAILED &&
+         undo_depth (image) == before, "unknown image, unknown adjustment and a missing background refuse");
+
+  CHECK (api->create_group (engine, image, 0, 0, "Group", &group, NULL) == GLIMS_STATUS_OK && group != 0 &&
+         api->layer_select (engine, image, group) == GLIMS_STATUS_OK,
+         "a group becomes the adjustment target");
+  before = undo_depth (image);
+  CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_DESATURATE, &background, &error) == GLIMS_STATUS_FAILED &&
+         undo_depth (image) == before, "a group refuses (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  api->layer_select (engine, image, layer);
+
+  /* Without the mask, Equalize below would pass on the layer instead. */
+  CHECK (api->layer_mask_add (engine, image, layer, GLIMS_MASK_WHITE, false, &mask, NULL) == GLIMS_STATUS_OK && mask != 0 &&
+         api->layer_mask_set (engine, image, layer, GLIMS_MASK_EDITING, GLIMS_MASK_EDITING, NULL) == GLIMS_STATUS_OK,
+         "an edited mask becomes the adjustment target");
+  before = undo_depth (image);
+  CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_AUTO_LEVELS, &background, &error) == GLIMS_STATUS_FAILED &&
+         api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_ADD_ALPHA, &background, NULL) == GLIMS_STATUS_FAILED &&
+         undo_depth (image) == before, "a mask refuses the layer-only adjustments (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_EQUALIZE, &background, &error) == GLIMS_STATUS_OK &&
+         undo_depth (image) == before + 1, "Equalize works on a mask%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  api->image_undo (engine, image);
+  api->layer_mask_set (engine, image, layer, GLIMS_MASK_EDITING, 0, NULL);
+
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 0, 0 }, { 7, 15 } }, 2, &sel);
+  CHECK (api->channel_from_selection (engine, image, "Saved", &channel, NULL) == GLIMS_STATUS_OK && channel != 0 &&
+         api->channel_command (engine, image, channel, GLIMS_CHANNEL_SELECT, NULL, NULL) == GLIMS_STATUS_OK,
+         "a saved channel becomes the target");
+  if (channel)
+    {
+      before = undo_depth (image);
+      CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_DESATURATE, &background, &error) == GLIMS_STATUS_FAILED &&
+             api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_ADD_ALPHA, &background, NULL) == GLIMS_STATUS_FAILED &&
+             undo_depth (image) == before, "a channel refuses the layer-only adjustments (%s)", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_EQUALIZE, &background, &error) == GLIMS_STATUS_OK &&
+             undo_depth (image) == before + 1, "Equalize works on a channel%s%s", error ? ": " : "", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      api->image_undo (engine, image);
+    }
+  api->channel_command (engine, image, 0, GLIMS_CHANNEL_SELECT, NULL, NULL);
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+
+  CHECK (api->image_new (engine, 8, 8, &gray_image, NULL) == GLIMS_STATUS_OK &&
+         api->image_convert_mode (engine, gray_image, GLIMS_COLOR_MODE_GRAYSCALE, NULL) == GLIMS_STATUS_OK,
+         "the grayscale fixture exists");
+  if (gray_image)
+    {
+      gray_layer = first_layer (gray_image);
+      api->layer_select (engine, gray_image, gray_layer);
+      before = undo_depth (gray_image);
+      CHECK (api->adjustment_apply (engine, gray_image, GLIMS_ADJUSTMENT_AUTO_LEVELS, &background, &error) ==
+             GLIMS_STATUS_FAILED && api->adjustment_apply (engine, gray_image, GLIMS_ADJUSTMENT_DESATURATE, &background, NULL) ==
+             GLIMS_STATUS_FAILED && undo_depth (gray_image) == before,
+             "grayscale refuses Auto Levels and Desaturate (%s)", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      CHECK (api->adjustment_apply (engine, gray_image, GLIMS_ADJUSTMENT_EQUALIZE, &background, NULL) == GLIMS_STATUS_OK,
+             "grayscale still equalizes");
+      api->image_undo (engine, gray_image);
+    }
+
+  api->set_layer_locks (engine, image, layer, GLIMS_LOCK_PIXELS, GLIMS_LOCK_PIXELS, NULL);
+  before = undo_depth (image);
+  CHECK (api->adjustment_apply (engine, image, GLIMS_ADJUSTMENT_DESATURATE, &background, &error) == GLIMS_STATUS_LOCKED &&
+         undo_depth (image) == before, "a pixel lock refuses (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  api->set_layer_locks (engine, image, layer, GLIMS_LOCK_PIXELS, 0, NULL);
+
+  api->image_close (engine, image);
+  if (levels_image) api->image_close (engine, levels_image);
+  if (equalize_image) api->image_close (engine, equalize_image);
+  if (alpha_image) api->image_close (engine, alpha_image);
+  if (plain_image) api->image_close (engine, plain_image);
+  if (gray_image) api->image_close (engine, gray_image);
+}
+
+static void
+paint_rect (uint8_t *pixels, int width, int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b)
+{
+  for (int y = y0; y < y0 + h; y++)
+    for (int x = x0; x < x0 + w; x++)
+      {
+        uint8_t *p = pixels + 4 * (y * width + x);
+        p[0] = r; p[1] = g; p[2] = b; p[3] = 255;
+      }
+}
+
+static void
+test_selection_similar (void)
+{
+  GlimsImageID       image = 0;
+  GlimsItemID        layer;
+  GlimsSelectOptions sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsSelectOptions similar = { .struct_size = sizeof similar, .antialias = false, .threshold = 0 };
+  GlimsSelectOptions short_options = { .struct_size = 4 };
+  GlimsRect          bounds;
+  bool               empty = true;
+  int32_t            before;
+  double             pixels;
+  char              *error = NULL;
+  uint8_t            known[32 * 32 * 4];
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, selection_similar) + sizeof api->selection_similar ||
+      ! api->selection_similar)
+    {
+      CHECK (false, "the adapter exports slot 239 selection_similar");
+      return;
+    }
+  /* Blue, with pure red at (0,0) 8x8 and (20,20) 4x4, red 250 at (10,0)
+   * 4x4 and red 252 at (26,26) 2x2. */
+  paint_rect (known, 32, 0, 0, 32, 32, 0, 0, 255);
+  paint_rect (known, 32, 0, 0, 8, 8, 255, 0, 0);
+  paint_rect (known, 32, 20, 20, 4, 4, 255, 0, 0);
+  paint_rect (known, 32, 10, 0, 4, 4, 250, 0, 0);
+  paint_rect (known, 32, 26, 26, 2, 2, 252, 0, 0);
+  CHECK (api->image_from_pixels (engine, 32, 32, known, sizeof known, &image, NULL) == GLIMS_STATUS_OK && image != 0,
+         "the Similar fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  api->layer_select (engine, image, layer);
+
+  /* Refusals change nothing. */
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+  before = undo_depth (image);
+  CHECK (api->selection_similar (engine, 9999, &similar, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->selection_similar (engine, image, NULL, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->selection_similar (engine, image, &short_options, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "Similar: unknown image NOT_FOUND, missing or short options INVALID_ARGUMENT");
+  CHECK (api->selection_similar (engine, image, &similar, &error) == GLIMS_STATUS_FAILED && error &&
+         undo_depth (image) == before,
+         "Similar refuses an empty selection with no undo (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+
+  /* Tolerance 0 from a pure red seed adds the other pure red patch only. */
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 0, 0 }, { 4, 4 } }, 2, &sel);
+  before = undo_depth (image);
+  CHECK (api->selection_similar (engine, image, &similar, &error) == GLIMS_STATUS_OK &&
+         undo_depth (image) == before + 1,
+         "Similar is one undo step%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty &&
+         rect_equals (bounds, 0, 0, 24, 24) && selected_pixels (image, layer) == 80,
+         "Similar at tolerance 0 selects every pure red pixel (%.1f)", selected_pixels (image, layer));
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && selected_pixels (image, layer) == 16,
+         "one Undo restores the seed selection");
+
+  /* Tolerance 4 reaches red 252 but not red 250; 6 reaches both. */
+  similar.threshold = 4.0 / 255.0;
+  pixels = api->selection_similar (engine, image, &similar, NULL) == GLIMS_STATUS_OK
+           ? selected_pixels (image, layer) : -1;
+  CHECK (pixels == 84, "tolerance 4 adds red 252 but not red 250 (%.1f)", pixels);
+  api->image_undo (engine, image);
+  similar.threshold = 6.0 / 255.0;
+  pixels = api->selection_similar (engine, image, &similar, NULL) == GLIMS_STATUS_OK
+           ? selected_pixels (image, layer) : -1;
+  CHECK (pixels == 100, "tolerance 6 adds both near reds (%.1f)", pixels);
+  api->image_undo (engine, image);
+
+  /* Antialiasing ramps the edge: red 250 sits 1.25 tolerances out and
+   * joins at half strength. */
+  similar.threshold = 4.0 / 255.0;
+  similar.antialias = true;
+  pixels = api->selection_similar (engine, image, &similar, NULL) == GLIMS_STATUS_OK
+           ? selected_pixels (image, layer) : -1;
+  CHECK (fabs (pixels - 92) < 0.2, "antialiased tolerance 4 adds red 250 at half strength (%.2f)", pixels);
+  api->image_undo (engine, image);
+
+  /* A seed spanning red 250 to 255 covers red 252 at tolerance 0, and
+   * the composite source agrees with the single layer. */
+  sel.operation = GLIMS_SELECT_ADD;
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 10, 0 }, { 11, 1 } }, 2, &sel);
+  sel.operation = GLIMS_SELECT_REPLACE;
+  similar.threshold = 0;
+  similar.antialias = false;
+  similar.sample_merged = true;
+  pixels = api->selection_similar (engine, image, &similar, NULL) == GLIMS_STATUS_OK
+           ? selected_pixels (image, layer) : -1;
+  CHECK (pixels == 100, "a red 250 to 255 seed adds red 252 from the composite (%.1f)", pixels);
+
+  api->image_close (engine, image);
+}
+
+/* Slot 240: File > New's Contents. Each kind is one clean layer with an
+ * empty history; the color's alpha is ignored and refusals create nothing. */
+static bool
+new_filled_matches (uint32_t contents, const GlimsColor *color, const char *name,
+                    const uint8_t expected[4], const char *label)
+{
+  GlimsImageID   image = 0;
+  GlimsImageInfo info = { 0 };
+  GlimsLayerInfo row;
+  int32_t        count = 0;
+  uint8_t        corner[4], middle[4];
+  bool           ok;
+
+  if (api->image_new_filled (engine, 40, 30, contents, color, &image, NULL) != GLIMS_STATUS_OK || ! image)
+    {
+      CHECK (false, "image_new_filled makes %s", label);
+      return false;
+    }
+  render_pixel (image, 0, 0, corner);
+  render_pixel (image, 23, 17, middle);
+  ok = api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+       info.width == 40 && info.height == 30 && info.layer_count == 1 && ! info.dirty &&
+       undo_depth (image) == 0 &&
+       api->image_layers (engine, image, &row, 1, &count) == GLIMS_STATUS_OK && count == 1 &&
+       strcmp (row.name, name) == 0 && row.opacity == 1.0 &&
+       memcmp (corner, expected, 4) == 0 && memcmp (middle, expected, 4) == 0;
+  CHECK (ok, "image_new_filled makes %s: one clean \"%s\" layer, no history (%d %d %d %d)",
+         label, name, middle[0], middle[1], middle[2], middle[3]);
+  api->image_close (engine, image);
+  return ok;
+}
+
+static void
+test_image_new_filled (void)
+{
+  GlimsColor    color = { 0.2, 0.4, 0.6, 0.0 };
+  GlimsColor    bright = { 2.0, -1.0, NAN, 1.0 };
+  GlimsImageID  image = 7;
+  char         *error = NULL;
+  const uint8_t white[4] = { 255, 255, 255, 255 };
+  const uint8_t blue[4] = { 51, 102, 153, 255 };
+  const uint8_t clear[4] = { 0, 0, 0, 0 };
+  uint8_t       plain[4] = { 0 };
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_new_filled) + sizeof api->image_new_filled ||
+      ! api->image_new_filled)
+    {
+      CHECK (false, "the adapter exports slot 240 image_new_filled");
+      return;
+    }
+
+  new_filled_matches (GLIMS_NEW_IMAGE_WHITE, NULL, "Background", white, "a white background");
+  new_filled_matches (GLIMS_NEW_IMAGE_COLOR, &color, "Background", blue, "an opaque colored background");
+  new_filled_matches (GLIMS_NEW_IMAGE_TRANSPARENT, &color, "Layer 1", clear, "a transparent layer");
+  bright.blue = 0.5;
+  {
+    const uint8_t clamped[4] = { 255, 0, 128, 255 };
+    new_filled_matches (GLIMS_NEW_IMAGE_COLOR, &bright, "Background", clamped, "a clamped colored background");
+  }
+
+  /* image_new keeps its white background. */
+  if (api->image_new (engine, 8, 8, &image, NULL) == GLIMS_STATUS_OK)
+    {
+      render_pixel (image, 3, 3, plain);
+      api->image_close (engine, image);
+    }
+  CHECK (memcmp (plain, white, 4) == 0, "image_new still makes a white background");
+
+  bright.blue = NAN;
+  image = 7;
+  CHECK (api->image_new_filled (engine, 40, 30, GLIMS_NEW_IMAGE_COLOR, NULL, &image, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && image == 0 && ! error &&
+         api->image_new_filled (engine, 40, 30, GLIMS_NEW_IMAGE_COLOR, &bright, &image, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_new_filled (engine, 40, 30, 3, &color, &image, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_new_filled (engine, 0, 30, GLIMS_NEW_IMAGE_WHITE, NULL, &image, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_new_filled (engine, 40, 30, GLIMS_NEW_IMAGE_WHITE, NULL, NULL, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && image == 0,
+         "image_new_filled refuses a missing or non-finite color, unknown contents, a bad size and no output");
+}
+
+/* Slots 246-248: Image > Image Size. A new image carries the engine's
+ * 300 ppi template default. Setting the resolution is one undo step and
+ * leaves the pixels alone; a clean set leaves no step; the combined
+ * resize is one step and undo restores both the size and the resolution. */
+static void
+test_image_resolution (const char *work)
+{
+  GlimsImageID image = 0, fresh = 0, reopened = 0, imported = 0;
+  GlimsImageInfo info;
+  double         x = -1.0, y = -1.0;
+  int32_t        depth;
+  char           xcf[1024], png[1024];
+  char          *error = NULL;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_resize) + sizeof api->image_resize ||
+      ! api->image_resolution || ! api->image_set_resolution || ! api->image_resize)
+    {
+      CHECK (false, "the adapter exports slots 246-248 image resolution");
+      return;
+    }
+
+  CHECK (api->image_new (engine, 1200, 900, &image, NULL) == GLIMS_STATUS_OK &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         x == 300.0 && y == 300.0,
+         "a new image reads the engine's 300 x 300 ppi default");
+  depth = undo_depth (image);
+
+  CHECK (api->image_set_resolution (engine, image, 150.0, 150.0,
+                                     GLIMS_RESOLUTION_UNDOABLE, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK && x == 150.0 &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 1200 && info.height == 900,
+         "setting the resolution is one undo step and keeps the pixels");
+  CHECK (api->image_set_resolution (engine, image, 150.0, 150.0,
+                                     GLIMS_RESOLUTION_UNDOABLE, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "setting the same resolution again adds no undo step");
+  CHECK (api->image_set_resolution (engine, image, 150.0, 150.0,
+                                     GLIMS_RESOLUTION_CLEAN, &error) == GLIMS_STATUS_FAILED &&
+         undo_depth (image) == depth + 1,
+         "a clean resolution set refuses an image with history");
+  api->free_string (error);
+  error = NULL;
+
+  CHECK (api->image_resize (engine, image, 1200, 900, 150.0, 150.0,
+                            GLIMS_INTERPOLATION_DEFAULT, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "a resize that changes nothing adds no undo step");
+  CHECK (api->image_resize (engine, image, 1800, 1350, 300.0, 300.0,
+                            GLIMS_INTERPOLATION_CUBIC, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 2 &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 1800 && info.height == 1350 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         x == 300.0 && y == 300.0,
+         "a combined resize is one undo step and sets size and resolution");
+  CHECK (api->image_resize (engine, image, 1800, 1350, 150.0, 150.0,
+                            GLIMS_INTERPOLATION_LINEAR, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 3 &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 1800 && info.height == 1350 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK && x == 150.0,
+         "a resolution-only resize keeps the new pixel size");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 1800 && info.height == 1350 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK && x == 300.0,
+         "undo restores the resolution of a combined resize");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 1200 && info.height == 900 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK && x == 150.0 &&
+         undo_depth (image) == depth + 1,
+         "undo restores the pixel size of a combined resize");
+
+  CHECK (api->image_new (engine, 5, 7, &fresh, NULL) == GLIMS_STATUS_OK &&
+         api->image_set_resolution (engine, fresh, 150.0, 150.0,
+                                     GLIMS_RESOLUTION_CLEAN, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (fresh) == 0 &&
+         api->image_resolution (engine, fresh, &x, &y, NULL) == GLIMS_STATUS_OK && x == 150.0,
+         "a clean resolution set on a new image leaves no undo step");
+  api->image_close (engine, fresh);
+
+  CHECK (api->image_set_resolution (engine, image, 0.0, 150.0,
+                                     GLIMS_RESOLUTION_UNDOABLE, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "a resolution below the minimum is refused with a reason");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->image_set_resolution (engine, image, NAN, 150.0,
+                                     GLIMS_RESOLUTION_UNDOABLE, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_set_resolution (engine, image, 150.0, 1e9,
+                                     GLIMS_RESOLUTION_UNDOABLE, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_set_resolution (engine, image, 150.0, 150.0, 99, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+         "a non-finite or out-of-range resolution and an unknown edit are refused");
+  CHECK (api->image_resize (engine, image, 0, 900, 150.0, 150.0,
+                            GLIMS_INTERPOLATION_DEFAULT, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "a zero pixel size is refused with a reason");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->image_resize (engine, image, 1200, 900, 150.0, 150.0, 99, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_resize (engine, image, 1200, 900, 1e9, 150.0,
+                            GLIMS_INTERPOLATION_DEFAULT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_resolution (engine, image, NULL, &y, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown interpolation, an out-of-range resolution and a missing output are refused");
+
+  for (int lab = 0; lab < 2; lab++)
+    {
+      GlimsImageID component = 0;
+      GlimsStatus  made = lab
+        ? api->image_new_lab (engine, 8, 8, GLIMS_COLOR_COMPONENT_U8, &component, NULL)
+        : api->image_new_multichannel (engine, 8, 8, GLIMS_COLOR_COMPONENT_U8, 4, &component, NULL);
+      const char  *name = lab ? "Lab" : "Multichannel";
+
+      CHECK (made == GLIMS_STATUS_OK &&
+             api->image_set_resolution (engine, component, 144.0, 144.0,
+                                        GLIMS_RESOLUTION_CLEAN, NULL) == GLIMS_STATUS_OK &&
+             undo_depth (component) == 0 &&
+             api->image_resolution (engine, component, &x, &y, NULL) == GLIMS_STATUS_OK &&
+             x == 144.0 && y == 144.0,
+             "a new %s document takes a resolution without an undo step", name);
+      CHECK (api->image_set_resolution (engine, component, 200.0, 200.0,
+                                        GLIMS_RESOLUTION_UNDOABLE, &error) == GLIMS_STATUS_UNSUPPORTED &&
+             undo_depth (component) == 0,
+             "an existing %s document refuses a resolution edit", name);
+      api->free_string (error);
+      error = NULL;
+      if (component) api->image_close (engine, component);
+    }
+
+  snprintf (xcf, sizeof xcf, "%s/resolution.xcf", work);
+  snprintf (png, sizeof png, "%s/resolution.png", work);
+  CHECK (api->image_save (engine, image, xcf, NULL) == GLIMS_STATUS_OK &&
+         api->image_open (engine, xcf, &reopened, NULL) == GLIMS_STATUS_OK &&
+         api->image_resolution (engine, reopened, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         x == 150.0 && y == 150.0,
+         "the resolution survives XCF save and reopen");
+  api->image_close (engine, reopened);
+  CHECK (api->image_export (engine, image, png, NULL) == GLIMS_STATUS_OK &&
+         api->image_open (engine, png, &imported, NULL) == GLIMS_STATUS_OK &&
+         api->image_resolution (engine, imported, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         fabs (x - 150.0) <= 1.0 && fabs (y - 150.0) <= 1.0,
+         "the resolution survives PNG export and import (%.3f x %.3f ppi)", x, y);
+  api->image_close (engine, imported);
+
+  api->image_close (engine, image);
+}
+
+/* Slot 252: the Crop tool's Fixed Target Size. A crop plus resample and
+ * resolution change is one "Crop Image" undo step; undo restores the
+ * size, the resolution and the pixels. A same-size crop is a plain crop,
+ * a call changing nothing adds no step and every refusal leaves the
+ * image untouched. */
+static void
+test_image_crop_resize (void)
+{
+  GlimsImageID       image = 0, component = 0;
+  GlimsImageInfo     info;
+  GlimsSelectOptions replace = { .struct_size = sizeof replace,
+                                 .operation = GLIMS_SELECT_REPLACE };
+  GlimsFillSettings  black = { .struct_size = sizeof black, .mode = GLIMS_FILL_SELECTION,
+                               .color = { 0, 0, 0, 1 }, .opacity = 1 };
+  double             x = -1.0, y = -1.0;
+  int32_t            depth;
+  char              *error = NULL;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_crop_resize) +
+          sizeof api->image_crop_resize || ! api->image_crop_resize)
+    {
+      CHECK (false, "the adapter exports slot 252 image_crop_resize");
+      return;
+    }
+
+  /* A two-color 200x150 image: the left half black, the right white. */
+  CHECK (api->image_new (engine, 200, 150, &image, NULL) == GLIMS_STATUS_OK &&
+         api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 100, 150 } }, 2, &replace) == GLIMS_STATUS_OK &&
+         api->fill (engine, image, (GlimsPoint) { 50, 75 }, &black, NULL) == GLIMS_STATUS_OK,
+         "a two-color source image is ready");
+  depth = undo_depth (image);
+
+  /* Crop to the black half and resample to 60x40 at 144 ppi: one step,
+   * all black pixels under NEAREST. */
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 60, 40, 144.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1 &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 60 && info.height == 40 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         x == 144.0 && y == 144.0 &&
+         red_at (image, 30, 20) == 0 && red_at (image, 0, 0) == 0 &&
+         red_at (image, 59, 39) == 0,
+         "a crop plus resample is one undo step at the target size and resolution");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 200 && info.height == 150 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         x == 300.0 && y == 300.0 && undo_depth (image) == depth &&
+         red_at (image, 150, 75) == 255 && red_at (image, 50, 75) == 0,
+         "undo restores the size, the resolution and both color regions in one step");
+
+  /* A crop to the target's own size at the image's resolution is a
+   * plain crop: one step, no resample. */
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 100, 150, 300.0, 300.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1 &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 100 && info.height == 150 &&
+         red_at (image, 50, 75) == 0,
+         "a same-size crop to a fixed target is a plain crop");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth,
+         "undo restores the plain crop");
+
+  /* The whole image, unchanged size and resolution: no step. */
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 200, 150 },
+                                 200, 150, 300.0, 300.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth,
+         "a call that changes nothing adds no undo step");
+
+  /* Every refusal leaves the undo depth, the size and the resolution. */
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 500, 500, 10, 10 },
+                                 60, 40, 144.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "a crop rectangle outside the image is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 0, 150 },
+                                 60, 40, 144.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an empty crop rectangle is refused");
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 0, 40, 144.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 999999, 40, 144.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a zero or oversized target is refused");
+  CHECK (api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 60, 40, 0.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 60, 40, NAN, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_crop_resize (engine, image, (GlimsRect) { 0, 0, 100, 150 },
+                                 60, 40, 144.0, 144.0, 99, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_crop_resize (engine, 99999, (GlimsRect) { 0, 0, 100, 150 },
+                                 60, 40, 144.0, 144.0,
+                                 GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_NOT_FOUND,
+         "bad resolutions, an unknown interpolation and an unknown image are refused");
+  CHECK (undo_depth (image) == depth &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width == 200 && info.height == 150 &&
+         api->image_resolution (engine, image, &x, &y, NULL) == GLIMS_STATUS_OK &&
+         x == 300.0 && y == 300.0,
+         "the refusals changed nothing");
+
+  /* Component layouts refuse through the ordinary-image admission. */
+  if (api->image_new_multichannel &&
+      api->image_new_multichannel (engine, 8, 8, GLIMS_COLOR_COMPONENT_U8, 4, &component, NULL) ==
+          GLIMS_STATUS_OK && component)
+    {
+      CHECK (api->image_crop_resize (engine, component, (GlimsRect) { 0, 0, 8, 8 },
+                                     4, 4, 144.0, 144.0,
+                                     GLIMS_INTERPOLATION_NONE, NULL) == GLIMS_STATUS_UNSUPPORTED &&
+             undo_depth (component) == 0,
+             "a component document refuses a crop to a target size");
+      api->image_close (engine, component);
+    }
+
+  api->image_close (engine, image);
+}
+
+/* Slot 253: Layer > Matting. Black matte divides the stored color by
+ * alpha; white matte subtracts the remaining background first. Defringe
+ * copies the nearest opaque pixel's color within the width, measured
+ * corner to corner. The command is layer-wide, ignores the selection,
+ * never writes alpha, and adds one undo step only when a value changes. */
+static uint8_t *
+matting_bytes (GlimsImageID image, size_t *count)
+{
+  GlimsPixelBuffer copied = { 0 };
+  uint8_t *bytes;
+  if (api->image_copy_pixels (engine, image, false, &copied, NULL) != GLIMS_STATUS_OK)
+    return NULL;
+  bytes = malloc (copied.byte_count ? copied.byte_count : 1);
+  if (! bytes)
+    {
+      api->free_pixels (copied.pixels);
+      return NULL;
+    }
+  memcpy (bytes, copied.pixels, copied.byte_count);
+  *count = copied.byte_count;
+  api->free_pixels (copied.pixels);
+  return bytes;
+}
+
+static int
+matting_close (const uint8_t *actual, const uint8_t *expected, int tolerance)
+{
+  for (int i = 0; i < 4; i++)
+    if (abs ((int) actual[i] - (int) expected[i]) > tolerance)
+      return 0;
+  return 1;
+}
+
+static int
+matting_same (const uint8_t *a, const uint8_t *b, size_t count)
+{
+  return a && b && memcmp (a, b, count) == 0;
+}
+
+static void
+test_layer_matting (void)
+{
+  GlimsImageID image = 0, plain = 0, group_image = 0, fringe_image = 0, noop_image = 0;
+  GlimsItemID  layer = 0, group = 0;
+  uint8_t     *bytes = NULL, *after = NULL;
+  size_t       count = 0;
+  int32_t      depth = 0;
+  char        *error = NULL;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, layer_matting) +
+          sizeof api->layer_matting || ! api->layer_matting)
+    {
+      CHECK (false, "the adapter exports slot 253 layer_matting");
+      return;
+    }
+
+  /* Black matte oracle: (100,50,0,128) -> (100,50,0)/128*255 =
+   * (199,100,0), alpha 128. White matte oracle: (200,150,128,128) ->
+   * ((200,150,128) - (255-128))/128 = (145,46,2), alpha 128. */
+  const uint8_t source[4 * 4] = {
+    100, 50, 0, 128,
+    200, 150, 128, 128,
+    0, 0, 0, 0,
+    10, 20, 30, 255
+  };
+  CHECK (api->image_from_pixels (engine, 4, 1, source, sizeof source, &image, NULL) ==
+         GLIMS_STATUS_OK && image != 0, "the matting fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  depth = undo_depth (image);
+
+  CHECK (api->layer_matting (engine, image, layer, GLIMS_MATTING_REMOVE_BLACK_MATTE,
+                             0, &error) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "Remove Black Matte is one undo step%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  bytes = matting_bytes (image, &count);
+  CHECK (bytes && count == sizeof source &&
+         matting_close (bytes + 0 * 4, (uint8_t[]) { 199, 100, 0, 128 }, 1) &&
+         matting_close (bytes + 1 * 4, (uint8_t[]) { 255, 255, 255, 128 }, 1) &&
+         matting_close (bytes + 2 * 4, (uint8_t[]) { 0, 0, 0, 0 }, 0) &&
+         matting_close (bytes + 3 * 4, (uint8_t[]) { 10, 20, 30, 255 }, 0),
+         "black matte divides by alpha, clamps, and leaves transparent "
+         "and opaque pixels byte-identical");
+  free (bytes);
+  bytes = NULL;
+
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth &&
+         api->image_redo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "undo and redo bracket Remove Black Matte");
+  after = matting_bytes (image, &count);
+  CHECK (after && count == sizeof source &&
+         matting_close (after + 0 * 4, (uint8_t[]) { 199, 100, 0, 128 }, 1),
+         "redo reapplies Remove Black Matte");
+  free (after);
+  after = NULL;
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth,
+         "undo restores the source before the white matte");
+
+  CHECK (api->layer_matting (engine, image, layer, GLIMS_MATTING_REMOVE_WHITE_MATTE,
+                             0, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "Remove White Matte is one undo step");
+  bytes = matting_bytes (image, &count);
+  CHECK (bytes && count == sizeof source &&
+         matting_close (bytes + 0 * 4, (uint8_t[]) { 0, 0, 0, 128 }, 1) &&
+         matting_close (bytes + 1 * 4, (uint8_t[]) { 145, 46, 2, 128 }, 1) &&
+         matting_close (bytes + 2 * 4, (uint8_t[]) { 0, 0, 0, 0 }, 0) &&
+         matting_close (bytes + 3 * 4, (uint8_t[]) { 10, 20, 30, 255 }, 0),
+         "white matte subtracts the background, clamps, and leaves "
+         "transparent and opaque pixels byte-identical");
+  free (bytes);
+  bytes = NULL;
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth,
+         "undo restores the white matte source");
+
+  /* Defringe: one unique opaque seed at x=0, partial pixels at x=1..4. */
+  const uint8_t fringe[8 * 4] = {
+    10, 20, 30, 255,
+    200, 100, 50, 128,
+    200, 100, 50, 128,
+    200, 100, 50, 128,
+    200, 100, 50, 128,
+    0, 0, 0, 0,
+    0, 0, 0, 0,
+    0, 0, 0, 0
+  };
+  CHECK (api->image_from_pixels (engine, 8, 1, fringe, sizeof fringe, &fringe_image, NULL) ==
+         GLIMS_STATUS_OK && fringe_image != 0, "the defringe fixture exists");
+  if (fringe_image)
+    {
+      GlimsItemID fringe_layer = first_layer (fringe_image);
+      int32_t     fringe_depth = undo_depth (fringe_image);
+
+      CHECK (api->layer_matting (engine, fringe_image, fringe_layer,
+                                 GLIMS_MATTING_DEFRINGE, 1, NULL) == GLIMS_STATUS_OK &&
+             undo_depth (fringe_image) == fringe_depth + 1,
+             "Defringe width 1 is one undo step");
+      bytes = matting_bytes (fringe_image, &count);
+      CHECK (bytes && count == sizeof fringe &&
+             matting_close (bytes + 1 * 4, (uint8_t[]) { 10, 20, 30, 128 }, 0) &&
+             matting_close (bytes + 2 * 4, (uint8_t[]) { 200, 100, 50, 128 }, 0) &&
+             matting_close (bytes + 4 * 4, (uint8_t[]) { 200, 100, 50, 128 }, 0),
+             "Defringe width 1 reaches the adjacent pixel only");
+      free (bytes);
+      bytes = NULL;
+      CHECK (api->image_undo (engine, fringe_image) == GLIMS_STATUS_OK &&
+             undo_depth (fringe_image) == fringe_depth,
+             "undo restores the defringe source");
+
+      CHECK (api->layer_matting (engine, fringe_image, fringe_layer,
+                                 GLIMS_MATTING_DEFRINGE, 2, NULL) == GLIMS_STATUS_OK &&
+             undo_depth (fringe_image) == fringe_depth + 1,
+             "Defringe width 2 is one undo step");
+      bytes = matting_bytes (fringe_image, &count);
+      CHECK (bytes && count == sizeof fringe &&
+             matting_close (bytes + 1 * 4, (uint8_t[]) { 10, 20, 30, 128 }, 0) &&
+             matting_close (bytes + 2 * 4, (uint8_t[]) { 10, 20, 30, 128 }, 0) &&
+             matting_close (bytes + 3 * 4, (uint8_t[]) { 200, 100, 50, 128 }, 0),
+             "Defringe width 2 reaches two pixels and no further");
+      free (bytes);
+      bytes = NULL;
+      CHECK (api->image_undo (engine, fringe_image) == GLIMS_STATUS_OK,
+             "undo restores the width 2 source");
+      CHECK (api->layer_matting (engine, fringe_image, fringe_layer,
+                                 GLIMS_MATTING_DEFRINGE, 4, NULL) == GLIMS_STATUS_OK,
+             "Defringe width 4 applies");
+      bytes = matting_bytes (fringe_image, &count);
+      {
+        /* Alpha is never written: every pixel keeps its source alpha, and
+         * width 4 reaches every partial pixel. */
+        int alpha_kept = bytes && count == sizeof fringe;
+        for (int i = 0; alpha_kept && i < 8; i++)
+          alpha_kept = bytes[i * 4 + 3] == fringe[i * 4 + 3];
+        CHECK (alpha_kept, "Defringe leaves every alpha value unchanged");
+        CHECK (bytes && count == sizeof fringe &&
+               matting_close (bytes + 4 * 4, (uint8_t[]) { 10, 20, 30, 128 }, 0) &&
+               matting_close (bytes + 5 * 4, (uint8_t[]) { 0, 0, 0, 0 }, 0),
+               "Defringe width 4 reaches the farthest partial pixel and no transparent one");
+      }
+      free (bytes);
+      bytes = NULL;
+      CHECK (api->image_undo (engine, fringe_image) == GLIMS_STATUS_OK &&
+             undo_depth (fringe_image) == fringe_depth,
+             "undo restores the width 4 source");
+      CHECK (api->layer_matting (engine, fringe_image, fringe_layer,
+                                 GLIMS_MATTING_DEFRINGE, GLIMS_MATTING_MAX_WIDTH, NULL) ==
+             GLIMS_STATUS_OK && undo_depth (fringe_image) == fringe_depth + 1,
+             "Defringe accepts the documented maximum width as one step");
+      api->image_close (engine, fringe_image);
+    }
+
+  /* A partial pixel that already has the seed color changes nothing. */
+  const uint8_t noop[2 * 4] = { 10, 20, 30, 255, 10, 20, 30, 128 };
+  CHECK (api->image_from_pixels (engine, 2, 1, noop, sizeof noop, &noop_image, NULL) ==
+         GLIMS_STATUS_OK && noop_image != 0, "the no-op defringe fixture exists");
+  if (noop_image)
+    {
+      int32_t noop_depth = undo_depth (noop_image);
+      CHECK (api->layer_matting (engine, noop_image, first_layer (noop_image),
+                                 GLIMS_MATTING_DEFRINGE, 1, NULL) == GLIMS_STATUS_OK &&
+             undo_depth (noop_image) == noop_depth,
+             "a defringe that changes no value adds no undo step");
+      api->image_close (engine, noop_image);
+    }
+
+  /* Every refusal leaves the pixels and the undo count unchanged. */
+  bytes = matting_bytes (image, &count);
+  depth = undo_depth (image);
+  CHECK (api->layer_matting (engine, image, layer, GLIMS_MATTING_DEFRINGE, 0, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && error, "Defringe width 0 is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->layer_matting (engine, image, layer, GLIMS_MATTING_DEFRINGE,
+                             GLIMS_MATTING_MAX_WIDTH + 1, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && error, "Defringe width 201 is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->layer_matting (engine, image, layer, GLIMS_MATTING_REMOVE_BLACK_MATTE,
+                             1, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "a matte width is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->layer_matting (engine, image, layer, 0, 0, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && error, "operation 0 is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->layer_matting (engine, image, layer, 4, 0, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && error, "operation 4 is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->layer_matting (engine, image, 99999, GLIMS_MATTING_DEFRINGE, 1, NULL) ==
+         GLIMS_STATUS_NOT_FOUND, "an unknown layer is NOT_FOUND");
+  CHECK (api->layer_matting (engine, 99999, layer, GLIMS_MATTING_DEFRINGE, 1, NULL) ==
+         GLIMS_STATUS_NOT_FOUND, "an unknown image is NOT_FOUND");
+  after = matting_bytes (image, &count);
+  CHECK (matting_same (bytes, after, count) && undo_depth (image) == depth,
+         "every argument refusal changes nothing");
+  free (bytes);
+  free (after);
+  bytes = after = NULL;
+
+  /* A layer without alpha is INVALID_ARGUMENT with its own message. */
+  CHECK (api->image_new (engine, 4, 1, &plain, NULL) == GLIMS_STATUS_OK && plain != 0,
+         "the plain layer fixture exists");
+  if (plain)
+    {
+      CHECK (api->layer_matting (engine, plain, first_layer (plain),
+                                 GLIMS_MATTING_DEFRINGE, 1, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && error &&
+             strstr (error, "no transparency") != NULL,
+             "a layer without alpha is refused with the transparency reason");
+      api->free_string (error);
+      error = NULL;
+      api->image_close (engine, plain);
+    }
+
+  /* A group layer is refused. */
+  CHECK (api->image_new (engine, 4, 1, &group_image, NULL) == GLIMS_STATUS_OK &&
+         group_image != 0, "the group fixture exists");
+  if (group_image)
+    {
+      CHECK (api->create_group (engine, group_image, 0, 0, "Group", &group, NULL) ==
+             GLIMS_STATUS_OK && group != 0, "the group is created");
+      if (group)
+        {
+          depth = undo_depth (group_image);
+          CHECK (api->layer_matting (engine, group_image, group,
+                                     GLIMS_MATTING_REMOVE_BLACK_MATTE, 0, &error) ==
+                 GLIMS_STATUS_FAILED && undo_depth (group_image) == depth,
+                 "a group layer is refused and changes nothing");
+          api->free_string (error);
+          error = NULL;
+        }
+      api->image_close (engine, group_image);
+    }
+
+  /* No partial pixels: FAILED with the edge-pixel reason. */
+  uint8_t opaque_pixels[2 * 4] = { 10, 20, 30, 255, 40, 50, 60, 255 };
+  {
+    GlimsImageID opaque_image = 0;
+    CHECK (api->image_from_pixels (engine, 2, 1, opaque_pixels, sizeof opaque_pixels,
+                                    &opaque_image, NULL) == GLIMS_STATUS_OK && opaque_image != 0,
+           "the opaque fixture exists");
+    if (opaque_image)
+      {
+        depth = undo_depth (opaque_image);
+        CHECK (api->layer_matting (engine, opaque_image, first_layer (opaque_image),
+                                   GLIMS_MATTING_REMOVE_BLACK_MATTE, 0, &error) ==
+               GLIMS_STATUS_FAILED && error &&
+               strstr (error, "no partially transparent") != NULL,
+               "a layer without partial pixels is refused with the edge-pixel reason");
+        api->free_string (error);
+        error = NULL;
+        CHECK (undo_depth (opaque_image) == depth,
+               "the no-partial refusal changes nothing");
+        api->image_close (engine, opaque_image);
+      }
+  }
+
+  /* Changes in several 64-row bands all land: a 1 x 200 layer with
+   * partial pixels in rows 0 and 150 (bands 0 and 2), opaque elsewhere. */
+  {
+    GlimsImageID tall_image = 0;
+    uint8_t     *tall = calloc (200 * 4, 1);
+    for (int y = 0; tall && y < 200; y++)
+      {
+        uint8_t *p = tall + y * 4;
+        p[0] = 100; p[1] = 50; p[2] = 0; p[3] = (y == 0 || y == 150) ? 128 : 255;
+      }
+    CHECK (tall && api->image_from_pixels (engine, 1, 200, tall, 200 * 4, &tall_image, NULL) ==
+           GLIMS_STATUS_OK && tall_image != 0, "the tall matting fixture exists");
+    if (tall_image)
+      {
+        CHECK (api->layer_matting (engine, tall_image, first_layer (tall_image),
+                                   GLIMS_MATTING_REMOVE_BLACK_MATTE, 0, NULL) == GLIMS_STATUS_OK,
+               "Remove Black Matte runs on a layer taller than one band");
+        bytes = matting_bytes (tall_image, &count);
+        CHECK (bytes && count == 200 * 4 &&
+               matting_close (bytes + 0 * 4, (uint8_t[]) { 199, 100, 0, 128 }, 1) &&
+               matting_close (bytes + 150 * 4, (uint8_t[]) { 199, 100, 0, 128 }, 1) &&
+               matting_close (bytes + 75 * 4, (uint8_t[]) { 100, 50, 0, 255 }, 0),
+               "matting changes in every band land, not only the last band's");
+        free (bytes);
+        bytes = NULL;
+        api->image_close (engine, tall_image);
+      }
+    free (tall);
+  }
+
+  /* A selection that excludes the partial pixels does not bound the
+   * command: the halo is a layer-wide edge property. The selection is
+   * cleared before reading, because a layer copy honors it. */
+  {
+    GlimsSelectOptions replace = { .struct_size = sizeof replace,
+                                   .operation = GLIMS_SELECT_REPLACE };
+    CHECK (api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                              (GlimsPoint[]) { { 3, 0 }, { 4, 1 } }, 2, &replace) ==
+           GLIMS_STATUS_OK, "the matting selection is ready");
+    depth = undo_depth (image);
+    CHECK (api->layer_matting (engine, image, layer, GLIMS_MATTING_REMOVE_BLACK_MATTE,
+                               0, NULL) == GLIMS_STATUS_OK &&
+           undo_depth (image) == depth + 1,
+           "Remove Black Matte with a selection is one undo step");
+    CHECK (api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK,
+           "the matting selection is cleared");
+    bytes = matting_bytes (image, &count);
+    CHECK (bytes && count == sizeof source &&
+           matting_close (bytes + 0 * 4, (uint8_t[]) { 199, 100, 0, 128 }, 1),
+           "a selection that excludes the partial pixels does not bound the matting");
+    free (bytes);
+    bytes = NULL;
+  }
+
+  /* No opaque pixels for Defringe: FAILED with the opaque reason. */
+  uint8_t partial_pixels[2 * 4] = { 10, 20, 30, 128, 40, 50, 60, 128 };
+  {
+    GlimsImageID partial_image = 0;
+    CHECK (api->image_from_pixels (engine, 2, 1, partial_pixels, sizeof partial_pixels,
+                                    &partial_image, NULL) == GLIMS_STATUS_OK && partial_image != 0,
+           "the partial-only fixture exists");
+    if (partial_image)
+      {
+        depth = undo_depth (partial_image);
+        CHECK (api->layer_matting (engine, partial_image, first_layer (partial_image),
+                                   GLIMS_MATTING_DEFRINGE, 1, &error) ==
+               GLIMS_STATUS_FAILED && error &&
+               strstr (error, "no fully opaque") != NULL,
+               "Defringe without an opaque pixel is refused with the opaque reason");
+        api->free_string (error);
+        error = NULL;
+        CHECK (undo_depth (partial_image) == depth,
+               "the no-opaque refusal changes nothing");
+        api->image_close (engine, partial_image);
+      }
+  }
+
+  api->image_close (engine, image);
+}
+
+/* Slot 254: Edit > Purge. Undo clears one image's history, Histories
+ * clears every open image's, Clipboard needs no image. Every refusal
+ * leaves both histories and the pixels intact; a busy engine cannot
+ * leave a partial purge. */
+static void
+test_edit_purge (void)
+{
+  GlimsImageID       a = 0, b = 0;
+  GlimsItemID        layer_a;
+  GlimsSelectOptions replace = { .struct_size = sizeof replace, .operation = GLIMS_SELECT_REPLACE };
+  GlimsFillSettings  black = { .struct_size = sizeof black, .mode = GLIMS_FILL_SELECTION,
+                               .color = { 0, 0, 0, 1 }, .opacity = 1 };
+  GlimsFillSettings  white = { .struct_size = sizeof white, .mode = GLIMS_FILL_SELECTION,
+                               .color = { 1, 1, 1, 1 }, .opacity = 1 };
+  GlimsBrushSettings brush = brush_for (GLIMS_PAINT_PAINTBRUSH, 2);
+  GlimsStrokePoint   point = { 1, 1, 1, 0, 0, 0 };
+  GlimsStrokeID      stroke = 0;
+  GlimsUndoInfo      undo;
+  uint8_t            before_a[4], before_b[4], after_a[4], after_b[4];
+  int32_t            depth_a, depth_b;
+  char              *error = NULL;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, edit_purge) +
+          sizeof api->edit_purge || ! api->edit_purge)
+    {
+      CHECK (false, "the adapter exports slot 254 edit_purge");
+      return;
+    }
+
+  CHECK (api->image_new (engine, 16, 16, &a, NULL) == GLIMS_STATUS_OK &&
+         api->image_new (engine, 16, 16, &b, NULL) == GLIMS_STATUS_OK,
+         "two purge test images open");
+  layer_a = first_layer (a);
+  CHECK (api->select_shape (engine, a, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 16, 16 } }, 2, &replace) == GLIMS_STATUS_OK &&
+         api->fill (engine, a, (GlimsPoint) { 8, 8 }, &black, NULL) == GLIMS_STATUS_OK &&
+         api->fill (engine, a, (GlimsPoint) { 8, 8 }, &white, NULL) == GLIMS_STATUS_OK &&
+         api->select_shape (engine, b, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 16, 16 } }, 2, &replace) == GLIMS_STATUS_OK &&
+         api->fill (engine, b, (GlimsPoint) { 8, 8 }, &black, NULL) == GLIMS_STATUS_OK &&
+         api->fill (engine, b, (GlimsPoint) { 8, 8 }, &white, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (a) >= 2 && undo_depth (b) >= 2,
+         "each image has undoable steps (the selection and two fills)");
+  depth_b = undo_depth (b);
+  CHECK (api->image_undo (engine, a) == GLIMS_STATUS_OK &&
+         api->image_undo_info (engine, a, &undo) == GLIMS_STATUS_OK && undo.redo_count == 1,
+         "image A has a redo step before the purge");
+  render_pixel (a, 8, 8, before_a);
+  render_pixel (b, 8, 8, before_b);
+
+  CHECK (api->edit_purge (engine, a, GLIMS_PURGE_UNDO, NULL) == GLIMS_STATUS_OK &&
+         api->image_undo_info (engine, a, &undo) == GLIMS_STATUS_OK &&
+         undo.undo_count == 0 && undo.redo_count == 0 &&
+         api->image_undo_info (engine, b, &undo) == GLIMS_STATUS_OK &&
+         undo.undo_count == depth_b && undo.redo_count == 0,
+         "Purge Undo clears the named image's undo and redo only");
+
+  CHECK (api->edit_purge (engine, 0, GLIMS_PURGE_HISTORIES, NULL) == GLIMS_STATUS_OK &&
+         api->image_undo_info (engine, a, &undo) == GLIMS_STATUS_OK &&
+         undo.undo_count == 0 && undo.redo_count == 0 &&
+         api->image_undo_info (engine, b, &undo) == GLIMS_STATUS_OK &&
+         undo.undo_count == 0 && undo.redo_count == 0,
+         "Purge Histories clears every open image's undo and redo");
+
+  CHECK (api->edit_purge (engine, 0, GLIMS_PURGE_CLIPBOARD, NULL) == GLIMS_STATUS_OK,
+         "Purge Clipboard succeeds with no image");
+
+  CHECK (api->edit_purge (engine, 0, 0, &error) == GLIMS_STATUS_INVALID_ARGUMENT && error,
+         "an empty target set is refused");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->edit_purge (engine, 0, 8, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown target bit is refused");
+  CHECK (api->edit_purge (engine, 0, GLIMS_PURGE_UNDO, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->edit_purge (engine, 99999, GLIMS_PURGE_UNDO, NULL) == GLIMS_STATUS_NOT_FOUND,
+         "Purge Undo without a known open image is refused");
+  CHECK (api->edit_purge (engine, a, GLIMS_PURGE_HISTORIES, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "a nonzero image with no Undo target is refused");
+
+  CHECK (api->edit_purge (engine, a, GLIMS_PURGE_UNDO, NULL) == GLIMS_STATUS_OK &&
+         api->edit_purge (engine, 0, GLIMS_PURGE_HISTORIES, NULL) == GLIMS_STATUS_OK,
+         "a second purge succeeds and an empty history changes nothing");
+
+  render_pixel (a, 8, 8, after_a);
+  render_pixel (b, 8, 8, after_b);
+  CHECK (memcmp (before_a, after_a, 4) == 0 && memcmp (before_b, after_b, 4) == 0,
+         "no purge changes pixels");
+
+  CHECK (api->select_shape (engine, a, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 16, 16 } }, 2, &replace) == GLIMS_STATUS_OK &&
+         api->fill (engine, a, (GlimsPoint) { 8, 8 }, &black, NULL) == GLIMS_STATUS_OK &&
+         api->select_shape (engine, b, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 16, 16 } }, 2, &replace) == GLIMS_STATUS_OK &&
+         api->fill (engine, b, (GlimsPoint) { 8, 8 }, &black, NULL) == GLIMS_STATUS_OK,
+         "both images have a fresh undo step");
+  depth_a = undo_depth (a);
+  depth_b = undo_depth (b);
+  CHECK (api->stroke_begin (engine, a, layer_a, &brush, &point, &stroke, NULL) == GLIMS_STATUS_OK,
+         "an active stroke holds the engine");
+  CHECK (api->edit_purge (engine, a, GLIMS_PURGE_UNDO, NULL) == GLIMS_STATUS_BUSY &&
+         api->edit_purge (engine, 0, GLIMS_PURGE_HISTORIES, NULL) == GLIMS_STATUS_BUSY &&
+         undo_depth (a) == depth_a && undo_depth (b) == depth_b,
+         "a busy engine refuses a purge and leaves both histories intact");
+  if (stroke) api->stroke_end (engine, stroke);
+  CHECK (api->edit_purge (engine, 0, GLIMS_PURGE_HISTORIES, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (a) == 0 && undo_depth (b) == 0,
+         "the purge succeeds once the stroke ends");
+
+  api->image_close (engine, a);
+  api->image_close (engine, b);
+}
+
+/* Slots 255/256: Image > Adjust > Variations. The apply path runs
+ * Color Balance then Hue-Saturation as one "Variations" undo group; the
+ * oracle runs the same two operations as two committed filter sessions.
+ * The preview renders the drawable thumbnail and repeats the chain in
+ * float with an 8-bit intermediate. */
+static uint8_t *
+variations_bytes (GlimsImageID image, size_t *count)
+{
+  GlimsPixelBuffer copied = { 0 };
+  uint8_t *bytes;
+
+  if (api->image_copy_pixels (engine, image, true, &copied, NULL) != GLIMS_STATUS_OK)
+    return NULL;
+  bytes = malloc (copied.byte_count ? copied.byte_count : 1);
+  if (! bytes)
+    {
+      api->free_pixels (copied.pixels);
+      return NULL;
+    }
+  memcpy (bytes, copied.pixels, copied.byte_count);
+  *count = copied.byte_count;
+  api->free_pixels (copied.pixels);
+  return bytes;
+}
+
+static int
+variations_same (const uint8_t *a, const uint8_t *b, size_t count)
+{
+  return a && b && memcmp (a, b, count) == 0;
+}
+
+/* The largest per-byte difference, with its index in `at`; 256 when a
+ * buffer is missing. */
+static int
+variations_max_difference (const uint8_t *a, const uint8_t *b, size_t count, long *at)
+{
+  int largest = 0;
+
+  *at = -1;
+  if (! a || ! b)
+    return 256;
+  for (size_t i = 0; i < count; i++)
+    {
+      int difference = abs ((int) a[i] - (int) b[i]);
+      if (difference > largest)
+        {
+          largest = difference;
+          *at = (long) i;
+        }
+    }
+  return largest;
+}
+
+/* Filter sessions on a layer commit as non-destructive effects, which
+ * the projection chains in float. Variations writes the 8-bit layer
+ * after each stage, so the oracle bakes each effect in right away. */
+static GlimsStatus
+variations_merge_effect (GlimsImageID image, GlimsItemID layer, char **error)
+{
+  GlimsEffectInfo row;
+  int32_t         count = 0;
+  GlimsStatus     status;
+
+  memset (&row, 0, sizeof row);
+  status = api->drawable_effects (engine, image, layer, &row, 1, &count);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+  if (count != 1)
+    return GLIMS_STATUS_FAILED;
+  return api->effect_command (engine, image, layer, row.id, GLIMS_EFFECT_MERGE, error);
+}
+
+static GlimsStatus
+variations_filter_chain (GlimsImageID image, GlimsItemID layer,
+                         const GlimsVariationsSettings *settings, char **error)
+{
+  GlimsFilterID           filter = 0;
+  GlimsColorBalanceSettings balance = { .struct_size = sizeof balance,
+                                        .preserve_luminosity = 1 };
+  GlimsHueSaturationSettings hue = { .struct_size = sizeof hue };
+  GlimsStatus             status;
+
+  balance.shadows = settings->shadows;
+  balance.midtones = settings->midtones;
+  balance.highlights = settings->highlights;
+  hue.master.lightness = settings->lightness;
+  hue.master.saturation = settings->saturation;
+
+  status = api->filter_begin (engine, image, layer, "gimp:color-balance", &filter, error);
+  if (status == GLIMS_STATUS_OK)
+    status = api->filter_color_balance_set (engine, filter, &balance, error);
+  if (status == GLIMS_STATUS_OK)
+    status = api->filter_commit (engine, filter, error);
+  if (status == GLIMS_STATUS_OK)
+    status = variations_merge_effect (image, layer, error);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+
+  filter = 0;
+  status = api->filter_begin (engine, image, layer, "gimp:hue-saturation", &filter, error);
+  if (status == GLIMS_STATUS_OK)
+    status = api->filter_hue_saturation_set (engine, filter, &hue, error);
+  if (status == GLIMS_STATUS_OK)
+    status = api->filter_commit (engine, filter, error);
+  if (status == GLIMS_STATUS_OK)
+    status = variations_merge_effect (image, layer, error);
+  return status;
+}
+
+static void
+test_image_variations (void)
+{
+  const uint8_t gradient[6 * 2 * 4] = {
+    20, 10, 10, 255,   70, 40, 30, 255,   130, 90, 60, 255,
+    190, 120, 200, 255, 240, 200, 110, 255, 255, 255, 255, 255,
+    10, 20, 30, 255,   60, 180, 90, 255,   90, 200, 220, 255,
+    220, 60, 40, 255,  30, 90, 160, 255,  120, 120, 120, 255,
+  };
+  GlimsImageID          a = 0, b = 0, sel_image = 0, gray = 0, refuse = 0;
+  GlimsItemID           layer_a = 0, layer_b = 0, group = 0;
+  GlimsVariationsSettings settings = { .struct_size = sizeof settings };
+  GlimsVariationsSettings identity = { .struct_size = sizeof identity };
+  GlimsUndoInfo         undo = { 0 };
+  uint8_t              *before = NULL, *after = NULL, *check = NULL, *plain = NULL, *got = NULL;
+  uint8_t               clipping[8 * 8];
+  size_t                count = 0;
+  int32_t               depth, w = 0, h = 0, pw = 0, ph = 0;
+  int                   clipped_count = 0, zero_count = 0;
+  char                 *error = NULL;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_variations_apply) +
+          sizeof api->image_variations_apply || ! api->image_variations_apply ||
+      (size_t) api->struct_size < offsetof (GlimsEngineAPI, image_variations_preview) +
+          sizeof api->image_variations_preview || ! api->image_variations_preview)
+    {
+      CHECK (false, "the adapter exports slots 255/256 image_variations_apply/preview");
+      return;
+    }
+
+  settings.shadows.cyan_red = 0.2;
+  settings.midtones.magenta_green = -0.15;
+  settings.highlights.yellow_blue = 0.25;
+  settings.lightness = 0.1;
+  settings.saturation = -0.25;
+
+  CHECK (api->image_from_pixels (engine, 6, 2, gradient, sizeof gradient, &a, NULL) ==
+         GLIMS_STATUS_OK && a != 0 &&
+         api->image_from_pixels (engine, 6, 2, gradient, sizeof gradient, &b, NULL) ==
+         GLIMS_STATUS_OK && b != 0,
+         "the two variations fixtures exist");
+  if (! a || ! b)
+    return;
+  layer_a = first_layer (a);
+  layer_b = first_layer (b);
+  depth = undo_depth (a);
+  before = variations_bytes (a, &count);   /* the source */
+
+  CHECK (api->image_variations_apply (engine, a, layer_a, &settings, &error) ==
+         GLIMS_STATUS_OK,
+         "Variations applies%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (undo_depth (a) == depth + 1 &&
+         api->image_undo_info (engine, a, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Variations") == 0,
+         "Variations is one undo step named Variations (next: %s)", undo.next_undo);
+  after = variations_bytes (a, &count);    /* the applied result */
+
+  CHECK (variations_filter_chain (b, layer_b, &settings, &error) == GLIMS_STATUS_OK,
+         "the filter oracle runs%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (undo_depth (b) == depth + 4,
+         "the two filter commits and merges are four undo steps (%d)", undo_depth (b));
+  check = variations_bytes (b, &count);
+  {
+    /* The oracle commits through drawable filters, which composite the
+     * result into the layer through the layer-mode blender; Variations
+     * writes gimp_drawable_apply_operation's output directly. Both are
+     * 8-bit between the stages, so they agree to one level. */
+    long at;
+    int  largest = variations_max_difference (after, check, count, &at);
+    CHECK (largest <= 1,
+           "Variations and the equivalent filter chain agree within one level"
+           " (largest %d at byte %ld)", largest, at);
+  }
+  free (check);
+  check = NULL;
+
+  CHECK (api->image_undo (engine, a) == GLIMS_STATUS_OK &&
+         undo_depth (a) == depth,
+         "undo leaves the variations step");
+  check = variations_bytes (a, &count);
+  CHECK (variations_same (before, check, count),
+         "undo restores the variations source");
+  free (check);
+  check = NULL;
+  CHECK (api->image_redo (engine, a) == GLIMS_STATUS_OK &&
+         undo_depth (a) == depth + 1,
+         "redo reapplies Variations");
+  check = variations_bytes (a, &count);
+  CHECK (variations_same (after, check, count),
+         "redo restores the applied pixels");
+  free (check);
+  check = NULL;
+  free (before);
+  free (after);
+  before = after = NULL;
+  api->image_close (engine, b);
+  b = 0;
+
+  /* A selection bounds the destructive edit. */
+  CHECK (api->image_from_pixels (engine, 6, 2, gradient, sizeof gradient, &sel_image, NULL) ==
+         GLIMS_STATUS_OK && sel_image != 0, "the selection fixture exists");
+  if (sel_image)
+    {
+      GlimsItemID        layer = first_layer (sel_image);
+      GlimsSelectOptions replace = { .struct_size = sizeof replace,
+                                     .operation = GLIMS_SELECT_REPLACE };
+      before = variations_bytes (sel_image, &count);
+      CHECK (api->select_shape (engine, sel_image, GLIMS_SHAPE_RECTANGLE,
+                                (GlimsPoint[]) { { 0, 0 }, { 3, 2 } }, 2, &replace) ==
+             GLIMS_STATUS_OK, "the bounding selection is ready");
+      depth = undo_depth (sel_image);
+      CHECK (api->image_variations_apply (engine, sel_image, layer, &settings, NULL) ==
+             GLIMS_STATUS_OK && undo_depth (sel_image) == depth + 1,
+             "a selection-bounded Variations applies as one step");
+      /* A merged copy clips to the selection; read the whole image. */
+      api->select_command (engine, sel_image, GLIMS_SELECT_NONE, 0, NULL);
+      after = variations_bytes (sel_image, &count);
+      /* Columns 3...5 of each row lie outside the selection; 0...2 inside. */
+      CHECK (after && before && count >= 6 * 2 * 4 &&
+             memcmp (after + 3 * 4, before + 3 * 4, 3 * 4) == 0 &&
+             memcmp (after + (6 + 3) * 4, before + (6 + 3) * 4, 3 * 4) == 0,
+             "pixels outside the selection are unchanged");
+      CHECK (after && before &&
+             (memcmp (after, before, 3 * 4) != 0 ||
+              memcmp (after + 6 * 4, before + 6 * 4, 3 * 4) != 0),
+             "pixels inside the selection change");
+      free (before);
+      free (after);
+      before = after = NULL;
+      api->image_close (engine, sel_image);
+      sel_image = 0;
+    }
+
+  /* Refusals change nothing. */
+  CHECK (api->image_from_pixels (engine, 6, 2, gradient, sizeof gradient, &refuse, NULL) ==
+         GLIMS_STATUS_OK && refuse != 0, "the refusal fixture exists");
+  if (refuse)
+    {
+      GlimsItemID layer = first_layer (refuse);
+
+      before = variations_bytes (refuse, &count);
+      depth = undo_depth (refuse);
+      CHECK (api->image_variations_apply (engine, refuse, layer, &identity, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && error &&
+             strstr (error, "no change") != NULL,
+             "identity settings are refused with the no-change reason");
+      api->free_string (error);
+      error = NULL;
+
+      {
+        GlimsVariationsSettings bad = settings;
+        bad.shadows.cyan_red = 1.5;
+        CHECK (api->image_variations_apply (engine, refuse, layer, &bad, &error) ==
+               GLIMS_STATUS_INVALID_ARGUMENT && error,
+               "an out-of-range correction is refused");
+        api->free_string (error);
+        error = NULL;
+        bad = settings;
+        bad.midtones.magenta_green = NAN;
+        CHECK (api->image_variations_apply (engine, refuse, layer, &bad, &error) ==
+               GLIMS_STATUS_INVALID_ARGUMENT && error,
+               "a NaN correction is refused");
+        api->free_string (error);
+        error = NULL;
+        bad = identity;
+        bad.struct_size = offsetof (GlimsVariationsSettings, lightness);
+        CHECK (api->image_variations_apply (engine, refuse, layer, &bad, &error) ==
+               GLIMS_STATUS_INVALID_ARGUMENT && error,
+               "a short settings struct is refused");
+        api->free_string (error);
+        error = NULL;
+      }
+
+      CHECK (api->image_variations_apply (engine, refuse, 99999, &settings, NULL) ==
+             GLIMS_STATUS_NOT_FOUND &&
+             api->image_variations_apply (engine, 99999, layer, &settings, NULL) ==
+             GLIMS_STATUS_NOT_FOUND,
+             "an unknown layer or image is NOT_FOUND");
+
+      /* A floating selection is BUSY; discarding it and clearing the
+       * selection restore the fixture for the next case. */
+      {
+        GlimsSelectOptions replace = { .struct_size = sizeof replace,
+                                       .operation = GLIMS_SELECT_REPLACE };
+        GlimsFloatingState state = { .struct_size = sizeof state };
+        GlimsItemID        floating = 0;
+        int32_t            float_depth;
+
+        CHECK (api->select_shape (engine, refuse, GLIMS_SHAPE_RECTANGLE,
+                                  (GlimsPoint[]) { { 0, 0 }, { 2, 2 } }, 2, &replace) ==
+               GLIMS_STATUS_OK &&
+               api->selection_float (engine, refuse, layer, GLIMS_FLOAT_COPY, &floating, NULL) ==
+               GLIMS_STATUS_OK && floating != 0,
+               "the floating-selection fixture floats");
+        float_depth = undo_depth (refuse);
+        CHECK (api->image_variations_apply (engine, refuse, layer, &settings, &error) ==
+               GLIMS_STATUS_BUSY && error && undo_depth (refuse) == float_depth,
+               "a floating selection is BUSY and changes nothing");
+        api->free_string (error);
+        error = NULL;
+        CHECK (api->floating_command (engine, refuse, floating, GLIMS_FLOATING_DISCARD,
+                                      NULL, NULL) == GLIMS_STATUS_OK &&
+               api->image_floating_selection (engine, refuse, &state) == GLIMS_STATUS_OK &&
+               ! state.active,
+               "discarding removes the floating selection");
+        api->select_command (engine, refuse, GLIMS_SELECT_NONE, 0, NULL);
+      }
+
+      /* A non-RGB base type is UNSUPPORTED. */
+      CHECK (api->image_convert_mode (engine, refuse, GLIMS_COLOR_MODE_GRAYSCALE, NULL) ==
+             GLIMS_STATUS_OK, "the grayscale fixture converts");
+      after = variations_bytes (refuse, &count);
+      CHECK (api->image_variations_apply (engine, refuse, layer, &settings, &error) ==
+             GLIMS_STATUS_UNSUPPORTED && error,
+             "a grayscale image is refused");
+      api->free_string (error);
+      error = NULL;
+      {
+        int32_t qw = -1, qh = -1;
+        CHECK (api->image_variations_preview (engine, refuse, layer, &settings, 8,
+                                              NULL, 0, NULL, 0, &qw, &qh, &error) ==
+               GLIMS_STATUS_UNSUPPORTED && error && qw == 0 && qh == 0,
+               "the preview refuses a grayscale image as Apply does");
+        api->free_string (error);
+        error = NULL;
+      }
+      check = variations_bytes (refuse, &count);
+      CHECK (variations_same (after, check, count),
+             "the grayscale refusal changes nothing");
+      free (check);
+      check = NULL;
+      free (after);
+      after = NULL;
+
+      /* Back to RGB for the group and selection refusals. */
+      CHECK (api->image_convert_mode (engine, refuse, GLIMS_COLOR_MODE_RGB, NULL) ==
+             GLIMS_STATUS_OK, "the refusal fixture returns to RGB");
+      free (before);
+      before = variations_bytes (refuse, &count);
+      CHECK (api->create_group (engine, refuse, 0, 0, "Group", &group, NULL) ==
+             GLIMS_STATUS_OK && group != 0, "the group is created");
+      if (group)
+        {
+          int32_t group_depth = undo_depth (refuse);
+          CHECK (api->image_variations_apply (engine, refuse, group, &settings, &error) ==
+                 GLIMS_STATUS_UNSUPPORTED && error && undo_depth (refuse) == group_depth,
+                 "a group layer is UNSUPPORTED and changes nothing");
+          api->free_string (error);
+          error = NULL;
+          {
+            int32_t qw = -1, qh = -1;
+            CHECK (api->image_variations_preview (engine, refuse, group, &settings, 8,
+                                                  NULL, 0, NULL, 0, &qw, &qh, &error) ==
+                   GLIMS_STATUS_UNSUPPORTED && error && qw == 0 && qh == 0,
+                   "the preview refuses a group layer as Apply does");
+            api->free_string (error);
+            error = NULL;
+          }
+        }
+
+      /* Move the single layer away from a selection on the right. */
+      CHECK (api->layer_move (engine, refuse, layer, -4, 0) == GLIMS_STATUS_OK,
+             "the layer moves away from the selection");
+      {
+        GlimsSelectOptions replace = { .struct_size = sizeof replace,
+                                       .operation = GLIMS_SELECT_REPLACE };
+        CHECK (api->select_shape (engine, refuse, GLIMS_SHAPE_RECTANGLE,
+                                  (GlimsPoint[]) { { 3, 0 }, { 6, 2 } }, 2, &replace) ==
+               GLIMS_STATUS_OK,
+               "the missing-selection rectangle is selected");
+        depth = undo_depth (refuse);
+        CHECK (api->image_variations_apply (engine, refuse, layer, &settings, &error) ==
+               GLIMS_STATUS_BUSY && error && undo_depth (refuse) == depth,
+               "a selection that misses the layer is BUSY and changes nothing");
+        api->free_string (error);
+        error = NULL;
+      }
+
+      /* Undo the setup (selection, move) so the merged read covers the
+       * same pixels as before; the empty group renders nothing. */
+      api->select_command (engine, refuse, GLIMS_SELECT_NONE, 0, NULL);
+      CHECK (api->layer_move (engine, refuse, layer, 4, 0) == GLIMS_STATUS_OK,
+             "the layer moves back");
+      after = variations_bytes (refuse, &count);
+      CHECK (variations_same (before, after, count),
+             "every refusal leaves the pixels unchanged");
+      free (before);
+      free (after);
+      before = after = NULL;
+      api->image_close (engine, refuse);
+      refuse = 0;
+    }
+
+  /* Preview. */
+  CHECK (api->image_from_pixels (engine, 6, 2, gradient, sizeof gradient, &refuse, NULL) ==
+         GLIMS_STATUS_OK && refuse != 0, "the preview fixture exists");
+  if (refuse)
+    {
+      GlimsItemID layer = first_layer (refuse);
+
+      CHECK (api->image_variations_preview (engine, refuse, layer, &identity, 8,
+                                            NULL, 0, NULL, 0, &w, &h, NULL) ==
+             GLIMS_STATUS_OK && w == 6 && h == 2,
+             "a NULL pixel buffer queries the thumbnail size");
+
+      plain = malloc (8 * 8 * 4);
+      got = malloc (8 * 8 * 4);
+      CHECK (plain && got &&
+             api->drawable_thumbnail (engine, refuse, layer, 8, plain, 8 * 8 * 4,
+                                      &pw, &ph) == GLIMS_STATUS_OK,
+             "the plain thumbnail renders");
+      memset (clipping, 0xAA, sizeof clipping);
+      CHECK (api->image_variations_preview (engine, refuse, layer, &identity, 8,
+                                            got, 8 * 8 * 4, clipping, sizeof clipping,
+                                            &w, &h, NULL) == GLIMS_STATUS_OK &&
+             w == pw && h == ph &&
+             memcmp (plain, got, (size_t) w * h * 4) == 0,
+             "the identity preview equals the plain layer thumbnail");
+      {
+        int identity_clear = 1;
+        for (int i = 0; i < w * h; i++)
+          if (clipping[i] != 0) identity_clear = 0;
+        CHECK (identity_clear, "the identity preview leaves the clipping mask clear");
+      }
+      free (plain);
+      free (got);
+      plain = got = NULL;
+
+      /* A strong red correction drives channels of the reddest and
+       * brightest pixels onto 0 or 255, which the mask marks. */
+      {
+        GlimsVariationsSettings red = { .struct_size = sizeof red };
+        red.shadows.cyan_red = 1.0;
+        red.midtones.cyan_red = 1.0;
+        red.highlights.cyan_red = 1.0;
+        plain = malloc (8 * 8 * 4);
+        got = malloc (8 * 8 * 4);
+        CHECK (plain && got &&
+               api->image_variations_preview (engine, refuse, layer, &red, 8,
+                                              got, 8 * 8 * 4, clipping,
+                                              sizeof clipping, &w, &h, NULL) ==
+               GLIMS_STATUS_OK,
+               "the strong red preview renders");
+        for (int i = 0; i < w * h; i++)
+          {
+            if (clipping[i] == 255) clipped_count++;
+            else if (clipping[i] == 0) zero_count++;
+          }
+        CHECK (clipped_count + zero_count == w * h,
+               "every clipping byte is 0 or 255");
+        CHECK (clipped_count > 0 && zero_count > 0,
+               "a strong red preview marks some pixels clipped and leaves others clear (%d clipped)",
+               clipped_count);
+        free (plain);
+        free (got);
+        plain = got = NULL;
+      }
+
+      CHECK (api->image_variations_preview (engine, refuse, layer, &identity, 8,
+                                            NULL, 0, clipping, sizeof clipping,
+                                            &w, &h, NULL) ==
+             GLIMS_STATUS_OK && w == 6 && h == 2,
+             "a size query ignores the clipping buffer");
+      got = malloc (8 * 8 * 4);
+      CHECK (got &&
+             api->image_variations_preview (engine, refuse, layer, &identity, 0,
+                                            got, 8 * 8 * 4, NULL, 0, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+             api->image_variations_preview (engine, refuse, layer, &identity, 257,
+                                            got, 8 * 8 * 4, NULL, 0, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a max size outside 1...256 is refused");
+      CHECK (api->image_variations_preview (engine, refuse, layer, &identity, 8,
+                                            got, 6 * 2 * 4 - 1, NULL, 0, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a short pixel buffer is refused");
+      CHECK (api->image_variations_preview (engine, refuse, layer, &identity, 8,
+                                            got, 6 * 2 * 4, clipping,
+                                            6 * 2 - 1, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a short clipping buffer is refused");
+      free (got);
+      got = NULL;
+      api->image_close (engine, refuse);
+      refuse = 0;
+    }
+
+  /* A grayscale image is refused: Variations works on RGB layers. */
+  CHECK (api->image_from_pixels (engine, 6, 2, gradient, sizeof gradient, &gray, NULL) ==
+         GLIMS_STATUS_OK && gray != 0 &&
+         api->image_convert_mode (engine, gray, GLIMS_COLOR_MODE_GRAYSCALE, NULL) ==
+         GLIMS_STATUS_OK, "the grayscale Variations fixture exists");
+  if (gray)
+    {
+      int32_t gray_depth = undo_depth (gray);
+      char   *gray_error = NULL;
+      CHECK (api->image_variations_apply (engine, gray, first_layer (gray), &settings,
+                                          &gray_error) == GLIMS_STATUS_UNSUPPORTED &&
+             gray_error && undo_depth (gray) == gray_depth,
+             "a grayscale image refuses Variations and changes nothing");
+      api->free_string (gray_error);
+      api->image_close (engine, gray);
+    }
+
+  api->image_close (engine, a);
+}
+
+/* Slots 257/258: Select > Color Range. Four solid quadrants (a bright red,
+ * a near-black, a near-white and a light blue) make every mode's selection
+ * exact. The weighted pixel count comes from drawable_histogram, the same
+ * selection-weighted read the Smooth Selection test uses. */
+static void
+test_color_range (void)
+{
+  uint8_t blocks[8 * 8 * 4];
+  GlimsImageID image = 0, preview_image = 0;
+  GlimsItemID  layer;
+  GlimsColorRangeSample sample = { 1.0, 100.0 / 255.0, 100.0 / 255.0, 0 };
+  GlimsColorRangeSettings settings = { .struct_size = sizeof settings };
+  GlimsSelectOptions none = { .struct_size = sizeof none,
+                              .operation = GLIMS_SELECT_REPLACE };
+  GlimsUndoInfo undo = { 0 };
+  GlimsRect bounds;
+  bool      empty = true;
+  int32_t   depth, w = 0, h = 0;
+  uint8_t   mask[4 * 4];
+  char     *error = NULL;
+
+  for (int y = 0; y < 8; y++)
+    for (int x = 0; x < 8; x++)
+      {
+        uint8_t *p = blocks + (y * 8 + x) * 4;
+
+        if (y < 4 && x < 4)
+          memcpy (p, (uint8_t[]) { 255, 100, 100, 255 }, 4);
+        else if (y < 4)
+          memcpy (p, (uint8_t[]) { 250, 250, 250, 255 }, 4);
+        else if (x < 4)
+          memcpy (p, (uint8_t[]) { 8, 8, 12, 255 }, 4);
+        else
+          memcpy (p, (uint8_t[]) { 120, 160, 255, 255 }, 4);
+      }
+
+  if ((size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, selection_color_range) +
+        sizeof api->selection_color_range || ! api->selection_color_range ||
+      (size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, color_range_preview) +
+        sizeof api->color_range_preview || ! api->color_range_preview)
+    {
+      CHECK (false, "the adapter exports slots 257/258 selection_color_range/color_range_preview");
+      return;
+    }
+
+  settings.mode = GLIMS_COLOR_RANGE_SAMPLED;
+  settings.fuzziness = 40;
+  settings.invert = 0;
+  settings.sample_count = 1;
+  settings.samples = &sample;
+
+  CHECK (api->image_from_pixels (engine, 8, 8, blocks, sizeof blocks, &image, NULL) ==
+         GLIMS_STATUS_OK && image != 0,
+         "the Color Range fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  depth = undo_depth (image);
+
+  CHECK (api->selection_color_range (engine, image, &settings, &error) ==
+         GLIMS_STATUS_OK,
+         "Sampled Colors applies%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (undo_depth (image) == depth + 1 &&
+         api->image_undo_info (engine, image, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Color Range") == 0,
+         "Sampled Colors is one undo step named Color Range (next: %s)", undo.next_undo);
+  CHECK (api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 0, 4, 4) &&
+         selected_pixels (image, layer) == 16,
+         "the sampled red block is selected exactly (%.1f pixels)",
+         selected_pixels (image, layer));
+
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && empty,
+         "undo restores the empty selection");
+  CHECK (api->image_redo (engine, image) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 0, 4, 4),
+         "redo restores the sampled selection");
+
+  /* Invert selects everything the sample did not. With the sampled block
+   * still selected the command would work only inside it, so clear it. */
+  CHECK (api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK,
+         "the selection clears");
+  settings.invert = 1;
+  depth = undo_depth (image);
+  CHECK (api->selection_color_range (engine, image, &settings, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "Invert applies as one step");
+  CHECK (api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 0, 8, 8) &&
+         selected_pixels (image, layer) == 48,
+         "Invert selects the other three blocks (%.1f pixels)",
+         selected_pixels (image, layer));
+  settings.invert = 0;
+
+  /* An active rectangle limits the range to itself. */
+  CHECK (api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK,
+         "the selection clears");
+  CHECK (api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 2, 2 } }, 2, &none) == GLIMS_STATUS_OK,
+         "the limiting rectangle is selected");
+  depth = undo_depth (image);
+  CHECK (api->selection_color_range (engine, image, &settings, NULL) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 0, 2, 2) &&
+         selected_pixels (image, layer) == 4,
+         "an active selection limits the range (%.1f pixels)",
+         selected_pixels (image, layer));
+
+  /* Fixed ranges ignore Fuzziness and samples. */
+  CHECK (api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK,
+         "the selection clears");
+  settings.mode = GLIMS_COLOR_RANGE_REDS;
+  settings.sample_count = 0;
+  settings.samples = NULL;
+  CHECK (api->selection_color_range (engine, image, &settings, NULL) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 0, 4, 4) &&
+         selected_pixels (image, layer) == 16,
+         "Reds selects only the red block (%.1f pixels)",
+         selected_pixels (image, layer));
+
+  CHECK (api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK,
+         "the selection clears");
+  settings.mode = GLIMS_COLOR_RANGE_SHADOWS;
+  CHECK (api->selection_color_range (engine, image, &settings, NULL) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 4, 4, 4) &&
+         selected_pixels (image, layer) == 16,
+         "Shadows selects only the dark block (%.1f pixels)",
+         selected_pixels (image, layer));
+
+  api->image_close (engine, image);
+  image = 0;
+
+  /* The preview is a scaled mask and changes no history. */
+  CHECK (api->image_from_pixels (engine, 8, 8, blocks, sizeof blocks,
+                                 &preview_image, NULL) == GLIMS_STATUS_OK &&
+         preview_image != 0, "the Color Range preview fixture exists");
+  if (preview_image)
+    {
+      settings.mode = GLIMS_COLOR_RANGE_SAMPLED;
+      settings.sample_count = 1;
+      settings.samples = &sample;
+      depth = undo_depth (preview_image);
+      memset (mask, 0, sizeof mask);
+      CHECK (api->color_range_preview (engine, preview_image, &settings, 4,
+                                      NULL, 0, &w, &h, &error) ==
+             GLIMS_STATUS_OK && w == 4 && h == 4 && undo_depth (preview_image) == depth,
+             "a NULL mask queries the reduced size (%dx%d)", w, h);
+      api->free_string (error);
+      error = NULL;
+      CHECK (api->color_range_preview (engine, preview_image, &settings, 4,
+                                      mask, sizeof mask, &w, &h, &error) ==
+             GLIMS_STATUS_OK && w == 4 && h == 4 && undo_depth (preview_image) == depth,
+             "the reduced preview keeps the history%s%s",
+             error ? ": " : "", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+      {
+        /* 8 x 8 at 4 x 4: the red quadrant is the top-left 2 x 2. */
+        int wrong = -1;
+
+        for (int k = 0; k < 16 && wrong < 0; k++)
+          if (mask[k] != ((k % 4 < 2 && k / 4 < 2) ? 255 : 0))
+            wrong = k;
+        CHECK (wrong < 0,
+               "the reduced preview marks only the red quadrant (byte %d is %u)",
+               wrong, wrong >= 0 ? mask[wrong] : 0);
+      }
+
+      CHECK (api->color_range_preview (engine, preview_image, &settings, 0,
+                                      mask, sizeof mask, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT &&
+             api->color_range_preview (engine, preview_image, &settings, 513,
+                                      mask, sizeof mask, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a preview size outside 1...512 is refused");
+      CHECK (api->color_range_preview (engine, preview_image, &settings, 1,
+                                      NULL, 0, &w, &h, NULL) == GLIMS_STATUS_OK &&
+             w == 1 && h == 1 &&
+             api->color_range_preview (engine, preview_image, &settings, 512,
+                                      NULL, 0, &w, &h, NULL) == GLIMS_STATUS_OK &&
+             w == 8 && h == 8,
+             "preview sizes 1 and 512 are accepted, and a preview never enlarges (%dx%d)", w, h);
+      CHECK (api->color_range_preview (engine, preview_image, &settings, 4,
+                                      mask, 15, &w, &h, NULL) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a short preview buffer is refused");
+
+      /* Every refusal leaves the selection and history untouched. */
+      sample.subtract = 1;
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && undo_depth (preview_image) == depth,
+             "a sample list without an add is refused");
+      api->free_string (error);
+      error = NULL;
+      sample.subtract = 0;
+
+      settings.mode = GLIMS_COLOR_RANGE_REDS;
+      settings.sample_count = 1;
+      settings.samples = &sample;
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && undo_depth (preview_image) == depth,
+             "a fixed range with a sample is refused");
+      api->free_string (error);
+      error = NULL;
+      /* A valid sample list, so only the fuzziness can be refused. */
+      settings.mode = GLIMS_COLOR_RANGE_SAMPLED;
+
+      settings.fuzziness = 201;
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && error && strstr (error, "Fuzziness"),
+             "fuzziness 201 is refused for its fuzziness");
+      api->free_string (error);
+      error = NULL;
+      settings.fuzziness = NAN;
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT && error && strstr (error, "Fuzziness"),
+             "NaN fuzziness is refused for its fuzziness");
+      api->free_string (error);
+      error = NULL;
+      settings.fuzziness = 40;
+
+      {
+        GlimsColorRangeSample many[GLIMS_COLOR_RANGE_MAX_SAMPLES + 1];
+
+        memset (many, 0, sizeof many);
+        settings.sample_count = GLIMS_COLOR_RANGE_MAX_SAMPLES + 1;
+        settings.samples = many;
+        CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+               GLIMS_STATUS_INVALID_ARGUMENT,
+               "65 samples are refused");
+        api->free_string (error);
+        error = NULL;
+      }
+
+      settings.sample_count = 1;
+      settings.samples = &sample;
+      settings.invert = 2;
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "invert 2 is refused");
+      api->free_string (error);
+      error = NULL;
+      settings.invert = 0;
+
+      settings.struct_size = offsetof (GlimsColorRangeSettings, mode);
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a short settings struct is refused");
+      api->free_string (error);
+      error = NULL;
+      settings.struct_size = sizeof settings;
+
+      /* No pixel reaches half a step, so nothing matches. */
+      sample.red = 1.0;
+      sample.green = 0.0;
+      sample.blue = 1.0;
+      settings.fuzziness = 0;
+      CHECK (api->selection_color_range (engine, preview_image, &settings, &error) ==
+             GLIMS_STATUS_FAILED && error &&
+             strcmp (error, "No pixels match the color range.") == 0 &&
+             undo_depth (preview_image) == depth,
+             "an empty range refuses with its message (%s)", error ? error : "");
+      api->free_string (error);
+      error = NULL;
+
+      CHECK (api->selection_bounds (engine, preview_image, &empty, &bounds) ==
+             GLIMS_STATUS_OK && empty,
+             "every refusal leaves the selection empty");
+      CHECK (api->selection_color_range (engine, 123456, &settings, NULL) ==
+             GLIMS_STATUS_NOT_FOUND,
+             "an unknown image is NOT_FOUND");
+
+      api->image_close (engine, preview_image);
+      preview_image = 0;
+    }
+}
+
+/* The clipping role report of slot 259, in image_layers order. */
+static int32_t
+clipping_rows (GlimsImageID image, GlimsLayerClipping *rows, int32_t capacity)
+{
+  int32_t count = 0;
+
+  for (int32_t i = 0; rows && i < capacity; i++)
+    rows[i].struct_size = sizeof rows[i];
+  if (api->image_layer_clipping (engine, image, rows, capacity, &count) != GLIMS_STATUS_OK)
+    return -1;
+  return count;
+}
+
+/* Clipping groups: a white-based fixture, Group with Previous, the role
+ * report, the composite (including opacity and blend mode), a second
+ * clipped layer joining the group, Ungroup of a middle child and of the
+ * base, Merge Group, every refusal, and an XCF round trip. */
+static void
+test_clipping_groups (const char *work)
+{
+  uint8_t base_pixels[8 * 2 * 4];
+  GlimsImageID image = 0;
+  GlimsItemID base = 0, red = 0, extra = 0, blue = 0, block = 0, group = 0, merged = 0;
+  GlimsItemID plain = 0;
+  GlimsLayerInfo rows[8];
+  GlimsLayerClipping clip[8];
+  int32_t n = 0, c = 0, before;
+  uint8_t pixel[4];
+  char *error = NULL;
+  char path[1024];
+  GlimsUndoInfo undo = { 0 };
+  GlimsFillSettings fill = { .struct_size = sizeof fill, .mode = GLIMS_FILL_SELECTION,
+                             .color = { 1, 0, 0, 1 }, .opacity = 1, .threshold = 0.1,
+                             .antialias = true };
+  GlimsLayerChange change = { .struct_size = sizeof change };
+
+  if ((size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, image_layer_clipping) + sizeof api->image_layer_clipping ||
+      ! api->image_layer_clipping ||
+      (size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, layer_clipping_edit) + sizeof api->layer_clipping_edit ||
+      ! api->layer_clipping_edit)
+    {
+      CHECK (false, "the adapter exports slots 259/260 image_layer_clipping/layer_clipping_edit");
+      return;
+    }
+
+  for (int y = 0; y < 2; y++)
+    for (int x = 0; x < 8; x++)
+      {
+        uint8_t *p = base_pixels + (y * 8 + x) * 4;
+
+        if (x < 4)
+          { p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255; }
+        else
+          { p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0; }
+      }
+
+  CHECK (api->image_from_pixels (engine, 8, 2, base_pixels, sizeof base_pixels, &image, NULL) ==
+         GLIMS_STATUS_OK && image != 0, "the clipping fixture exists");
+  if (! image)
+    return;
+  base = first_layer (image);
+  CHECK (base != 0, "the clipping fixture exposes its base layer");
+  if (! base)
+    return;
+  CHECK (api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &red, NULL) ==
+         GLIMS_STATUS_OK && red != 0, "the clipped layer exists");
+  CHECK (api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK,
+         "the clipped layer is filled red");
+
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 2 && clip[0].role == GLIMS_CLIPPING_NONE && clip[1].role == GLIMS_CLIPPING_NONE,
+         "a flat pair reports no clipping (%d rows)", c);
+
+  /* Every refusal changes nothing. */
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, 123456, red, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                   &group, NULL) == GLIMS_STATUS_NOT_FOUND,
+         "an unknown image is NOT_FOUND");
+  CHECK (api->layer_clipping_edit (engine, image, 9999, GLIMS_CLIPPING_UNGROUP,
+                                   NULL, &error) == GLIMS_STATUS_NOT_FOUND,
+         "an unknown layer is NOT_FOUND");
+  api->free_string (error); error = NULL;
+  CHECK (api->layer_clipping_edit (engine, image, red, 99, NULL, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT,
+         "an unknown command is INVALID_ARGUMENT");
+  api->free_string (error); error = NULL;
+  CHECK (api->layer_clipping_edit (engine, image, base, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                   &group, &error) == GLIMS_STATUS_FAILED && error,
+         "the bottom layer has nothing below to clip to (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (api->layer_clipping_edit (engine, image, red, GLIMS_CLIPPING_UNGROUP,
+                                   NULL, &error) == GLIMS_STATUS_FAILED && error,
+         "an unclipped layer refuses Ungroup (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (api->layer_clipping_edit (engine, image, red, GLIMS_CLIPPING_MERGE_GROUP,
+                                   &merged, &error) == GLIMS_STATUS_FAILED && error,
+         "a layer outside a group refuses Merge Group (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (image) == before, "every refusal adds no undo step");
+
+  CHECK (api->create_group (engine, image, 0, 0, "Block", &block, NULL) == GLIMS_STATUS_OK &&
+         block != 0, "the blocking group exists");
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, block, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                   &group, &error) == GLIMS_STATUS_FAILED && error,
+         "a layer group cannot be clipped (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (image) == before, "the group refusal changes nothing");
+  CHECK (api->layer_command (engine, image, block, GLIMS_LAYER_DELETE, NULL, NULL) ==
+         GLIMS_STATUS_OK, "the blocking group is removed");
+
+  /* Group with Previous. */
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, red, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                   &group, &error) == GLIMS_STATUS_OK && group != 0,
+         "Group with Previous succeeds%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (image) == before + 1 &&
+         api->image_undo_info (engine, image, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Group with Previous") == 0,
+         "Group with Previous is one undo step named after itself (next: %s)", undo.next_undo);
+
+  CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+         "the clipped tree reads");
+  CHECK (n == 3 && rows[0].id == group && rows[0].kind == GLIMS_LAYER_GROUP &&
+         strcmp (rows[0].name, "Clipping Group") == 0 &&
+         rows[1].id == red && rows[1].parent == group && rows[1].depth == 1 &&
+         rows[2].id == base && rows[2].parent == group && rows[2].depth == 1,
+         "the group holds the clipped layer above the base (n=%d)", n);
+
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 3 &&
+         clip[0].layer == group && clip[0].role == GLIMS_CLIPPING_GROUP &&
+         clip[0].base == base && clip[0].group == group &&
+         clip[1].layer == red && clip[1].role == GLIMS_CLIPPING_CLIPPED &&
+         clip[1].base == base && clip[1].group == group &&
+         clip[2].layer == base && clip[2].role == GLIMS_CLIPPING_BASE &&
+         clip[2].base == base && clip[2].group == group,
+         "the role report names the group, its clipped child and its base");
+
+  render_pixel (image, 0, 0, pixel);
+  CHECK (pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255,
+         "the clipped red shows over the base's opaque half (%d,%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2], pixel[3]);
+  render_pixel (image, 7, 0, pixel);
+  CHECK (pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 0,
+         "nothing shows where the base is transparent (%d,%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2], pixel[3]);
+
+  /* Undo restores the flat tree and pixels; redo rebuilds the group. */
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK &&
+         n == 2 && rows[0].id == red && rows[0].depth == 0 &&
+         rows[1].id == base && rows[1].depth == 0,
+         "undo restores the two top-level layers");
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 2 && clip[0].role == GLIMS_CLIPPING_NONE && clip[1].role == GLIMS_CLIPPING_NONE,
+         "undo clears the clipping roles");
+  render_pixel (image, 7, 0, pixel);
+  CHECK (pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255,
+         "undo restores the unclipped red everywhere");
+  CHECK (api->image_redo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == before + 1,
+         "redo rebuilds the clipping group");
+
+  /* Clipping an already clipped layer changes nothing. */
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, red, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                   NULL, &error) == GLIMS_STATUS_FAILED && error,
+         "an already clipped layer refuses Group with Previous (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (image) == before, "the already-clipped refusal adds no undo step");
+
+  /* The clipped layer's opacity blends in linear light inside the clip. */
+  change.properties = GLIMS_LAYER_OPACITY;
+  change.opacity    = 0.5;
+  CHECK (api->layer_change (engine, image, red, &change, NULL) == GLIMS_STATUS_OK,
+         "the clipped layer's opacity changes");
+  render_pixel (image, 0, 0, pixel);
+  CHECK (pixel[0] == 255 && pixel[3] == 255 &&
+         pixel[1] > 184 && pixel[1] < 192 && pixel[2] > 184 && pixel[2] < 192,
+         "half opacity blends in linear light inside the clip (%d,%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2], pixel[3]);
+  change.opacity = 1.0;
+  CHECK (api->layer_change (engine, image, red, &change, NULL) == GLIMS_STATUS_OK,
+         "the clipped layer's opacity resets");
+
+  /* A non-normal blend mode still composites through the clip. */
+  change.properties = GLIMS_LAYER_MODE;
+  strcpy (change.mode, "difference");
+  CHECK (api->layer_change (engine, image, red, &change, NULL) == GLIMS_STATUS_OK,
+         "the clipped layer's blend mode changes");
+  render_pixel (image, 0, 0, pixel);
+  CHECK (pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 255 && pixel[3] == 255,
+         "difference over white composites cyan inside the clip (%d,%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2], pixel[3]);
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 3 && clip[1].layer == red && clip[1].role == GLIMS_CLIPPING_CLIPPED,
+         "a blend mode change keeps the layer clipped");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         clipping_rows (image, clip, 8) == 3 && clip[1].layer == red &&
+         clip[1].role == GLIMS_CLIPPING_CLIPPED &&
+         api->image_redo (engine, image) == GLIMS_STATUS_OK &&
+         clipping_rows (image, clip, 8) == 3 && clip[1].layer == red &&
+         clip[1].role == GLIMS_CLIPPING_CLIPPED,
+         "undo and redo of the blend mode keep the clip");
+  strcpy (change.mode, "normal");
+  CHECK (api->layer_change (engine, image, red, &change, NULL) == GLIMS_STATUS_OK,
+         "the clipped layer's mode resets");
+
+  /* The base's opacity scales the whole group's alpha. */
+  change.properties = GLIMS_LAYER_OPACITY;
+  change.opacity    = 0.5;
+  CHECK (api->layer_change (engine, image, base, &change, NULL) == GLIMS_STATUS_OK,
+         "the base opacity changes");
+  render_pixel (image, 0, 0, pixel);
+  CHECK (abs (pixel[0] - pixel[3]) <= 2 && pixel[3] > 124 && pixel[3] < 132,
+         "the base opacity scales the whole group's alpha (%d,%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2], pixel[3]);
+  change.opacity = 1.0;
+  CHECK (api->layer_change (engine, image, base, &change, NULL) == GLIMS_STATUS_OK,
+         "the base opacity resets");
+
+  /* A second layer joins the same group when grouped inside it. */
+  CHECK (api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &extra, NULL) ==
+         GLIMS_STATUS_OK && extra != 0, "the second clipped layer exists");
+  fill.color = (GlimsColor) { 0, 1, 0, 1 };
+  CHECK (api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK,
+         "the second clipped layer is filled green");
+  CHECK (api->reparent_layer (engine, image, extra, group, 0, NULL) == GLIMS_STATUS_OK,
+         "the second layer moves into the clipping group");
+  before = undo_depth (image);
+  {
+    GlimsItemID same = 0;
+
+    CHECK (api->layer_clipping_edit (engine, image, extra, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                     &same, NULL) == GLIMS_STATUS_OK && same == group,
+           "Group with Previous joins the existing clipping group");
+    CHECK (undo_depth (image) == before + 1, "joining the group is one undo step");
+  }
+
+  /* A third layer above them makes the middle Ungroup partial. */
+  CHECK (api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &blue, NULL) ==
+         GLIMS_STATUS_OK && blue != 0, "the third clipped layer exists");
+  fill.color = (GlimsColor) { 0, 0, 1, 1 };
+  CHECK (api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK,
+         "the third clipped layer is filled blue");
+  CHECK (api->reparent_layer (engine, image, blue, 0, 0, NULL) == GLIMS_STATUS_OK &&
+         api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK &&
+         n >= 2 && rows[0].id == blue && rows[0].depth == 0 && rows[1].id == group,
+         "the third layer sits directly above the clipping group");
+  {
+    GlimsItemID same = 0;
+
+    before = undo_depth (image);
+    CHECK (api->layer_clipping_edit (engine, image, blue, GLIMS_CLIPPING_GROUP_WITH_PREVIOUS,
+                                     &same, NULL) == GLIMS_STATUS_OK && same == group &&
+           undo_depth (image) == before + 1,
+           "from directly above, the third layer joins the group as one undo step");
+  }
+
+  CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+         "the three-clip tree reads");
+  CHECK (n == 5 && rows[1].id == blue && rows[2].id == extra &&
+         rows[3].id == red && rows[4].id == base,
+         "the group holds three clipped layers above the base (n=%d)", n);
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 5 && clip[1].role == GLIMS_CLIPPING_CLIPPED &&
+         clip[2].role == GLIMS_CLIPPING_CLIPPED && clip[3].role == GLIMS_CLIPPING_CLIPPED &&
+         clip[4].role == GLIMS_CLIPPING_BASE,
+         "all three upper children report clipped");
+
+  /* Only layers that would move are checked for a position lock. */
+  api->set_layer_locks (engine, image, blue, GLIMS_LOCK_POSITION, GLIMS_LOCK_POSITION, NULL);
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, extra, GLIMS_CLIPPING_UNGROUP,
+                                   NULL, &error) == GLIMS_STATUS_LOCKED &&
+         undo_depth (image) == before,
+         "a position-locked layer that would move refuses Ungroup with no change");
+  api->free_string (error); error = NULL;
+  api->set_layer_locks (engine, image, blue, GLIMS_LOCK_POSITION, 0, NULL);
+  api->set_layer_locks (engine, image, red, GLIMS_LOCK_POSITION, GLIMS_LOCK_POSITION, NULL);
+
+  /* Ungroup of the middle clipped layer releases it and those above; the
+   * position-locked red layer below it stays where it is. */
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, extra, GLIMS_CLIPPING_UNGROUP,
+                                   NULL, &error) == GLIMS_STATUS_OK,
+         "Ungroup of the middle clipped layer succeeds%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (image) == before + 1 &&
+         api->image_undo_info (engine, image, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Ungroup") == 0,
+         "Ungroup is one undo step named Ungroup (next: %s)", undo.next_undo);
+  CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+         "the ungrouped tree reads");
+  CHECK (n == 5 && rows[0].id == blue && rows[0].depth == 0 &&
+         rows[1].id == extra && rows[1].depth == 0 &&
+         rows[2].id == group && rows[3].id == red && rows[4].id == base,
+         "the released layers move out above the surviving group (n=%d)", n);
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 5 && clip[0].role == GLIMS_CLIPPING_NONE && clip[1].role == GLIMS_CLIPPING_NONE &&
+         clip[2].role == GLIMS_CLIPPING_GROUP && clip[3].role == GLIMS_CLIPPING_CLIPPED &&
+         clip[4].role == GLIMS_CLIPPING_BASE,
+         "the released layers keep no clipping role");
+  render_pixel (image, 7, 0, pixel);
+  CHECK (pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 255 && pixel[3] == 255,
+         "the released blue layer shows unclipped over the transparent half");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK,
+         "undo restores the four-member group");
+  api->set_layer_locks (engine, image, red, GLIMS_LOCK_POSITION, 0, NULL);
+
+  /* A layer inside the group that is not clipped never goes with a
+   * dissolved group: Ungroup of the base refuses and changes nothing. */
+  before = undo_depth (image);
+  CHECK (api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &plain, NULL) ==
+         GLIMS_STATUS_OK && plain != 0 &&
+         api->reparent_layer (engine, image, plain, group, 0, NULL) == GLIMS_STATUS_OK,
+         "an unclipped layer joins the clipping group");
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 6 && clip[1].layer == plain && clip[1].role == GLIMS_CLIPPING_NONE &&
+         clip[5].layer == base && clip[5].role == GLIMS_CLIPPING_BASE,
+         "the unclipped member has no role while the group stays a clipping group");
+  {
+    int32_t depth = undo_depth (image);
+
+    CHECK (api->layer_clipping_edit (engine, image, base, GLIMS_CLIPPING_UNGROUP,
+                                     NULL, &error) == GLIMS_STATUS_FAILED &&
+           error && strstr (error, "not clipped") && undo_depth (image) == depth,
+           "Ungroup refuses to dissolve a group holding an unclipped layer (%s)",
+           error ? error : "");
+    api->free_string (error); error = NULL;
+  }
+  CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK && n == 6 &&
+         rows[1].id == plain && rows[1].parent == group,
+         "the refused Ungroup keeps the unclipped layer in place (n=%d)", n);
+  while (undo_depth (image) > before)
+    if (api->image_undo (engine, image) != GLIMS_STATUS_OK)
+      break;
+  CHECK (undo_depth (image) == before &&
+         api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK && n == 5,
+         "undo removes the unclipped layer again (n=%d)", n);
+
+  /* Ungroup of the base dissolves the whole group. */
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, base, GLIMS_CLIPPING_UNGROUP,
+                                   NULL, &error) == GLIMS_STATUS_OK,
+         "Ungroup of the base succeeds%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (image) == before + 1, "dissolving is one undo step");
+  CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+         "the dissolved tree reads");
+  CHECK (n == 4 && rows[0].id == blue && rows[0].depth == 0 &&
+         rows[1].id == extra && rows[1].depth == 0 &&
+         rows[2].id == red && rows[2].depth == 0 &&
+         rows[3].id == base && rows[3].depth == 0,
+         "the dissolved group leaves four top-level layers (n=%d)", n);
+  c = clipping_rows (image, clip, 8);
+  CHECK (c == 4 && clip[0].role == GLIMS_CLIPPING_NONE && clip[1].role == GLIMS_CLIPPING_NONE &&
+         clip[2].role == GLIMS_CLIPPING_NONE && clip[3].role == GLIMS_CLIPPING_NONE,
+         "the dissolved group leaves no clipping roles");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK,
+         "undo restores the group");
+
+  /* Ungroup with the group row acts as Ungroup of the base. */
+  CHECK (api->layer_clipping_edit (engine, image, group, GLIMS_CLIPPING_UNGROUP,
+                                   NULL, &error) == GLIMS_STATUS_OK,
+         "Ungroup of the group row succeeds%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+         "the tree after the group row Ungroup reads");
+  CHECK (n == 4 && rows[0].id == blue && rows[0].depth == 0 &&
+         rows[1].id == extra && rows[1].depth == 0 &&
+         rows[2].id == red && rows[2].depth == 0 &&
+         rows[3].id == base && rows[3].depth == 0,
+         "the group row Ungroup dissolves the group too (n=%d)", n);
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK,
+         "undo restores the group again");
+
+  /* XCF keeps the group and the roles. */
+  snprintf (path, sizeof path, "%s/clipping-groups.xcf", work);
+  CHECK (api->image_save (engine, image, path, NULL) == GLIMS_STATUS_OK &&
+         file_size (path) > 0, "the clipping group saves as XCF");
+  {
+    GlimsImageID reopened = 0;
+
+    CHECK (api->image_open (engine, path, &reopened, NULL) == GLIMS_STATUS_OK &&
+           reopened != 0, "the XCF reopens");
+    if (reopened)
+      {
+        CHECK (api->image_layers (engine, reopened, rows, 8, &n) == GLIMS_STATUS_OK,
+               "the reopened tree reads");
+        c = clipping_rows (reopened, clip, 8);
+        CHECK (n == 5 && rows[0].kind == GLIMS_LAYER_GROUP &&
+               rows[1].parent == rows[0].id && rows[2].parent == rows[0].id &&
+               rows[3].parent == rows[0].id && rows[4].parent == rows[0].id,
+               "the reopened tree keeps the group and its four children");
+        CHECK (c == 5 && clip[0].role == GLIMS_CLIPPING_GROUP &&
+               clip[1].role == GLIMS_CLIPPING_CLIPPED &&
+               clip[2].role == GLIMS_CLIPPING_CLIPPED &&
+               clip[3].role == GLIMS_CLIPPING_CLIPPED &&
+               clip[4].role == GLIMS_CLIPPING_BASE &&
+               clip[4].base == clip[3].base && clip[4].group == clip[0].group,
+               "the reopened roles survive the XCF round trip");
+        api->image_close (engine, reopened);
+      }
+  }
+
+  /* Merge Group bakes the group into one layer named after the base. */
+  api->set_layer_locks (engine, image, red, GLIMS_LOCK_PIXELS | GLIMS_LOCK_POSITION,
+                        GLIMS_LOCK_PIXELS, NULL);
+  before = undo_depth (image);
+  CHECK (api->layer_clipping_edit (engine, image, group, GLIMS_CLIPPING_MERGE_GROUP,
+                                   &merged, &error) == GLIMS_STATUS_LOCKED &&
+         merged == 0 && undo_depth (image) == before,
+         "a locked member refuses Merge Group with no change (%s)",
+         error ? error : "");
+  api->free_string (error); error = NULL;
+  api->set_layer_locks (engine, image, red, GLIMS_LOCK_PIXELS | GLIMS_LOCK_POSITION, 0, NULL);
+  before = undo_depth (image);
+
+  {
+    char base_name[256] = "";
+
+    CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+           "the tree before Merge Group reads");
+    for (int32_t i = 0; i < n; i++)
+      if (rows[i].id == base)
+        snprintf (base_name, sizeof base_name, "%s", rows[i].name);
+    CHECK (api->layer_clipping_edit (engine, image, group, GLIMS_CLIPPING_MERGE_GROUP,
+                                     &merged, &error) == GLIMS_STATUS_OK && merged != 0,
+           "Merge Group succeeds%s%s", error ? ": " : "", error ? error : "");
+    api->free_string (error); error = NULL;
+    CHECK (undo_depth (image) == before + 1 &&
+           api->image_undo_info (engine, image, &undo) == GLIMS_STATUS_OK &&
+           strcmp (undo.next_undo, "Merge Clipping Group") == 0,
+           "Merge Group is one undo step named Merge Clipping Group (next: %s)",
+           undo.next_undo);
+    CHECK (api->image_layers (engine, image, rows, 8, &n) == GLIMS_STATUS_OK,
+           "the merged tree reads");
+    CHECK (n == 1 && rows[0].id == merged && strcmp (rows[0].name, base_name) == 0,
+           "the merged layer replaces the group and takes the base's name (n=%d, %s)",
+           n, rows[0].name);
+    render_pixel (image, 0, 0, pixel);
+    CHECK (pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 255 && pixel[3] == 255,
+           "the merged layer keeps the topmost clipped color over the base (%d,%d,%d,%d)",
+           pixel[0], pixel[1], pixel[2], pixel[3]);
+    render_pixel (image, 7, 0, pixel);
+    CHECK (pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 0,
+           "the merged layer stays transparent where the base was (%d,%d,%d,%d)",
+           pixel[0], pixel[1], pixel[2], pixel[3]);
+  }
+
+  api->image_close (engine, image);
+}
+
+/* The owned glims:replace-color operation. Four solid quadrants (red,
+ * green, blue and white) make the sampled weight exact, and the parity
+ * pass runs gimp:hue-saturation's master range on a twin as the oracle. */
+static GlimsStatus
+replace_color_number (GlimsFilterID filter, const char *property, double number)
+{
+  GlimsFilterValue value = { .kind = GLIMS_FILTER_VALUE_NUMBER, .number = number };
+
+  return api->filter_set_property (engine, filter, property, &value);
+}
+
+static GlimsStatus
+replace_color_sample (GlimsFilterID filter, uint32_t index,
+                      double red, double green, double blue, bool subtract)
+{
+  char           name[32];
+  GlimsFilterValue value;
+  GlimsStatus     status;
+
+  snprintf (name, sizeof name, "sample-%u", index);
+  value.kind = GLIMS_FILTER_VALUE_COLOR;
+  value.color = (GlimsColor) { red, green, blue, 1.0 };
+  status = api->filter_set_property (engine, filter, name, &value);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+  snprintf (name, sizeof name, "subtract-%u", index);
+  value.kind = GLIMS_FILTER_VALUE_BOOL;
+  value.boolean = subtract;
+  status = api->filter_set_property (engine, filter, name, &value);
+  if (status != GLIMS_STATUS_OK)
+    return status;
+  /* The operation reads only the first sample-count samples, so each call
+   * makes its sample the last one in use, as the panel does. */
+  value.kind = GLIMS_FILTER_VALUE_INTEGER;
+  value.integer = (int64_t) index + 1;
+  return api->filter_set_property (engine, filter, "sample-count", &value);
+}
+
+static void
+test_replace_color (void)
+{
+  uint8_t     blocks[8 * 8 * 4];
+  GlimsImageID image = 0, twin = 0;
+  GlimsItemID  layer;
+  GlimsFilterID filter = 0;
+  GlimsUndoInfo undo = { 0 };
+  bool          found = false, parity = true;
+  int32_t       depth, w, h, count, i, j;
+  uint8_t      *pixels = NULL, *oracle = NULL;
+  uint8_t       bad[4] = { 0, 0, 0, 0 };
+  int           bad_x = -1, bad_y = -1;
+  char         *error = NULL;
+  GlimsOperationInfo *operations = NULL;
+  GlimsFilterProperty *properties = NULL;
+
+  for (int y = 0; y < 8; y++)
+    for (int x = 0; x < 8; x++)
+      {
+        uint8_t *p = blocks + (y * 8 + x) * 4;
+
+        if (y < 4 && x < 4)
+          memcpy (p, (uint8_t[]) { 255, 0, 0, 255 }, 4);
+        else if (y < 4)
+          memcpy (p, (uint8_t[]) { 0, 255, 0, 255 }, 4);
+        else if (x < 4)
+          memcpy (p, (uint8_t[]) { 0, 0, 255, 255 }, 4);
+        else
+          memcpy (p, (uint8_t[]) { 255, 255, 255, 255 }, 4);
+      }
+
+  /* Discovery: the operation and its 21 scalar properties. */
+  count = 0;
+  if (api->filter_operations (engine, NULL, 0, &count) != GLIMS_STATUS_OK || count < 1)
+    {
+      CHECK (false, "Replace Color: the operation catalog counts");
+      return;
+    }
+  operations = calloc ((size_t) count, sizeof *operations);
+  if (! operations)
+    return;
+  if (api->filter_operations (engine, operations, count, &count) != GLIMS_STATUS_OK)
+    {
+      CHECK (false, "Replace Color: the operation catalog reads");
+      free (operations);
+      return;
+    }
+  for (i = 0; i < count; i++)
+    if (! strcmp (operations[i].name, "glims:replace-color"))
+      {
+        found = true;
+        CHECK (operations[i].support == GLIMS_FILTER_OP_SUPPORTED &&
+               ! strcmp (operations[i].title, "Replace Color"),
+               "Replace Color is discoverable as a supported owned operation");
+      }
+  if (! found)
+    {
+      printf ("SKIP Replace Color: this engine does not list glims:replace-color\n");
+      free (operations);
+      return;
+    }
+  free (operations);
+  operations = NULL;
+
+  properties = calloc (64, sizeof *properties);
+  if (! properties)
+    return;
+  count = 0;
+  CHECK (api->filter_operation_properties (engine, "glims:replace-color",
+                                           properties, 64, &count) == GLIMS_STATUS_OK &&
+         count == 21,
+         "Replace Color lists 21 typed properties (count %d)", count);
+  {
+    int numbers = 0, integers = 0, booleans = 0, colors = 0;
+
+    for (i = 0; i < count; i++)
+      {
+        const GlimsFilterProperty *p = &properties[i];
+
+        if (p->kind == GLIMS_FILTER_VALUE_NUMBER) numbers++;
+        if (p->kind == GLIMS_FILTER_VALUE_INTEGER) integers++;
+        if (p->kind == GLIMS_FILTER_VALUE_BOOL) booleans++;
+        if (p->kind == GLIMS_FILTER_VALUE_COLOR) colors++;
+        if (! strcmp (p->name, "fuzziness"))
+          CHECK (p->kind == GLIMS_FILTER_VALUE_NUMBER && p->min == 0.0 &&
+                 p->max == 200.0 && p->default_number == 40.0,
+                 "fuzziness is a 0...200 number defaulting to 40");
+        if (! strcmp (p->name, "sample-count"))
+          CHECK (p->kind == GLIMS_FILTER_VALUE_INTEGER && p->min == 0.0 &&
+                 p->max == 8.0 && p->default_number == 0.0,
+                 "sample-count is a 0...8 integer defaulting to 0");
+        if (! strcmp (p->name, "hue"))
+          CHECK (p->kind == GLIMS_FILTER_VALUE_NUMBER && p->min == -180.0 &&
+                 p->max == 180.0,
+                 "hue is a -180...180 number");
+        if (! strcmp (p->name, "saturation") || ! strcmp (p->name, "lightness"))
+          CHECK (p->kind == GLIMS_FILTER_VALUE_NUMBER && p->min == -100.0 &&
+                 p->max == 100.0,
+                 "saturation and lightness are -100...100 numbers");
+        if (! strcmp (p->name, "sample-0"))
+          CHECK (p->kind == GLIMS_FILTER_VALUE_COLOR && p->default_color.red == 0.0 &&
+                 p->default_color.green == 0.0 && p->default_color.blue == 0.0,
+                 "sample-0 is a color defaulting to black");
+        if (! strcmp (p->name, "subtract-0"))
+          CHECK (p->kind == GLIMS_FILTER_VALUE_BOOL && ! p->default_bool,
+                 "subtract-0 is a boolean defaulting to off");
+      }
+    CHECK (numbers == 4 && integers == 1 && booleans == 8 && colors == 8,
+           "Replace Color's property kinds are 4 numbers, 1 integer, 8 booleans, 8 colors");
+  }
+  free (properties);
+  properties = NULL;
+
+  CHECK (api->image_from_pixels (engine, 8, 8, blocks, sizeof blocks, &image, NULL) ==
+         GLIMS_STATUS_OK && image != 0,
+         "the Replace Color fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  depth = undo_depth (image);
+
+  /* One red add sample at fuzziness 40 and hue 180: only the red block
+   * matches, and it becomes cyan. */
+  CHECK (api->filter_begin (engine, image, layer, "glims:replace-color", &filter, &error) ==
+         GLIMS_STATUS_OK && filter != 0,
+         "filter_begin opens a glims:replace-color session%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  if (! filter)
+    {
+      api->image_close (engine, image);
+      return;
+    }
+  CHECK (replace_color_number (filter, "fuzziness", 40.0) == GLIMS_STATUS_OK &&
+         replace_color_sample (filter, 0, 1.0, 0.0, 0.0, false) == GLIMS_STATUS_OK &&
+         replace_color_number (filter, "hue", 180.0) == GLIMS_STATUS_OK,
+         "the red sample, fuzziness 40 and hue 180 are accepted");
+  CHECK (api->filter_commit (engine, filter, &error) == GLIMS_STATUS_OK,
+         "Replace Color commits%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  filter = 0;
+  CHECK (undo_depth (image) == depth + 1 &&
+         api->image_undo_info (engine, image, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Replace Color") == 0,
+         "Replace Color is one undo step named Replace Color (next: %s)",
+         undo.next_undo);
+
+  pixels = render_all (image, &w, &h);
+  CHECK (pixels && w == 8 && h == 8, "the Replace Color composite renders");
+  if (pixels)
+    {
+      bool exact = true;
+
+      for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+          {
+            const uint8_t *p = pixel_at (pixels, w, x, y);
+            const uint8_t *wanted;
+
+            if (y < 4 && x < 4)
+              wanted = (const uint8_t[]) { 0, 255, 255, 255 };
+            else if (y < 4)
+              wanted = (const uint8_t[]) { 0, 255, 0, 255 };
+            else if (x < 4)
+              wanted = (const uint8_t[]) { 0, 0, 255, 255 };
+            else
+              wanted = (const uint8_t[]) { 255, 255, 255, 255 };
+            if (memcmp (p, wanted, 4) != 0 && exact)
+              {
+                exact = false;
+                bad_x = x;
+                bad_y = y;
+                memcpy (bad, p, 4);
+              }
+          }
+      CHECK (exact, "the red block turns cyan and the other blocks stay exact "
+             "(first difference at %d,%d: %u %u %u %u)", bad_x, bad_y,
+             bad[0], bad[1], bad[2], bad[3]);
+    }
+  free (pixels);
+  pixels = NULL;
+
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth,
+         "one undo restores the Replace Color source");
+  pixels = render_all (image, &w, &h);
+  CHECK (pixels && memcmp (pixels, blocks, sizeof blocks) == 0,
+         "undo restores every exact source pixel");
+  free (pixels);
+  pixels = NULL;
+
+  /* A rectangle selection limits the change to itself. */
+  {
+    GlimsSelectOptions select = { .struct_size = sizeof select,
+                                  .operation = GLIMS_SELECT_REPLACE };
+
+    CHECK (api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                              (GlimsPoint[]) { { 0, 0 }, { 2, 2 } }, 2,
+                              &select) == GLIMS_STATUS_OK,
+           "the Replace Color selection fixture selects");
+  }
+  CHECK (api->filter_begin (engine, image, layer, "glims:replace-color", &filter, NULL) ==
+         GLIMS_STATUS_OK && filter != 0,
+         "the selection-limited session opens");
+  if (filter)
+    {
+      CHECK (replace_color_number (filter, "fuzziness", 40.0) == GLIMS_STATUS_OK &&
+             replace_color_sample (filter, 0, 1.0, 0.0, 0.0, false) == GLIMS_STATUS_OK &&
+             replace_color_number (filter, "hue", 180.0) == GLIMS_STATUS_OK &&
+             api->filter_commit (engine, filter, NULL) == GLIMS_STATUS_OK,
+             "the selection-limited Replace Color commits");
+      filter = 0;
+    }
+  pixels = render_all (image, &w, &h);
+  CHECK (pixels && pixel_at (pixels, w, 0, 0)[0] == 0 &&
+         pixel_at (pixels, w, 0, 0)[1] == 255 &&
+         pixel_at (pixels, w, 3, 3)[0] == 255 &&
+         pixel_at (pixels, w, 3, 3)[1] == 0,
+         "only the selected part of the red block changes");
+  free (pixels);
+  pixels = NULL;
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+  api->image_close (engine, image);
+  image = 0;
+
+  /* Parity: every block sampled at fuzziness 200 makes w = 1 everywhere,
+   * so the result equals gimp:hue-saturation's master range. */
+  CHECK (api->image_from_pixels (engine, 8, 8, blocks, sizeof blocks, &image, NULL) ==
+         GLIMS_STATUS_OK && image != 0 &&
+         api->image_from_pixels (engine, 8, 8, blocks, sizeof blocks, &twin, NULL) ==
+         GLIMS_STATUS_OK && twin != 0,
+         "the Replace Color parity fixtures exist");
+  if (! image || ! twin)
+    {
+      if (image) api->image_close (engine, image);
+      if (twin) api->image_close (engine, twin);
+      return;
+    }
+  layer = first_layer (image);
+  CHECK (api->filter_begin (engine, image, layer, "glims:replace-color", &filter, NULL) ==
+         GLIMS_STATUS_OK && filter != 0,
+         "the parity Replace Color session opens");
+  if (filter)
+    {
+      CHECK (replace_color_number (filter, "fuzziness", 200.0) == GLIMS_STATUS_OK &&
+             replace_color_sample (filter, 0, 1.0, 0.0, 0.0, false) == GLIMS_STATUS_OK &&
+             replace_color_sample (filter, 1, 0.0, 1.0, 0.0, false) == GLIMS_STATUS_OK &&
+             replace_color_sample (filter, 2, 0.0, 0.0, 1.0, false) == GLIMS_STATUS_OK &&
+             replace_color_sample (filter, 3, 1.0, 1.0, 1.0, false) == GLIMS_STATUS_OK &&
+             replace_color_number (filter, "hue", 90.0) == GLIMS_STATUS_OK &&
+             replace_color_number (filter, "saturation", 30.0) == GLIMS_STATUS_OK &&
+             replace_color_number (filter, "lightness", -20.0) == GLIMS_STATUS_OK &&
+             api->filter_commit (engine, filter, NULL) == GLIMS_STATUS_OK,
+             "the whole-image Replace Color commits");
+      filter = 0;
+    }
+  {
+    GlimsHueSaturationSettings hs = { .struct_size = sizeof hs, .overlap = 0 };
+    GlimsItemID oracle_layer = first_layer (twin);
+
+    hs.master.hue = 90.0 / 180.0;
+    hs.master.saturation = 30.0 / 100.0;
+    hs.master.lightness = -20.0 / 100.0;
+    CHECK (api->filter_begin (engine, twin, oracle_layer, "gimp:hue-saturation",
+                              &filter, NULL) == GLIMS_STATUS_OK && filter != 0 &&
+             api->filter_hue_saturation_set (engine, filter, &hs, &error) ==
+             GLIMS_STATUS_OK &&
+             api->filter_commit (engine, filter, NULL) == GLIMS_STATUS_OK,
+             "the gimp:hue-saturation master oracle commits%s%s",
+             error ? ": " : "", error ? error : "");
+    api->free_string (error);
+    error = NULL;
+    filter = 0;
+  }
+  pixels = render_all (image, &w, &h);
+  oracle = render_all (twin, &w, &h);
+  parity = pixels != NULL && oracle != NULL;
+  if (parity)
+    for (i = 0; i < w * h; i++)
+      {
+        for (j = 0; j < 3; j++)
+          if (abs (pixels[i * 4 + j] - oracle[i * 4 + j]) > 1)
+            parity = false;
+        if (pixels[i * 4 + 3] != oracle[i * 4 + 3])
+          parity = false;
+      }
+  CHECK (parity, "whole-image Replace Color matches the Hue-Saturation master oracle");
+  free (pixels);
+  free (oracle);
+  pixels = oracle = NULL;
+  api->image_close (engine, image);
+  api->image_close (engine, twin);
+  image = twin = 0;
+
+  /* Bad property values are refused and change nothing. */
+  CHECK (api->image_from_pixels (engine, 8, 8, blocks, sizeof blocks, &image, NULL) ==
+         GLIMS_STATUS_OK && image != 0,
+         "the Replace Color refusal fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  depth = undo_depth (image);
+  pixels = render_all (image, &w, &h);
+  CHECK (api->filter_begin (engine, image, layer, "glims:replace-color", &filter, NULL) ==
+         GLIMS_STATUS_OK && filter != 0,
+         "the refusal session opens");
+  if (filter)
+    {
+      GlimsFilterValue wrong_kind = { .kind = GLIMS_FILTER_VALUE_INTEGER, .integer = 40 };
+      GlimsFilterValue bad_color = { .kind = GLIMS_FILTER_VALUE_COLOR };
+
+      bad_color.color = (GlimsColor) { NAN, 0.0, 0.0, 1.0 };
+      CHECK (replace_color_number (filter, "fuzziness", 201.0) == GLIMS_STATUS_INVALID_ARGUMENT &&
+             replace_color_number (filter, "hue", 181.0) == GLIMS_STATUS_INVALID_ARGUMENT &&
+             replace_color_number (filter, "saturation", 101.0) == GLIMS_STATUS_INVALID_ARGUMENT &&
+             replace_color_number (filter, "lightness", -101.0) == GLIMS_STATUS_INVALID_ARGUMENT,
+             "out-of-range numbers are refused");
+      {
+        GlimsFilterValue value = { .kind = GLIMS_FILTER_VALUE_INTEGER, .integer = 9 };
+
+        CHECK (api->filter_set_property (engine, filter, "sample-count", &value) ==
+               GLIMS_STATUS_INVALID_ARGUMENT,
+               "sample-count 9 is refused");
+      }
+      CHECK (api->filter_set_property (engine, filter, "sample-0", &bad_color) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a non-finite color is refused");
+      CHECK (api->filter_set_property (engine, filter, "fuzziness", &wrong_kind) ==
+             GLIMS_STATUS_INVALID_ARGUMENT,
+             "a mismatched value kind is refused");
+      CHECK (api->filter_set_property (engine, filter, "sample-8", &bad_color) ==
+             GLIMS_STATUS_NOT_FOUND,
+             "an unknown sample property is NOT_FOUND");
+      CHECK (api->filter_abort (engine, filter) == GLIMS_STATUS_OK,
+             "the refusal session aborts");
+      filter = 0;
+    }
+  {
+    uint8_t *after = render_all (image, &w, &h);
+
+    CHECK (after && pixels && memcmp (after, pixels, (size_t) w * h * 4) == 0 &&
+           undo_depth (image) == depth,
+           "every refused value leaves the pixels and history unchanged");
+    free (after);
+  }
+  free (pixels);
+  api->image_close (engine, image);
+}
+
+/* ---- Apply Image and Calculations (slots 261-264) ------------------ */
+
+static GlimsChannelRef
+apply_ref (GlimsImageID image, GlimsItemID layer, uint32_t channel, GlimsItemID item)
+{
+  return (GlimsChannelRef) { .struct_size = sizeof (GlimsChannelRef),
+                             .image = image, .layer = layer,
+                             .channel = channel, .item = item, .invert = 0 };
+}
+
+static void
+fill_solid (uint8_t *pixels, int32_t width, int32_t height, const uint8_t color[4])
+{
+  for (int32_t i = 0; i < width * height; i++)
+    memcpy (pixels + (size_t) i * 4, color, 4);
+}
+
+static bool
+solid_image (const uint8_t color[4], GlimsImageID *out)
+{
+  uint8_t pixels[8 * 8 * 4];
+
+  fill_solid (pixels, 8, 8, color);
+  return api->image_from_pixels (engine, 8, 8, pixels, sizeof pixels, out, NULL) ==
+         GLIMS_STATUS_OK && *out != 0;
+}
+
+/* A fresh 8x8 pair: the target holds mid-blue, the source warm red. */
+static bool
+fresh_pair (GlimsImageID *target, GlimsImageID *source, GlimsItemID *layer)
+{
+  if (*target) api->image_close (engine, *target);
+  if (*source) api->image_close (engine, *source);
+  *target = *source = 0;
+  if (! solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, target) ||
+      ! solid_image ((const uint8_t[]) { 200, 100, 50, 255 }, source))
+    return false;
+  *layer = first_layer (*target);
+  return *layer != 0;
+}
+
+/* Left half white, right half black: an exact two-zone mask. */
+static bool
+half_mask_image (GlimsImageID *mask)
+{
+  uint8_t pixels[8 * 8 * 4];
+
+  if (*mask) api->image_close (engine, *mask);
+  *mask = 0;
+  for (int y = 0; y < 8; y++)
+    for (int x = 0; x < 8; x++)
+      {
+        uint8_t *p = pixels + ((size_t) y * 8 + x) * 4;
+        uint8_t v = x < 4 ? 255 : 0;
+        p[0] = p[1] = p[2] = v;
+        p[3] = 255;
+      }
+  return api->image_from_pixels (engine, 8, 8, pixels, sizeof pixels, mask, NULL) ==
+         GLIMS_STATUS_OK && *mask != 0;
+}
+
+/* The exact expected average of the mid-blue target and the warm source:
+ * (64 + 200)/2 = 132, (128 + 100)/2 = 114, (192 + 50)/2 = 121. */
+static void
+test_apply_image (void)
+{
+  GlimsImageID target = 0, source = 0, mask = 0, small = 0, group = 0, channel = 0;
+  GlimsItemID layer = 0;
+  GlimsApplyImageSettings settings = { .struct_size = sizeof settings };
+  GlimsUndoInfo undo;
+  uint8_t pixel[4];
+  uint8_t preview[4 * 4 * 4];
+  int32_t depth, w = 0, h = 0, before;
+  char *error = NULL;
+
+  if ((size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, image_apply_image) + sizeof api->image_apply_image ||
+      ! api->image_apply_image ||
+      (size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, image_apply_image_preview) +
+        sizeof api->image_apply_image_preview ||
+      ! api->image_apply_image_preview)
+    {
+      CHECK (false, "the adapter exports slots 261/262 image_apply_image(_preview)");
+      return;
+    }
+
+  settings.source = apply_ref (0, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 0.5;
+  settings.scale = 1.0;
+  settings.offset = 0.0;
+
+  /* Normal at half opacity, then undo and redo. */
+  CHECK (fresh_pair (&target, &source, &layer), "the Blend With Image fixture pair exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  depth = undo_depth (target);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_OK, "Blend With Image runs%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (target) == depth + 1 &&
+         api->image_undo_info (engine, target, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Blend With Image") == 0,
+         "one undo step is named Blend With Image (next: %s)", undo.next_undo);
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 132 && pixel[1] == 114 && pixel[2] == 121 && pixel[3] == 255,
+         "Normal 50%% averages the colors (%d,%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2], pixel[3]);
+  CHECK (api->image_undo (engine, target) == GLIMS_STATUS_OK,
+         "undo succeeds");
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 64 && pixel[1] == 128 && pixel[2] == 192 && pixel[3] == 255,
+         "undo restores the exact bytes");
+  CHECK (api->image_redo (engine, target) == GLIMS_STATUS_OK,
+         "redo restores the blend");
+
+  /* Every mode, one fresh target each so the expected bytes stay exact. */
+  {
+    struct { uint32_t mode; double opacity, scale, offset; uint8_t r, g, b; } cases[] = {
+      { GLIMS_BLEND_MULTIPLY, 1.0, 1.0, 0.0, 50, 50, 38 },
+      { GLIMS_BLEND_SCREEN, 1.0, 1.0, 0.0, 214, 178, 204 },
+      { GLIMS_BLEND_DIFFERENCE, 1.0, 1.0, 0.0, 136, 28, 142 },
+      { GLIMS_BLEND_SUBTRACT, 1.0, 1.0, 0.0, 0, 28, 142 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+      {
+        CHECK (fresh_pair (&target, &source, &layer), "a fresh mode fixture exists");
+        settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+        settings.mode = cases[i].mode;
+        settings.opacity = cases[i].opacity;
+        settings.scale = cases[i].scale;
+        settings.offset = cases[i].offset;
+        CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+               GLIMS_STATUS_OK, "mode %u applies", cases[i].mode);
+        render_pixel (target, 0, 0, pixel);
+        CHECK (pixel[0] == cases[i].r && pixel[1] == cases[i].g &&
+               pixel[2] == cases[i].b && pixel[3] == 255,
+               "mode %u blends exactly (%d,%d,%d)",
+               cases[i].mode, pixel[0], pixel[1], pixel[2]);
+      }
+  }
+
+  /* Add with scale 2 and offset 0.5 saturates red and lands within one
+   * 8-bit step of 241.5 and 248.5 on green and blue; the tolerance is the
+   * rounding boundary, not a loose check. */
+  CHECK (fresh_pair (&target, &source, &layer), "the Add fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mode = GLIMS_BLEND_ADD;
+  settings.opacity = 1.0;
+  settings.scale = 2.0;
+  settings.offset = 0.5;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK, "Add applies");
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 255 && pixel[1] >= 241 && pixel[1] <= 242 &&
+         pixel[2] >= 248 && pixel[2] <= 249,
+         "Add divides by scale, adds offset and clamps (%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2]);
+
+  /* Source Invert flips the source color before Normal blends it. */
+  CHECK (fresh_pair (&target, &source, &layer), "the Invert fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.source.invert = 1;
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 1.0;
+  settings.scale = 1.0;
+  settings.offset = 0.0;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK, "an inverted source applies");
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 55 && pixel[1] == 155 && pixel[2] == 205,
+         "source Invert blends 1 - cs (%d,%d,%d)", pixel[0], pixel[1], pixel[2]);
+
+  /* An exact two-zone mask limits the blend to the left half. */
+  CHECK (fresh_pair (&target, &source, &layer) && half_mask_image (&mask),
+         "the mask fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.source.invert = 0;
+  settings.mask = apply_ref (mask, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK, "a mask applies");
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 200 && pixel[1] == 100 && pixel[2] == 50,
+         "the masked half takes the source (%d,%d,%d)", pixel[0], pixel[1], pixel[2]);
+  render_pixel (target, 7, 0, pixel);
+  CHECK (pixel[0] == 64 && pixel[1] == 128 && pixel[2] == 192,
+         "the unmasked half stays untouched (%d,%d,%d)", pixel[0], pixel[1], pixel[2]);
+
+  /* A selection rectangle limits the edit the same way. */
+  CHECK (fresh_pair (&target, &source, &layer), "the selection fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  CHECK (api->select_shape (engine, target, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 4, 8 } }, 2,
+                            &(GlimsSelectOptions) { .struct_size = sizeof (GlimsSelectOptions),
+                                                    .operation = GLIMS_SELECT_REPLACE,
+                                                    .antialias = false }) == GLIMS_STATUS_OK,
+         "the selection rectangle exists");
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK, "the selection-limited apply succeeds");
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 200 && pixel[1] == 100 && pixel[2] == 50,
+         "inside the selection takes the source");
+  render_pixel (target, 7, 0, pixel);
+  CHECK (pixel[0] == 64 && pixel[1] == 128 && pixel[2] == 192,
+         "outside the selection is unchanged (%d,%d,%d)", pixel[0], pixel[1], pixel[2]);
+
+  /* A saved channel as the target: the channel is read back through the
+   * preview slot with itself as the source. */
+  CHECK (fresh_pair (&target, &source, &layer), "the channel fixture exists");
+  api->select_command (engine, target, GLIMS_SELECT_NONE, 0, NULL);
+  CHECK (api->select_shape (engine, target, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { 0, 0 }, { 4, 8 } }, 2,
+                            &(GlimsSelectOptions) { .struct_size = sizeof (GlimsSelectOptions),
+                                                    .operation = GLIMS_SELECT_REPLACE,
+                                                    .antialias = false }) == GLIMS_STATUS_OK &&
+         api->channel_from_selection (engine, target, "Saved", &channel, NULL) ==
+         GLIMS_STATUS_OK && channel != 0, "the saved channel exists");
+  api->select_command (engine, target, GLIMS_SELECT_NONE, 0, NULL);
+  before = undo_depth (target);
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 1.0;
+  CHECK (api->image_apply_image (engine, target, channel, &settings, &error) ==
+         GLIMS_STATUS_OK, "Blend With Image writes a saved channel%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (target) == before + 1,
+         "the channel write is one undo step");
+  {
+    GlimsApplyImageSettings readback = { .struct_size = sizeof readback };
+    uint8_t bytes[8 * 8 * 4];
+
+    readback.source = apply_ref (target, 0, GLIMS_CHANNEL_SAVED, channel);
+    readback.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+    readback.mode = GLIMS_BLEND_NORMAL;
+    readback.opacity = 1.0;
+    readback.scale = 1.0;
+    CHECK (api->image_apply_image_preview (engine, target, channel, &readback,
+                                           8, bytes, sizeof bytes, &w, &h, &error) ==
+           GLIMS_STATUS_OK && w == 8 && h == 8,
+           "the channel preview reports its size%s%s",
+           error ? ": " : "", error ? error : "");
+    api->free_string (error); error = NULL;
+    /* The channel stores the luma of (200, 100, 50): 124. */
+    CHECK (abs (bytes[0] - 124) <= 1 && bytes[1] == bytes[0] && bytes[2] == bytes[0] &&
+           bytes[3] == 255,
+           "the channel holds the source luma everywhere (%d,%d,%d,%d)",
+           bytes[0], bytes[1], bytes[2], bytes[3]);
+    CHECK (api->image_undo (engine, target) == GLIMS_STATUS_OK,
+           "undo restores the saved channel");
+    CHECK (api->image_apply_image_preview (engine, target, channel, &readback,
+                                           8, bytes, sizeof bytes, &w, &h, NULL) ==
+           GLIMS_STATUS_OK,
+           "the channel previews after undo");
+    CHECK (bytes[0] == 255 && bytes[7 * 4] == 0,
+           "undo restores the selection copy (%d outside, %d inside)",
+           bytes[7 * 4], bytes[0]);
+  }
+
+  /* Identity adds no undo step. */
+  CHECK (fresh_pair (&target, &source, &layer), "the identity fixture exists");
+  settings.source = apply_ref (target, layer, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 1.0;
+  before = undo_depth (target);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK && undo_depth (target) == before,
+         "an identical result adds no undo step");
+  render_pixel (target, 0, 0, pixel);
+  CHECK (pixel[0] == 64 && pixel[1] == 128 && pixel[2] == 192,
+         "the identity leaves every pixel alone");
+
+  /* A blend smaller than half an 8-bit step stores the same bytes, so it
+   * adds no undo step. */
+  CHECK (fresh_pair (&target, &source, &layer), "the sub-step fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 0.001;
+  before = undo_depth (target);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK && undo_depth (target) == before,
+         "a blend below half a step adds no undo step (%d -> %d)",
+         before, undo_depth (target));
+  settings.opacity = 1.0;
+
+  /* A target narrower than the canvas: the layer moves two pixels right,
+   * and every row must still read the source from its own canvas row. */
+  CHECK (fresh_pair (&target, &source, &layer) && half_mask_image (&mask),
+         "the offset-target fixtures exist");
+  CHECK (api->layer_move (engine, target, layer, 2, 0) == GLIMS_STATUS_OK,
+         "the target layer moves two pixels right");
+  settings.source = apply_ref (mask, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, NULL) ==
+         GLIMS_STATUS_OK, "Blend With Image writes an offset layer");
+  render_pixel (target, 3, 5, pixel);
+  CHECK (pixel[0] == 255 && pixel[1] == 255 && pixel[2] == 255,
+         "row 5 left of the middle takes the source's white (%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2]);
+  render_pixel (target, 5, 5, pixel);
+  CHECK (pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0,
+         "row 5 right of the middle takes the source's black (%d,%d,%d)",
+         pixel[0], pixel[1], pixel[2]);
+  /* The preview of the offset layer reads the same canvas window; the
+   * layer's last two columns lie off the canvas and stay transparent. */
+  memset (preview, 0, sizeof preview);
+  CHECK (api->image_apply_image_preview (engine, target, layer, &settings, 4,
+                                         preview, sizeof preview, &w, &h, NULL) ==
+         GLIMS_STATUS_OK && w == 4 && h == 4 &&
+         preview[0] == 255 && preview[3] == 255 &&
+         preview[4] == 0 && preview[7] == 255 && preview[15] == 0,
+         "the offset preview shows white, black, then the off-canvas margin "
+         "(%d/%d, %d/%d, alpha %d)", preview[0], preview[3], preview[4],
+         preview[7], preview[15]);
+
+  /* Size mismatch. */
+  CHECK (fresh_pair (&target, &source, &layer) && solid_image ((const uint8_t[]) { 1, 2, 3, 255 }, &small),
+         "the size-mismatch fixtures exist");
+  {
+    uint8_t small_pixels[4 * 8 * 4];
+    fill_solid (small_pixels, 4, 8, (const uint8_t[]) { 1, 2, 3, 255 });
+    api->image_close (engine, small);
+    small = 0;
+    CHECK (api->image_from_pixels (engine, 4, 8, small_pixels, sizeof small_pixels,
+                                    &small, NULL) == GLIMS_STATUS_OK,
+           "the smaller source exists");
+  }
+  settings.source = apply_ref (small, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  before = undo_depth (target);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_FAILED && error &&
+         strcmp (error, "Blend With Image needs images of the same pixel size.") == 0,
+         "a size mismatch refuses with its message (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (target) == before, "the mismatch changes nothing");
+  api->image_close (engine, small);
+  small = 0;
+
+  /* Indexed documents refuse. */
+  CHECK (fresh_pair (&target, &source, &layer), "the indexed fixture exists");
+  {
+    GlimsIndexedSettings indexed = { .struct_size = sizeof indexed,
+                                     .palette = GLIMS_INDEXED_PALETTE_MONO,
+                                     .max_colors = 2,
+                                     .dither = GLIMS_INDEXED_DITHER_NONE,
+                                     .preservation = GLIMS_INDEXED_PRESERVE_EDITABLE };
+    CHECK (api->image_convert_indexed (engine, target, &indexed, NULL, 0, NULL) ==
+           GLIMS_STATUS_OK, "the target converts to indexed");
+  }
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  before = undo_depth (target);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_UNSUPPORTED,
+         "an indexed target refuses (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (target) == before, "the indexed refusal changes nothing");
+
+  /* A group target refuses. */
+  CHECK (fresh_pair (&target, &source, &layer) &&
+         api->create_group (engine, target, 0, 0, "Block", &group, NULL) ==
+         GLIMS_STATUS_OK && group != 0, "the group target exists");
+  /* fresh_pair closed the previous source; refer to the new one so the
+   * refusal comes from the group target, not a stale handle. */
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  before = undo_depth (target);
+  CHECK (api->image_apply_image (engine, target, group, &settings, &error) ==
+         GLIMS_STATUS_UNSUPPORTED,
+         "a group target refuses (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (target) == before, "the group refusal changes nothing");
+
+  /* Malformed settings refuse without touching anything. */
+  CHECK (fresh_pair (&target, &source, &layer), "the malformed-settings fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  before = undo_depth (target);
+  settings.mode = 9999;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "an unknown mode is refused");
+  api->free_string (error); error = NULL;
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 0.0;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "opacity 0 is refused");
+  api->free_string (error); error = NULL;
+  settings.opacity = 1.0;
+  settings.scale = 3.0;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "scale 3 is refused");
+  api->free_string (error); error = NULL;
+  settings.scale = 1.0;
+  settings.offset = -2.0;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "offset -2 is refused");
+  api->free_string (error); error = NULL;
+  settings.offset = NAN;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "NaN offset is refused");
+  api->free_string (error); error = NULL;
+  settings.offset = 0.0;
+  settings.source.channel = 99;
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "an unknown channel kind is refused");
+  api->free_string (error); error = NULL;
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_NONE, 0);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "NONE as a source is refused");
+  api->free_string (error); error = NULL;
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.struct_size = offsetof (GlimsApplyImageSettings, source);
+  CHECK (api->image_apply_image (engine, target, layer, &settings, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "a short settings struct is refused");
+  api->free_string (error); error = NULL;
+  settings.struct_size = sizeof settings;
+  CHECK (undo_depth (target) == before, "every malformed request changes nothing");
+
+  /* The preview scales, queries its size and changes no history. */
+  CHECK (fresh_pair (&target, &source, &layer), "the preview fixture exists");
+  settings.source = apply_ref (source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 1.0;
+  before = undo_depth (target);
+  CHECK (api->image_apply_image_preview (engine, target, layer, &settings, 4,
+                                         NULL, 0, &w, &h, &error) ==
+         GLIMS_STATUS_OK && w == 4 && h == 4,
+         "a NULL buffer queries the reduced size (%dx%d)%s%s",
+         w, h, error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  memset (preview, 0, sizeof preview);
+  CHECK (api->image_apply_image_preview (engine, target, layer, &settings, 4,
+                                         preview, sizeof preview, &w, &h, &error) ==
+         GLIMS_STATUS_OK && w == 4 && h == 4,
+         "the reduced preview renders%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  {
+    int wrong = -1;
+    for (int k = 0; k < 16 && wrong < 0; k++)
+      if (preview[k * 4] != 200 || preview[k * 4 + 1] != 100 ||
+          preview[k * 4 + 2] != 50 || preview[k * 4 + 3] != 255)
+        wrong = k;
+    CHECK (wrong < 0, "the preview shows the blended source (pixel %d)", wrong);
+  }
+  CHECK (undo_depth (target) == before, "the preview changes no history");
+  CHECK (api->image_apply_image_preview (engine, target, layer, &settings, 0,
+                                         preview, sizeof preview, &w, &h, NULL) ==
+         GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_apply_image_preview (engine, target, layer, &settings, 1025,
+                                         preview, sizeof preview, &w, &h, NULL) ==
+         GLIMS_STATUS_INVALID_ARGUMENT,
+         "a preview size outside 1...1024 is refused");
+  CHECK (api->image_apply_image_preview (engine, target, layer, &settings, 4,
+                                         preview, 15, &w, &h, NULL) ==
+         GLIMS_STATUS_INVALID_ARGUMENT,
+         "a short preview buffer is refused");
+
+  /* A 16-megapixel pair previews within the memory budget: the preview
+   * holds one canvas snapshot at a time and no target-size copies. */
+  {
+    GlimsImageID big_target = 0, big_source = 0;
+
+    CHECK (api->image_new_filled (engine, 4096, 4096, GLIMS_NEW_IMAGE_WHITE, NULL,
+                                  &big_target, NULL) == GLIMS_STATUS_OK &&
+           api->image_new_filled (engine, 4096, 4096, GLIMS_NEW_IMAGE_WHITE, NULL,
+                                  &big_source, NULL) == GLIMS_STATUS_OK,
+           "the 16-megapixel pair exists");
+    settings.source = apply_ref (big_source, 0, GLIMS_CHANNEL_COMPOSITE, 0);
+    settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+    CHECK (api->image_apply_image_preview (engine, big_target, first_layer (big_target),
+                                           &settings, 4, preview, sizeof preview,
+                                           &w, &h, &error) == GLIMS_STATUS_OK &&
+           preview[0] == 255,
+           "a 16-megapixel image previews%s%s", error ? ": " : "", error ? error : "");
+    api->free_string (error); error = NULL;
+    api->image_close (engine, big_target);
+    api->image_close (engine, big_source);
+  }
+
+  api->image_close (engine, target); target = 0;
+  api->image_close (engine, source); source = 0;
+  api->image_close (engine, mask); mask = 0;
+}
+
+/* Two single channels blended into a new channel, a new selection or a
+ * new grayscale image, with the refusals and both previews. */
+static void
+test_calculations (void)
+{
+  GlimsImageID a = 0, b = 0, small = 0, result = 0;
+  GlimsItemID layer = 0, channel = 0;
+  GlimsCalculationsSettings settings = { .struct_size = sizeof settings };
+  GlimsApplyImageSettings readback = { .struct_size = sizeof readback };
+  GlimsChannelInfo channels[4];
+  GlimsImageInfo info;
+  GlimsUndoInfo undo;
+  GlimsRect bounds;
+  bool empty = true;
+  uint8_t pixel[4];
+  uint8_t preview[4 * 4];
+  int32_t count = 0, depth, w = 0, h = 0, before;
+  char *error = NULL;
+
+  if ((size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, image_calculations) + sizeof api->image_calculations ||
+      ! api->image_calculations ||
+      (size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, image_calculations_preview) +
+        sizeof api->image_calculations_preview ||
+      ! api->image_calculations_preview)
+    {
+      CHECK (false, "the adapter exports slots 263/264 image_calculations(_preview)");
+      return;
+    }
+
+  settings.first = apply_ref (0, 0, GLIMS_CHANNEL_RED, 0);
+  settings.second = apply_ref (0, 0, GLIMS_CHANNEL_GREEN, 0);
+  settings.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+  settings.mode = GLIMS_BLEND_NORMAL;
+  settings.opacity = 1.0;
+  settings.scale = 1.0;
+  settings.offset = 0.0;
+  settings.destination = GLIMS_CALCULATIONS_NEW_CHANNEL;
+  settings.channel_name = "Calc";
+
+  /* NEW_CHANNEL: the channel holds the second input's green plane. */
+  CHECK (solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, &a) &&
+         solid_image ((const uint8_t[]) { 200, 100, 50, 255 }, &b),
+         "the Blend Channels fixtures exist");
+  layer = first_layer (a);
+  settings.first = apply_ref (a, 0, GLIMS_CHANNEL_RED, 0);
+  settings.second = apply_ref (b, 0, GLIMS_CHANNEL_GREEN, 0);
+  settings.destination_image = a;
+  depth = undo_depth (a);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_OK && channel != 0 && result == 0,
+         "NEW_CHANNEL succeeds%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (a) == depth + 1 &&
+         api->image_undo_info (engine, a, &undo) == GLIMS_STATUS_OK &&
+         strcmp (undo.next_undo, "Blend Channels") == 0,
+         "one undo step is named Blend Channels (next: %s)", undo.next_undo);
+  {
+    uint8_t gray[8 * 8 * 4];
+
+    readback.source = apply_ref (a, 0, GLIMS_CHANNEL_SAVED, channel);
+    readback.mask = apply_ref (0, 0, GLIMS_CHANNEL_NONE, 0);
+    readback.mode = GLIMS_BLEND_NORMAL;
+    readback.opacity = 1.0;
+    readback.scale = 1.0;
+    CHECK (api->image_apply_image_preview (engine, a, layer, &readback, 8,
+                                           gray, sizeof gray, &w, &h, &error) ==
+           GLIMS_STATUS_OK && w == 8 && h == 8,
+           "the new channel previews%s%s",
+           error ? ": " : "", error ? error : "");
+    api->free_string (error); error = NULL;
+    CHECK (gray[0] == 100 && gray[1] == 100 && gray[2] == 100 && gray[3] == 255,
+           "the channel holds the source green value (%d,%d,%d,%d)",
+           gray[0], gray[1], gray[2], gray[3]);
+  }
+  CHECK (api->image_channels (engine, a, channels, 4, &count) == GLIMS_STATUS_OK &&
+         count == 1, "the image lists the new channel (%d)", count);
+  CHECK (api->image_undo (engine, a) == GLIMS_STATUS_OK &&
+         api->image_channels (engine, a, channels, 4, &count) == GLIMS_STATUS_OK &&
+         count == 0, "undo removes the channel");
+  CHECK (api->image_redo (engine, a) == GLIMS_STATUS_OK &&
+         api->image_channels (engine, a, channels, 4, &count) == GLIMS_STATUS_OK &&
+         count == 1, "redo restores the channel");
+  api->image_close (engine, a); a = 0;
+  api->image_close (engine, b); b = 0;
+
+  /* NEW_SELECTION: the whole canvas becomes selected. */
+  CHECK (solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, &a) &&
+         solid_image ((const uint8_t[]) { 200, 100, 50, 255 }, &b),
+         "the NEW_SELECTION fixtures exist");
+  settings.first = apply_ref (a, 0, GLIMS_CHANNEL_RED, 0);
+  settings.second = apply_ref (b, 0, GLIMS_CHANNEL_GREEN, 0);
+  settings.destination = GLIMS_CALCULATIONS_NEW_SELECTION;
+  settings.destination_image = a;
+  depth = undo_depth (a);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_OK && result == 0 && channel == 0,
+         "NEW_SELECTION succeeds%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (a) == depth + 1,
+         "NEW_SELECTION is one undo step");
+  CHECK (api->selection_bounds (engine, a, &empty, &bounds) == GLIMS_STATUS_OK &&
+         ! empty && rect_equals (bounds, 0, 0, 8, 8),
+         "the selection covers the whole canvas (%d,%d %dx%d)",
+         bounds.x, bounds.y, bounds.width, bounds.height);
+  depth = undo_depth (a);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, NULL) ==
+         GLIMS_STATUS_OK && undo_depth (a) == depth,
+         "the same NEW_SELECTION again adds no undo step (%d -> %d)",
+         depth, undo_depth (a));
+  CHECK (api->image_undo (engine, a) == GLIMS_STATUS_OK &&
+         api->selection_bounds (engine, a, &empty, &bounds) == GLIMS_STATUS_OK && empty,
+         "undo empties the selection");
+  CHECK (api->image_set_quick_mask (engine, a, true, NULL) == GLIMS_STATUS_OK,
+         "Quick Mask turns on");
+  depth = undo_depth (a);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_BUSY && undo_depth (a) == depth,
+         "NEW_SELECTION refuses while Quick Mask is on (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (api->image_set_quick_mask (engine, a, false, NULL) == GLIMS_STATUS_OK,
+         "Quick Mask turns off");
+  api->image_close (engine, a); a = 0;
+  api->image_close (engine, b); b = 0;
+
+  /* NEW_IMAGE: a clean grayscale document with the result. */
+  CHECK (solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, &a) &&
+         solid_image ((const uint8_t[]) { 200, 100, 50, 255 }, &b),
+         "the NEW_IMAGE fixtures exist");
+  settings.first = apply_ref (a, 0, GLIMS_CHANNEL_GRAY, 0);
+  settings.second = apply_ref (b, 0, GLIMS_CHANNEL_GRAY, 0);
+  settings.destination = GLIMS_CALCULATIONS_NEW_IMAGE;
+  settings.destination_image = 0;
+  settings.channel_name = NULL;
+  /* NEW_IMAGE edits no open image but still waits for a running stroke. */
+  {
+    GlimsImageID       busy_image = 0;
+    GlimsBrushSettings brush = brush_for (GLIMS_PAINT_PENCIL, 8);
+    GlimsStrokePoint   start = { 4.0, 4.0, 1.0, 0.0, 0.0, 0 };
+    GlimsStrokeID      stroke = 0;
+
+    CHECK (api->image_new_filled (engine, 16, 16, GLIMS_NEW_IMAGE_WHITE, NULL,
+                                  &busy_image, NULL) == GLIMS_STATUS_OK &&
+           api->stroke_begin (engine, busy_image, first_layer (busy_image), &brush,
+                              &start, &stroke, NULL) == GLIMS_STATUS_OK,
+           "a stroke runs on another image");
+    CHECK (api->image_calculations (engine, &settings, &result, &channel, NULL) ==
+           GLIMS_STATUS_BUSY && result == 0,
+           "NEW_IMAGE refuses while a stroke runs");
+    if (result)
+      {
+        api->image_close (engine, result);
+        result = 0;
+      }
+    if (stroke)
+      api->stroke_end (engine, stroke);
+    if (busy_image)
+      api->image_close (engine, busy_image);
+  }
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_OK && result != 0 && channel == 0,
+         "NEW_IMAGE succeeds%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  if (result)
+    {
+      CHECK (layer_count (result) == 1 && undo_depth (result) == 0 &&
+             api->image_info (engine, result, &info) == GLIMS_STATUS_OK &&
+             ! info.dirty,
+             "the new image has one layer, no history and no dirty mark");
+      render_pixel (result, 0, 0, pixel);
+      /* Luma of (200, 100, 50) is 124.2/255, so the byte is 124. */
+      CHECK (pixel[0] == 124 && pixel[1] == 124 && pixel[2] == 124 && pixel[3] == 255,
+             "the new image holds the second input's luma (%d,%d,%d,%d)",
+             pixel[0], pixel[1], pixel[2], pixel[3]);
+      api->image_close (engine, result);
+      result = 0;
+    }
+  /* The command inverts the first input too: Multiply of (1 - 116.16/255)
+   * and 124.2/255 stores 68 (57 without the Invert). */
+  settings.mode = GLIMS_BLEND_MULTIPLY;
+  settings.first.invert = 1;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, NULL) ==
+         GLIMS_STATUS_OK && result != 0,
+         "NEW_IMAGE runs with an inverted first input");
+  if (result)
+    {
+      render_pixel (result, 0, 0, pixel);
+      CHECK (abs (pixel[0] - 68) <= 1,
+             "the command multiplies by 1 - the first input (%d)", pixel[0]);
+      api->image_close (engine, result);
+      result = 0;
+    }
+  settings.first.invert = 0;
+  settings.mode = GLIMS_BLEND_NORMAL;
+  api->image_close (engine, a); a = 0;
+  api->image_close (engine, b); b = 0;
+
+  /* Size mismatch. */
+  CHECK (solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, &a) &&
+         solid_image ((const uint8_t[]) { 1, 2, 3, 255 }, &small),
+         "the size-mismatch fixtures exist");
+  {
+    uint8_t small_pixels[4 * 8 * 4];
+    api->image_close (engine, small);
+    small = 0;
+    fill_solid (small_pixels, 4, 8, (const uint8_t[]) { 1, 2, 3, 255 });
+    CHECK (api->image_from_pixels (engine, 4, 8, small_pixels, sizeof small_pixels,
+                                    &small, NULL) == GLIMS_STATUS_OK,
+           "the smaller source exists");
+  }
+  settings.first = apply_ref (a, 0, GLIMS_CHANNEL_RED, 0);
+  settings.second = apply_ref (small, 0, GLIMS_CHANNEL_GREEN, 0);
+  settings.destination = GLIMS_CALCULATIONS_NEW_SELECTION;
+  settings.destination_image = a;
+  before = undo_depth (a);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_FAILED && error &&
+         strcmp (error, "Blend Channels needs images of the same pixel size.") == 0,
+         "a size mismatch refuses with its message (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (result == 0 && channel == 0 && undo_depth (a) == before,
+         "the mismatch changes nothing");
+  api->image_close (engine, small); small = 0;
+  api->image_close (engine, a); a = 0;
+
+  /* Indexed source refuses. */
+  CHECK (solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, &a) &&
+         solid_image ((const uint8_t[]) { 200, 100, 50, 255 }, &b),
+         "the indexed Blend Channels fixture exists");
+  {
+    GlimsIndexedSettings indexed = { .struct_size = sizeof indexed,
+                                     .palette = GLIMS_INDEXED_PALETTE_MONO,
+                                     .max_colors = 2,
+                                     .dither = GLIMS_INDEXED_DITHER_NONE,
+                                     .preservation = GLIMS_INDEXED_PRESERVE_EDITABLE };
+    CHECK (api->image_convert_indexed (engine, a, &indexed, NULL, 0, NULL) ==
+           GLIMS_STATUS_OK, "the first input converts to indexed");
+  }
+  settings.first = apply_ref (a, 0, GLIMS_CHANNEL_RED, 0);
+  settings.second = apply_ref (b, 0, GLIMS_CHANNEL_GREEN, 0);
+  settings.destination = GLIMS_CALCULATIONS_NEW_CHANNEL;
+  settings.destination_image = b;
+  settings.channel_name = "Calc";
+  before = undo_depth (b);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_UNSUPPORTED,
+         "an indexed input refuses (%s)", error ? error : "");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (b) == before, "the indexed refusal changes nothing");
+  api->image_close (engine, a); a = 0;
+  api->image_close (engine, b); b = 0;
+
+  /* Malformed settings. */
+  CHECK (solid_image ((const uint8_t[]) { 64, 128, 192, 255 }, &a) &&
+         solid_image ((const uint8_t[]) { 200, 100, 50, 255 }, &b),
+         "the malformed Blend Channels fixture exists");
+  settings.first = apply_ref (a, 0, GLIMS_CHANNEL_RED, 0);
+  settings.second = apply_ref (b, 0, GLIMS_CHANNEL_GREEN, 0);
+  settings.destination = GLIMS_CALCULATIONS_NEW_SELECTION;
+  settings.destination_image = a;
+  before = undo_depth (a);
+  settings.first.channel = GLIMS_CHANNEL_COMPOSITE;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "COMPOSITE as an input is refused");
+  api->free_string (error); error = NULL;
+  settings.first.channel = GLIMS_CHANNEL_RED;
+  settings.second.channel = GLIMS_CHANNEL_NONE;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "NONE as an input is refused");
+  api->free_string (error); error = NULL;
+  settings.second.channel = GLIMS_CHANNEL_GREEN;
+  settings.destination = 99;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "an unknown destination is refused");
+  api->free_string (error); error = NULL;
+  settings.destination = GLIMS_CALCULATIONS_NEW_SELECTION;
+  settings.opacity = 0.0;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "opacity 0 is refused");
+  api->free_string (error); error = NULL;
+  settings.opacity = 1.0;
+  settings.scale = 2.5;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "scale 2.5 is refused");
+  api->free_string (error); error = NULL;
+  settings.scale = 1.0;
+  settings.offset = INFINITY;
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "an infinite offset is refused");
+  api->free_string (error); error = NULL;
+  settings.offset = 0.0;
+  settings.struct_size = offsetof (GlimsCalculationsSettings, first);
+  CHECK (api->image_calculations (engine, &settings, &result, &channel, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT, "a short settings struct is refused");
+  api->free_string (error); error = NULL;
+  settings.struct_size = sizeof settings;
+  CHECK (result == 0 && channel == 0 && undo_depth (a) == before,
+         "every malformed request changes nothing");
+
+  /* The preview scales, queries its size and ignores the destination. */
+  CHECK (api->image_calculations_preview (engine, &settings, 4, NULL, 0,
+                                          &w, &h, &error) ==
+         GLIMS_STATUS_OK && w == 4 && h == 4,
+         "a NULL buffer queries the reduced size (%dx%d)%s%s",
+         w, h, error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  memset (preview, 0, sizeof preview);
+  CHECK (api->image_calculations_preview (engine, &settings, 4, preview,
+                                          sizeof preview, &w, &h, &error) ==
+         GLIMS_STATUS_OK && w == 4 && h == 4,
+         "the reduced Blend Channels preview renders%s%s",
+         error ? ": " : "", error ? error : "");
+  api->free_string (error); error = NULL;
+  {
+    int wrong = -1;
+    for (int k = 0; k < 16 && wrong < 0; k++)
+      if (preview[k] != 100)
+        wrong = k;
+    CHECK (wrong < 0, "the preview shows the second input's green (byte %d)", wrong);
+  }
+  /* Invert on the first input: Multiply of (1 - 64/255) and 100/255 is 75. */
+  settings.mode = GLIMS_BLEND_MULTIPLY;
+  settings.first.invert = 1;
+  CHECK (api->image_calculations_preview (engine, &settings, 4, preview,
+                                          sizeof preview, &w, &h, NULL) ==
+         GLIMS_STATUS_OK && abs (preview[0] - 75) <= 1,
+         "an inverted first input multiplies as 1 - red (%d)", preview[0]);
+  settings.first.invert = 0;
+  settings.mode = GLIMS_BLEND_NORMAL;
+  CHECK (api->image_calculations_preview (engine, &settings, 4, preview,
+                                          15, &w, &h, NULL) ==
+         GLIMS_STATUS_INVALID_ARGUMENT,
+         "a short preview buffer is refused");
+
+  api->image_close (engine, a); a = 0;
+  api->image_close (engine, b); b = 0;
+}
+
+/* Slot 265: converted CMYK copies. A 2x2 RGB fixture converts to native
+ * CMYK at U8 and FLOAT with fresh identities and empty history, the source
+ * keeps every pixel and its undo depth, and the CMYK copy converts back to
+ * RGB within quantization tolerance. Uniform sources verify the plane
+ * convention through the copy's own preview: white stays white, black
+ * stays near black, and a cyan field keeps red as its weakest channel. */
+static uint8_t *
+cmyk_test_profile (size_t *out_len)
+{
+  const char *path = getenv ("GLIMS_TEST_CMYK_PROFILE");
+  FILE       *file;
+  long        size;
+  uint8_t    *icc = NULL;
+
+  if (! path || ! *path)
+    path = "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc";
+  file = fopen (path, "rb");
+  if (! file) return NULL;
+  fseek (file, 0, SEEK_END);
+  size = ftell (file);
+  fseek (file, 0, SEEK_SET);
+  if (size >= 128 && size <= 4L * 1024 * 1024)
+    {
+      icc = malloc ((size_t) size);
+      if (icc && fread (icc, 1, (size_t) size, file) == (size_t) size)
+        *out_len = (size_t) size;
+      else
+        { free (icc); icc = NULL; }
+    }
+  fclose (file);
+  return icc;
+}
+
+static void
+test_cmyk_copy (const char *work)
+{
+  (void) work;
+  if ((size_t) api->struct_size <
+        offsetof (GlimsEngineAPI, image_convert_cmyk_copy) + sizeof api->image_convert_cmyk_copy ||
+      ! api->image_convert_cmyk_copy)
+    {
+      CHECK (false, "the adapter exports slot 265 image_convert_cmyk_copy");
+      return;
+    }
+
+  size_t icc_len = 0;
+  uint8_t *icc = cmyk_test_profile (&icc_len);
+  CHECK (icc != NULL && icc_len >= 128,
+         "a bounded CMYK profile is available (GLIMS_TEST_CMYK_PROFILE or Generic CMYK)");
+  if (! icc) return;
+
+  uint8_t px[2 * 2 * 4] = { 255, 255, 255, 255, 0, 0, 0, 255, 0, 200, 200, 255, 64, 128, 192, 255 };
+  GlimsImageID src = 0, copy = 0, back = 0, fcopy = 0;
+  char *error = NULL;
+  GlimsCmykCopySettings req = { .struct_size = sizeof req,
+                                .destination_mode = GLIMS_COLOR_MODE_CMYK,
+                                .output_component = GLIMS_COLOR_COMPONENT_U8,
+                                .profile_icc = icc, .profile_length = icc_len };
+
+  CHECK (api->image_from_pixels (engine, 2, 2, px, sizeof px, &src, NULL) == GLIMS_STATUS_OK && src,
+         "the 2x2 opaque RGB fixture exists");
+  if (! src) { free (icc); return; }
+  int32_t undo_before = undo_depth (src);
+  uint8_t before[4][4];
+  for (int i = 0; i < 4; i++)
+    render_pixel (src, i % 2, i / 2, before[i]);
+
+  /* Refusals change nothing and publish no image. */
+  GlimsImageID out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, src, NULL, &out, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && out == 0 && error, "NULL settings refuse");
+  api->free_string (error); error = NULL;
+  GlimsCmykCopySettings bad = req;
+  bad.struct_size = sizeof bad - 1;
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, src, &bad, &out, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && out == 0, "a short settings prefix refuses");
+  api->free_string (error); error = NULL;
+  bad = req; bad.profile_icc = NULL; bad.profile_length = 0;
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, src, &bad, &out, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && out == 0, "a missing CMYK profile is INVALID_ARGUMENT");
+  api->free_string (error); error = NULL;
+  bad = req; bad.destination_mode = GLIMS_COLOR_MODE_RGB;
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, src, &bad, &out, &error) ==
+         GLIMS_STATUS_INVALID_ARGUMENT && out == 0, "a profile on the RGB direction is INVALID_ARGUMENT");
+  api->free_string (error); error = NULL;
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, 999999, &req, &out, &error) ==
+         GLIMS_STATUS_NOT_FOUND && out == 0, "an unknown image is NOT_FOUND");
+  api->free_string (error); error = NULL;
+
+  /* Grayscale and transparency refuse UNSUPPORTED. */
+  GlimsImageID gray = 0, alpha_img = 0;
+  api->image_new (engine, 2, 2, &gray, NULL);
+  api->image_convert_mode (engine, gray, GLIMS_COLOR_MODE_GRAYSCALE, NULL);
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, gray, &req, &out, &error) ==
+         GLIMS_STATUS_UNSUPPORTED && out == 0, "grayscale refuses UNSUPPORTED");
+  api->free_string (error); error = NULL;
+  uint8_t tpx[4] = { 255, 0, 0, 128 };
+  api->image_from_pixels (engine, 1, 1, tpx, sizeof tpx, &alpha_img, NULL);
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, alpha_img, &req, &out, &error) ==
+         GLIMS_STATUS_UNSUPPORTED && out == 0, "a transparent canvas refuses UNSUPPORTED");
+  api->free_string (error); error = NULL;
+  CHECK (undo_depth (src) == undo_before, "every refusal adds no undo step to the source");
+
+  /* U8 conversion. */
+  GlimsStatus st = api->image_convert_cmyk_copy (engine, src, &req, &copy, &error);
+  CHECK (st == GLIMS_STATUS_OK && copy && copy != src, "RGB -> CMYK returns an owned copy (%d)", st);
+  if (st != GLIMS_STATUS_OK) printf ("     convert: %s\n", error ? error : "");
+  api->free_string (error); error = NULL;
+  GlimsImageInfo info = { 0 };
+  GlimsColorInfo cinfo = { 0 };
+  CHECK (api->image_info (engine, copy, &info) == GLIMS_STATUS_OK &&
+         info.width == 2 && info.height == 2, "the copy keeps the source dimensions");
+  double xr = 0, yr = 0, sxr = 0, syr = 0;
+  api->image_resolution (engine, copy, &xr, &yr, NULL);
+  api->image_resolution (engine, src, &sxr, &syr, NULL);
+  CHECK (xr == sxr && yr == syr, "the copy keeps the source resolution");
+  CHECK (api->image_color_info (engine, copy, &cinfo) == GLIMS_STATUS_OK &&
+         cinfo.mode == GLIMS_COLOR_MODE_CMYK && cinfo.component == GLIMS_COLOR_COMPONENT_U8,
+         "the copy is native CMYK at U8");
+  CHECK (undo_depth (copy) == 0, "the copy starts with empty history");
+  GlimsChannelInfo chans[8]; int32_t nch = 0;
+  CHECK (api->image_channels (engine, copy, chans, 8, &nch) == GLIMS_STATUS_OK && nch == 4,
+         "the copy carries four ink planes (%d)", nch);
+
+  /* Source pixels and history are untouched. */
+  CHECK (undo_depth (src) == undo_before, "conversion adds no undo step to the source");
+  {
+    bool same = true;
+    for (int i = 0; i < 4; i++)
+      {
+        uint8_t now[4];
+        render_pixel (src, i % 2, i / 2, now);
+        if (memcmp (now, before[i], 4) != 0) same = false;
+      }
+    CHECK (same, "source pixels are unchanged by the conversion");
+  }
+  out = 12345;
+  CHECK (api->image_convert_cmyk_copy (engine, copy, &req, &out, &error) ==
+         GLIMS_STATUS_UNSUPPORTED && out == 0, "a CMYK to CMYK copy is UNSUPPORTED");
+  api->free_string (error); error = NULL;
+
+  /* FLOAT conversion too. */
+  bad = req; bad.output_component = GLIMS_COLOR_COMPONENT_FLOAT;
+  CHECK (api->image_convert_cmyk_copy (engine, src, &bad, &fcopy, &error) ==
+         GLIMS_STATUS_OK && fcopy && fcopy != copy, "a FLOAT CMYK copy succeeds independently");
+  api->free_string (error); error = NULL;
+
+  /* CMYK -> RGB round trip on the U8 copy. */
+  GlimsCmykCopySettings back_req = { .struct_size = sizeof back_req,
+                                     .destination_mode = GLIMS_COLOR_MODE_RGB,
+                                     .output_component = GLIMS_COLOR_COMPONENT_FLOAT };
+  CHECK (api->image_convert_cmyk_copy (engine, copy, &back_req, &back, &error) ==
+         GLIMS_STATUS_OK && back && back != copy && back != src,
+         "the CMYK copy converts back to RGB");
+  api->free_string (error); error = NULL;
+  CHECK (api->image_color_info (engine, back, &cinfo) == GLIMS_STATUS_OK &&
+         cinfo.mode == GLIMS_COLOR_MODE_RGB && cinfo.component == GLIMS_COLOR_COMPONENT_FLOAT,
+         "the round trip is FLOAT linear RGB");
+  {
+    /* White and black survive within the profile's paper and black point.
+     * The two saturated pixels are outside Generic CMYK's gamut and are
+     * clipped by the relative colorimetric intent, so only their channel
+     * order is stable. */
+    uint8_t rt[4][4];
+    for (int i = 0; i < 4; i++)
+      render_pixel (back, i % 2, i / 2, rt[i]);
+    CHECK (rt[0][3] == 255 && rt[0][0] >= 250 && rt[0][1] >= 250 && rt[0][2] >= 250,
+           "white round-trips to white (%u,%u,%u)", rt[0][0], rt[0][1], rt[0][2]);
+    CHECK (rt[1][3] == 255 && rt[1][0] <= 16 && rt[1][1] <= 16 && rt[1][2] <= 16,
+           "black round-trips to near black (%u,%u,%u)", rt[1][0], rt[1][1], rt[1][2]);
+    CHECK (rt[2][3] == 255 && rt[2][0] + 60 < rt[2][1] && rt[2][0] + 60 < rt[2][2],
+           "cyan keeps red as its weakest channel (%u,%u,%u)", rt[2][0], rt[2][1], rt[2][2]);
+    CHECK (rt[3][3] == 255 && rt[3][0] < rt[3][1] && rt[3][1] < rt[3][2],
+           "a blue-gray keeps its channel order (%u,%u,%u)", rt[3][0], rt[3][1], rt[3][2]);
+  }
+
+  /* Uniform sources, judged through each CMYK copy's own preview. */
+  uint8_t white[4] = { 255, 255, 255, 255 }, black[4] = { 0, 0, 0, 255 }, cyan[4] = { 0, 200, 200, 255 };
+  const uint8_t *uniforms[3] = { white, black, cyan };
+  for (int u = 0; u < 3; u++)
+    {
+      GlimsImageID usrc = 0, ucopy = 0;
+      GlimsChannelInfo uc[8];
+      int32_t un = 0;
+      uint8_t view[4];
+
+      api->image_from_pixels (engine, 1, 1, (uint8_t *) uniforms[u], 4, &usrc, NULL);
+      if (api->image_convert_cmyk_copy (engine, usrc, &req, &ucopy, NULL) != GLIMS_STATUS_OK)
+        {
+          CHECK (false, "a uniform %s source converts", u == 0 ? "white" : u == 1 ? "black" : "cyan");
+          if (usrc) api->image_close (engine, usrc);
+          continue;
+        }
+      api->image_channels (engine, ucopy, uc, 8, &un);
+      render_pixel (ucopy, 0, 0, view);
+      if (u == 0)
+        CHECK (un == 4 && strcmp (uc[0].name, "Cyan") == 0 && strcmp (uc[3].name, "Black") == 0 &&
+               view[0] >= 250 && view[1] >= 250 && view[2] >= 250,
+               "white becomes paper in C/M/Y/K order (%u,%u,%u)", view[0], view[1], view[2]);
+      else if (u == 1)
+        CHECK (view[0] <= 16 && view[1] <= 16 && view[2] <= 16,
+               "black becomes full ink (%u,%u,%u)", view[0], view[1], view[2]);
+      else
+        CHECK (view[0] + 60 < view[1] && view[0] + 60 < view[2],
+               "cyan becomes a cyan ink mix (%u,%u,%u)", view[0], view[1], view[2]);
+      api->image_close (engine, usrc);
+      api->image_close (engine, ucopy);
+    }
+
+  if (back) api->image_close (engine, back);
+  if (fcopy) api->image_close (engine, fcopy);
+  if (copy) api->image_close (engine, copy);
+  if (gray) api->image_close (engine, gray);
+  if (alpha_img) api->image_close (engine, alpha_img);
+  api->image_close (engine, src);
+  free (icc);
+}
+
+/* Slot 241: Duplicate with Merged Layers Only. A transparent base, a
+ * half-opaque red layer moved partly off the canvas and a hidden blue
+ * layer: the copy is one canvas-sized layer with the visible composite
+ * (alpha kept, the hidden layer left out) and no history, and the
+ * source keeps its layers and history. */
+static void
+test_image_duplicate_merged (void)
+{
+  GlimsImageID      image = 0, copy = 0;
+  GlimsItemID       red = 0, blue = 0;
+  GlimsLayerInfo    row;
+  GlimsLayerChange  change = { .struct_size = sizeof change };
+  GlimsFillSettings fill = { .struct_size = sizeof fill, .mode = GLIMS_FILL_SELECTION,
+                             .color = { 1, 0, 0, 1 }, .opacity = 1, .threshold = 0.1, .antialias = true };
+  int32_t           count = 0, depth;
+  uint8_t           source[4], merged[4], outside[4], copied[4];
+  char             *error = NULL;
+  bool              ok;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_duplicate_merged) + sizeof api->image_duplicate_merged ||
+      ! api->image_duplicate_merged)
+    {
+      CHECK (false, "the adapter exports slot 241 image_duplicate_merged");
+      return;
+    }
+
+  ok = api->image_new_filled (engine, 40, 30, GLIMS_NEW_IMAGE_TRANSPARENT, NULL, &image, NULL) == GLIMS_STATUS_OK &&
+       api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &red, NULL) == GLIMS_STATUS_OK &&
+       api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK &&
+       api->layer_move (engine, image, red, 20, 0) == GLIMS_STATUS_OK;
+  change.properties = GLIMS_LAYER_OPACITY;
+  change.opacity    = 0.5;
+  ok = ok && api->layer_change (engine, image, red, &change, NULL) == GLIMS_STATUS_OK &&
+       api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &blue, NULL) == GLIMS_STATUS_OK;
+  fill.color = (GlimsColor) { 0, 0, 1, 1 };
+  ok = ok && api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK;
+  change.properties = GLIMS_LAYER_VISIBLE;
+  change.visible    = false;
+  ok = ok && api->layer_change (engine, image, blue, &change, NULL) == GLIMS_STATUS_OK && layer_count (image) == 3;
+  CHECK (ok, "a three-layer source with a hidden layer and an offset half-opaque layer");
+  if (! ok)
+    {
+      api->image_close (engine, image);
+      return;
+    }
+  render_pixel (image, 30, 10, source);
+  render_pixel (image, 5, 10, outside);
+  depth = undo_depth (image);
+
+  CHECK (api->image_duplicate_merged (engine, image, "Merged Layers", &copy, &error) == GLIMS_STATUS_OK && copy > 0 && ! error,
+         "image_duplicate_merged makes a copy (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  if (copy)
+    {
+      render_pixel (copy, 30, 10, merged);
+      render_pixel (copy, 5, 10, copied);
+      CHECK (layer_count (copy) == 1 && undo_depth (copy) == 0 &&
+             api->image_layers (engine, copy, &row, 1, &count) == GLIMS_STATUS_OK && count == 1 &&
+             strcmp (row.name, "Merged Layers") == 0 && row.visible &&
+             row.bounds.x == 0 && row.bounds.y == 0 && row.bounds.width == 40 && row.bounds.height == 30,
+             "the copy is one canvas-sized \"Merged Layers\" layer with no history (%d,%d %dx%d)",
+             row.bounds.x, row.bounds.y, row.bounds.width, row.bounds.height);
+      CHECK (memcmp (merged, source, 4) == 0 && merged[3] > 0 && merged[3] < 255 && merged[2] == 0 &&
+             memcmp (copied, outside, 4) == 0 && copied[3] == 0,
+             "the copy keeps the visible composite and its transparency, without the hidden layer "
+             "(%d,%d,%d,%d; source %d,%d,%d,%d)", merged[0], merged[1], merged[2], merged[3],
+             source[0], source[1], source[2], source[3]);
+      api->image_close (engine, copy);
+    }
+  CHECK (layer_count (image) == 3 && undo_depth (image) == depth, "the source keeps its layers and history");
+
+  copy = 7;
+  CHECK (api->image_duplicate_merged (engine, image, NULL, &copy, NULL) == GLIMS_STATUS_INVALID_ARGUMENT && copy == 0 &&
+         api->image_duplicate_merged (engine, image, "", &copy, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_duplicate_merged (engine, image, "Merged", NULL, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_duplicate_merged (engine, 4242, "Merged", &copy, NULL) == GLIMS_STATUS_NOT_FOUND && copy == 0,
+         "image_duplicate_merged refuses no name, an empty name, no output and an unknown image");
+  api->image_close (engine, image);
+}
+
+/* Slot 242: Rotate Canvas > Arbitrary. A white background (no alpha)
+ * under a layer that is red on its left half: 90 degrees clockwise puts
+ * the red half on top and swaps the size; 30 degrees grows the canvas,
+ * fills the background's new corners with the fill color and leaves
+ * the upper layer's corners transparent; each is one undo step. */
+static void
+test_image_rotate_arbitrary (void)
+{
+  GlimsImageID       image = 0;
+  GlimsItemID        red = 0;
+  GlimsImageInfo     info;
+  GlimsLayerChange   change = { .struct_size = sizeof change };
+  GlimsSelectOptions sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsFillSettings  fill = { .struct_size = sizeof fill, .mode = GLIMS_FILL_SELECTION,
+                              .color = { 1, 0, 0, 1 }, .opacity = 1, .threshold = 0.1, .antialias = true };
+  const GlimsColor   blue = { 0, 0, 1, 1 };
+  uint8_t            top[4], bottom[4], corner[4], center[4], hidden_corner[4], hidden_center[4];
+  int32_t            depth;
+  char              *error = NULL;
+  bool               ok;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_rotate_arbitrary) + sizeof api->image_rotate_arbitrary ||
+      ! api->image_rotate_arbitrary)
+    {
+      CHECK (false, "the adapter exports slot 242 image_rotate_arbitrary");
+      return;
+    }
+
+  ok = api->image_new_filled (engine, 40, 20, GLIMS_NEW_IMAGE_WHITE, NULL, &image, NULL) == GLIMS_STATUS_OK &&
+       api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &red, NULL) == GLIMS_STATUS_OK &&
+       api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 0, 0 }, { 20, 20 } }, 2, &sel) == GLIMS_STATUS_OK &&
+       api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK &&
+       api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK;
+  CHECK (ok, "a 40x20 white background under a layer red on its left half");
+  if (! ok)
+    {
+      api->image_close (engine, image);
+      return;
+    }
+
+  depth = undo_depth (image);
+  CHECK (api->image_rotate_arbitrary (engine, image, 90, &blue, &error) == GLIMS_STATUS_OK && ! error,
+         "image_rotate_arbitrary rotates by 90 degrees (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  render_pixel (image, 10, 5, top);
+  render_pixel (image, 10, 34, bottom);
+  CHECK (api->image_info (engine, image, &info) == GLIMS_STATUS_OK &&
+         info.width >= 20 && info.width <= 22 && info.height >= 40 && info.height <= 42 &&
+         undo_depth (image) == depth + 1,
+         "90 degrees swaps the size as one undo step (%dx%d)", info.width, info.height);
+  CHECK (top[0] > 200 && top[1] < 50 && top[2] < 50 && bottom[0] > 200 && bottom[1] > 200 && bottom[2] > 200,
+         "positive angles turn clockwise: the left half is now on top (%d,%d,%d; %d,%d,%d)",
+         top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]);
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK &&
+         api->image_info (engine, image, &info) == GLIMS_STATUS_OK && info.width == 40 && info.height == 20 &&
+         undo_depth (image) == depth,
+         "undo restores the 40x20 canvas");
+
+  CHECK (api->image_rotate_arbitrary (engine, image, -30, &blue, &error) == GLIMS_STATUS_OK && ! error,
+         "image_rotate_arbitrary rotates by -30 degrees (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  ok = api->image_info (engine, image, &info) == GLIMS_STATUS_OK;
+  /* 40x20 turned by 30 degrees needs about 44.6 x 37.3 pixels. */
+  CHECK (ok && info.width >= 44 && info.width <= 47 && info.height >= 37 && info.height <= 40 &&
+         undo_depth (image) == depth + 1,
+         "30 degrees grows the canvas to hold the image (%dx%d)", info.width, info.height);
+  render_pixel (image, 0, 0, corner);
+  render_pixel (image, info.width / 2, info.height / 2, center);
+  change.properties = GLIMS_LAYER_VISIBLE;
+  change.visible    = false;
+  ok = api->layer_change (engine, image, red, &change, NULL) == GLIMS_STATUS_OK;
+  render_pixel (image, 0, 0, hidden_corner);
+  render_pixel (image, info.width / 2 + 8, info.height / 2, hidden_center);
+  CHECK (ok && hidden_corner[0] == 0 && hidden_corner[1] == 0 && hidden_corner[2] == 255 && hidden_corner[3] == 255 &&
+         hidden_center[0] == 255 && hidden_center[1] == 255 && hidden_center[2] == 255 && hidden_center[3] == 255,
+         "the background fills its new corners with the fill color and stays opaque (%d,%d,%d,%d; %d,%d,%d,%d)",
+         hidden_corner[0], hidden_corner[1], hidden_corner[2], hidden_corner[3],
+         hidden_center[0], hidden_center[1], hidden_center[2], hidden_center[3]);
+  CHECK (memcmp (corner, hidden_corner, 4) == 0,
+         "the upper layer leaves its new corners transparent (%d,%d,%d,%d)", corner[0], corner[1], corner[2], corner[3]);
+  CHECK (center[3] == 255, "the rotated image stays opaque in the middle");
+
+  depth = undo_depth (image);
+  CHECK (api->image_rotate_arbitrary (engine, image, 0, &blue, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_rotate_arbitrary (engine, image, 360, &blue, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_rotate_arbitrary (engine, image, -400, &blue, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_rotate_arbitrary (engine, image, NAN, &blue, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_rotate_arbitrary (engine, image, 45, NULL, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         api->image_rotate_arbitrary (engine, 4242, 45, &blue, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         undo_depth (image) == depth,
+         "image_rotate_arbitrary refuses 0, 360, -400, NaN, no fill and an unknown image without an undo step");
+  api->image_close (engine, image);
+}
+
+/* Slot 243: Layer > Align and Distribute. Three canvas-sized layers
+ * with content at x 5..15, 20..30 and 45..55: aligning moves each
+ * layer by the distance between content edges, the selection can be
+ * the reference, Distribute moves only the middle layer, and each
+ * change is one undo step. */
+static int32_t
+align_layer_x (GlimsImageID image, GlimsItemID layer)
+{
+  GlimsLayerInfo rows[8];
+  int32_t        count = 0;
+
+  if (api->image_layers (engine, image, rows, 8, &count) != GLIMS_STATUS_OK)
+    return INT32_MIN;
+  for (int32_t i = 0; i < count && i < 8; i++)
+    if (rows[i].id == layer)
+      return rows[i].bounds.x;
+
+  return INT32_MIN;
+}
+
+static void
+test_image_align_layers (void)
+{
+  GlimsImageID       image = 0;
+  GlimsItemID        ids[3] = { 0 };
+  GlimsSelectOptions sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsFillSettings  fill = { .struct_size = sizeof fill, .mode = GLIMS_FILL_SELECTION,
+                              .color = { 1, 0, 0, 1 }, .opacity = 1, .threshold = 0.1, .antialias = true };
+  const int32_t      left[3] = { 5, 20, 45 };
+  int32_t            depth;
+  char              *error = NULL;
+  bool               ok;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, image_align_layers) + sizeof api->image_align_layers ||
+      ! api->image_align_layers)
+    {
+      CHECK (false, "the adapter exports slot 243 image_align_layers");
+      return;
+    }
+
+  ok = api->image_new_filled (engine, 60, 40, GLIMS_NEW_IMAGE_TRANSPARENT, NULL, &image, NULL) == GLIMS_STATUS_OK;
+  for (int i = 0; ok && i < 3; i++)
+    ok = api->layer_command (engine, image, 0, GLIMS_LAYER_NEW, &ids[i], NULL) == GLIMS_STATUS_OK &&
+         api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE,
+                            (GlimsPoint[]) { { left[i], 2 + 10 * i }, { left[i] + 10, 8 + 10 * i } }, 2, &sel) == GLIMS_STATUS_OK &&
+         api->fill (engine, image, (GlimsPoint) { 0, 0 }, &fill, NULL) == GLIMS_STATUS_OK;
+  ok = ok && api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL) == GLIMS_STATUS_OK &&
+       align_layer_x (image, ids[0]) == 0 && align_layer_x (image, ids[1]) == 0 && align_layer_x (image, ids[2]) == 0;
+  CHECK (ok, "three canvas-sized layers with content at x 5, 20 and 45");
+  if (! ok)
+    {
+      api->image_close (engine, image);
+      return;
+    }
+
+  depth = undo_depth (image);
+  CHECK (api->image_align_layers (engine, image, ids, 3, ids[0], GLIMS_ALIGN_LEFT, &error) == GLIMS_STATUS_OK && ! error &&
+         align_layer_x (image, ids[0]) == 0 && align_layer_x (image, ids[1]) == -15 && align_layer_x (image, ids[2]) == -40 &&
+         undo_depth (image) == depth + 1,
+         "Align Left moves the other layers' content to the reference's left edge in one step (%d, %d; %s)",
+         align_layer_x (image, ids[1]), align_layer_x (image, ids[2]), error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->image_align_layers (engine, image, ids, 3, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_OK &&
+         undo_depth (image) == depth + 1,
+         "aligning layers that are already aligned adds no undo step");
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && align_layer_x (image, ids[1]) == 0 &&
+         align_layer_x (image, ids[2]) == 0 && undo_depth (image) == depth,
+         "one Undo restores every layer");
+
+  ok = api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 0, 0 }, { 58, 40 } }, 2, &sel) == GLIMS_STATUS_OK;
+  depth = undo_depth (image);
+  CHECK (ok && api->image_align_layers (engine, image, ids, 3, 0, GLIMS_ALIGN_RIGHT, NULL) == GLIMS_STATUS_OK &&
+         align_layer_x (image, ids[0]) == 43 && align_layer_x (image, ids[1]) == 28 && align_layer_x (image, ids[2]) == 3 &&
+         undo_depth (image) == depth + 1,
+         "Align Right with reference 0 aligns every layer to the selection's right edge (%d, %d, %d)",
+         align_layer_x (image, ids[0]), align_layer_x (image, ids[1]), align_layer_x (image, ids[2]));
+  api->image_undo (engine, image);
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+
+  depth = undo_depth (image);
+  CHECK (api->image_align_layers (engine, image, ids, 3, 0, GLIMS_DISTRIBUTE_HORIZONTAL_CENTER, NULL) == GLIMS_STATUS_OK &&
+         align_layer_x (image, ids[0]) == 0 && align_layer_x (image, ids[1]) == 5 && align_layer_x (image, ids[2]) == 0 &&
+         undo_depth (image) == depth + 1,
+         "Distribute Horizontal Centers moves only the middle layer to center 30 (%d)", align_layer_x (image, ids[1]));
+  api->image_undo (engine, image);
+
+  depth = undo_depth (image);
+  ok = api->image_align_layers (engine, image, ids, 3, ids[0], 0, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 3, ids[0], 13, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 0, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, NULL, 3, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, (GlimsItemID[]) { ids[1], ids[1] }, 2, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, (GlimsItemID[]) { ids[1], 99999 }, 2, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 1, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 2, 99999, GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 2, 0, GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 2, 0, GLIMS_DISTRIBUTE_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, image, ids, 3, ids[0], GLIMS_DISTRIBUTE_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->image_align_layers (engine, 4242, ids, 3, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_NOT_FOUND;
+  api->set_layer_locks (engine, image, ids[2], GLIMS_LOCK_POSITION, GLIMS_LOCK_POSITION, NULL);
+  depth = undo_depth (image);  /* the lock change is a step of its own */
+  ok = ok && api->image_align_layers (engine, image, ids, 3, ids[0], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_LOCKED &&
+       align_layer_x (image, ids[1]) == 0 && undo_depth (image) == depth;
+  CHECK (ok, "image_align_layers refuses bad alignments, counts, lists, references, an empty selection, "
+             "two layers to distribute and a position lock, changing nothing");
+  GlimsItemID group = 0, subgroup = 0;
+  ok = api->create_group (engine, image, 0, 0, "Outer", &group, NULL) == GLIMS_STATUS_OK &&
+       api->create_group (engine, image, group, 0, "Inner", &subgroup, NULL) == GLIMS_STATUS_OK &&
+       api->reparent_layer (engine, image, ids[1], subgroup, 0, NULL) == GLIMS_STATUS_OK &&
+       api->reparent_layer (engine, image, ids[0], group, 0, NULL) == GLIMS_STATUS_OK &&
+       api->set_layer_locks (engine, image, ids[2], GLIMS_LOCK_POSITION, 0, NULL) == GLIMS_STATUS_OK;
+  CHECK (ok, "nest the reference at x 20 inside a group with content at x 5");
+  depth = undo_depth (image);
+  CHECK (ok && api->image_align_layers (engine, image, (GlimsItemID[]) { ids[2], group }, 2,
+                                        ids[1], GLIMS_ALIGN_LEFT, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+         undo_depth (image) == depth && align_layer_x (image, ids[1]) == 0 && align_layer_x (image, ids[2]) == 0,
+         "aligning a group to its nested reference refuses before moving any layer or adding undo");
+  api->image_close (engine, image);
+}
+
+/* Slot 244: the Line tool. On a white 100x60 image: a black line has
+ * square ends at its endpoints, an arrowhead widens toward its base and
+ * narrows to its tip, arrowheads longer than the line shrink until they
+ * meet, the selection clips the line, opacity blends it, each line is
+ * one undo step named "Line", and every refusal changes nothing. */
+static void
+test_layer_draw_line (void)
+{
+  GlimsImageID          image = 0;
+  GlimsItemID           group = 0;
+  GlimsLineDrawSettings line = { .struct_size = sizeof line, .width = 4, .color = { 0, 0, 0, 1 },
+                                 .opacity = 1, .antialias = false, .arrowheads = 0,
+                                 .arrow_width = 500, .arrow_length = 1000, .arrow_concavity = 0 };
+  GlimsLineDrawSettings bad;
+  GlimsSelectOptions    sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsUndoInfo         info = { 0 };
+  const GlimsPoint      from = { 10, 30 }, to = { 90, 30 };
+  int32_t               depth;
+  char                 *error = NULL;
+  bool                  ok;
+  int                   gray;
+
+  if ((size_t) api->struct_size < offsetof (GlimsEngineAPI, layer_draw_line) + sizeof api->layer_draw_line ||
+      ! api->layer_draw_line)
+    {
+      CHECK (false, "the adapter exports slot 244 layer_draw_line");
+      return;
+    }
+  if (api->image_new_filled (engine, 100, 60, GLIMS_NEW_IMAGE_WHITE, NULL, &image, NULL) != GLIMS_STATUS_OK)
+    {
+      CHECK (false, "a white 100x60 image for the Line tool");
+      return;
+    }
+
+  depth = undo_depth (image);
+  CHECK (api->layer_draw_line (engine, image, 0, from, to, &line, &error) == GLIMS_STATUS_OK && ! error &&
+         undo_depth (image) == depth + 1 &&
+         api->image_undo_info (engine, image, &info) == GLIMS_STATUS_OK && strcmp (info.next_undo, "Line") == 0,
+         "a line is one undo step named Line (%s; \"%s\")", error ? error : "", info.next_undo);
+  api->free_string (error);
+  error = NULL;
+  CHECK (red_at (image, 50, 28) < 64 && red_at (image, 50, 31) < 64 && red_at (image, 10, 30) < 64 &&
+         red_at (image, 89, 30) < 64 && red_at (image, 50, 27) > 200 && red_at (image, 50, 32) > 200 &&
+         red_at (image, 9, 30) > 200 && red_at (image, 90, 30) > 200,
+         "the 4 px line covers rows 28 to 31 and stops square at x 10 and 90 (%d %d %d %d)",
+         red_at (image, 50, 27), red_at (image, 50, 32), red_at (image, 9, 30), red_at (image, 90, 30));
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && red_at (image, 50, 30) > 200 &&
+         undo_depth (image) == depth,
+         "one Undo removes the line");
+
+  line.width = 2;
+  line.arrowheads = GLIMS_LINE_ARROW_END;
+  CHECK (api->layer_draw_line (engine, image, 0, from, to, &line, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 72, 26) < 64 && red_at (image, 72, 33) < 64 && red_at (image, 88, 26) > 200 &&
+         red_at (image, 60, 26) > 200 && red_at (image, 60, 30) < 64 && red_at (image, 27, 26) > 200,
+         "an end arrowhead 10 px wide and 20 px long widens toward its base at x 70 and narrows "
+         "to its tip, and the start stays square (%d %d %d %d)",
+         red_at (image, 72, 26), red_at (image, 88, 26), red_at (image, 60, 26), red_at (image, 27, 26));
+  api->image_undo (engine, image);
+
+  line.arrowheads = GLIMS_LINE_ARROW_START | GLIMS_LINE_ARROW_END;
+  line.arrow_concavity = 50;
+  CHECK (api->layer_draw_line (engine, image, 0, from, to, &line, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 22, 27) < 64 && red_at (image, 77, 27) < 64 && red_at (image, 28, 33) > 200 &&
+         red_at (image, 71, 26) > 200 && red_at (image, 50, 30) < 64,
+         "two concave arrowheads leave a notch behind each wing (%d %d %d %d)",
+         red_at (image, 22, 27), red_at (image, 77, 27), red_at (image, 28, 33), red_at (image, 71, 26));
+  api->image_undo (engine, image);
+  line.arrow_concavity = 0;
+
+  CHECK (api->layer_draw_line (engine, image, 0, (GlimsPoint) { 10, 30 }, (GlimsPoint) { 30, 30 }, &line, NULL)
+           == GLIMS_STATUS_OK &&
+         red_at (image, 20, 26) < 64 && red_at (image, 20, 33) < 64 && red_at (image, 11, 26) > 200,
+         "arrowheads longer than the line shrink to meet in its middle (%d %d)",
+         red_at (image, 20, 26), red_at (image, 11, 26));
+  api->image_undo (engine, image);
+  line.arrowheads = 0;
+  line.width = 4;
+
+  ok = api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 0, 0 }, { 50, 60 } }, 2, &sel)
+         == GLIMS_STATUS_OK;
+  CHECK (ok && api->layer_draw_line (engine, image, 0, from, to, &line, NULL) == GLIMS_STATUS_OK &&
+         red_at (image, 30, 30) < 64 && red_at (image, 70, 30) > 200,
+         "the selection clips the line (%d %d)", red_at (image, 30, 30), red_at (image, 70, 30));
+  api->image_undo (engine, image);
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+
+  line.opacity = 0.5;
+  ok = api->layer_draw_line (engine, image, 0, from, to, &line, NULL) == GLIMS_STATUS_OK;
+  gray = red_at (image, 50, 30);
+  CHECK (ok && gray > 64 && gray < 230, "half opacity blends the line with the white below (%d)", gray);
+  api->image_undo (engine, image);
+  line.opacity = 1;
+
+  depth = undo_depth (image);
+  CHECK (api->layer_draw_line (engine, image, 0, (GlimsPoint) { 200, 200 }, (GlimsPoint) { 300, 200 }, &line, NULL)
+           == GLIMS_STATUS_OK && undo_depth (image) == depth,
+         "a line entirely outside the layer adds no undo step (%d)", undo_depth (image) - depth);
+
+  ok = true;
+  bad = line; bad.width = 0;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  bad = line; bad.width = 1001;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  bad = line; bad.opacity = 1.5;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  bad = line; bad.arrowheads = 4;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  bad = line; bad.arrowheads = GLIMS_LINE_ARROW_END; bad.arrow_width = 5;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  bad = line; bad.arrowheads = GLIMS_LINE_ARROW_END; bad.arrow_concavity = 60;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  bad = line; bad.struct_size = 8;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, &bad, NULL) == GLIMS_STATUS_INVALID_ARGUMENT;
+  ok = ok && api->layer_draw_line (engine, image, 0, from, to, NULL, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->layer_draw_line (engine, image, 0, from, from, &line, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->layer_draw_line (engine, image, 0, (GlimsPoint) { NAN, 1 }, to, &line, NULL) == GLIMS_STATUS_INVALID_ARGUMENT &&
+       api->layer_draw_line (engine, 4242, 0, from, to, &line, NULL) == GLIMS_STATUS_NOT_FOUND &&
+       api->layer_draw_line (engine, image, 99999, from, to, &line, NULL) == GLIMS_STATUS_FAILED;
+  ok = ok && api->create_group (engine, image, 0, 0, "Group", &group, NULL) == GLIMS_STATUS_OK;
+  depth = undo_depth (image);
+  ok = ok && api->layer_draw_line (engine, image, group, from, to, &line, NULL) == GLIMS_STATUS_FAILED;
+  ok = ok && api->set_layer_locks (engine, image, first_layer (image), GLIMS_LOCK_PIXELS, GLIMS_LOCK_PIXELS, NULL)
+               == GLIMS_STATUS_OK;
+  depth = undo_depth (image);  /* the lock change is a step of its own */
+  ok = ok && api->layer_draw_line (engine, image, first_layer (image), from, to, &line, NULL) == GLIMS_STATUS_FAILED &&
+       undo_depth (image) == depth && red_at (image, 50, 30) > 200;
+  CHECK (ok, "layer_draw_line refuses bad settings and points, an unknown image or layer, a group and "
+             "locked pixels, changing nothing");
+  api->image_close (engine, image);
+}
+
+static void
+test_selection_to_new_layer (void)
+{
+  GlimsImageID       image = 0;
+  GlimsItemID        layer, made = 0, mask = 0;
+  GlimsSelectOptions sel = { .struct_size = sizeof sel, .operation = GLIMS_SELECT_REPLACE, .antialias = false };
+  GlimsLayerChange   change = { .struct_size = sizeof change };
+  GlimsFloatingState state = { .struct_size = sizeof state };
+  GlimsLayerInfo     rows[4];
+  GlimsRect          bounds;
+  bool               empty = false;
+  int32_t            before, w = 0, h = 0, n = 0, i;
+  uint8_t           *shot = NULL, *now = NULL;
+  char              *error = NULL;
+  const int32_t      W = 32, H = 32;
+  uint8_t            known[32 * 32 * 4];
+
+  for (i = 0; i < W * H; i++)
+    {
+      known[i * 4]     = (uint8_t) ((i % W) * 8);
+      known[i * 4 + 1] = (uint8_t) ((i / W) * 8);
+      known[i * 4 + 2] = 64;
+      known[i * 4 + 3] = 255;
+    }
+  CHECK (api->image_from_pixels (engine, W, H, known, sizeof known, &image, NULL) == GLIMS_STATUS_OK && image != 0,
+         "the Layer via fixture exists");
+  if (! image)
+    return;
+  layer = first_layer (image);
+  api->layer_select (engine, image, layer);
+  shot = render_all (image, &w, &h);
+
+  /* Refusals change nothing. */
+  CHECK (api->selection_to_new_layer (engine, 9999, layer, GLIMS_FLOAT_COPY, &made, NULL) == GLIMS_STATUS_NOT_FOUND &&
+         api->selection_to_new_layer (engine, image, layer, 99, &made, NULL) == GLIMS_STATUS_INVALID_ARGUMENT,
+         "Layer via: unknown image NOT_FOUND, unknown mode INVALID_ARGUMENT");
+  api->select_command (engine, image, GLIMS_SELECT_NONE, 0, NULL);
+  before = undo_depth (image);
+  made = 42;
+  CHECK (api->selection_to_new_layer (engine, image, layer, GLIMS_FLOAT_COPY, &made, &error) == GLIMS_STATUS_FAILED &&
+         error && made == 0 && undo_depth (image) == before && layer_count (image) == 1,
+         "Layer via Copy refuses an empty selection with no undo (%s)", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+
+  /* Copy. */
+  api->select_shape (engine, image, GLIMS_SHAPE_RECTANGLE, (GlimsPoint[]) { { 4, 4 }, { 12, 12 } }, 2, &sel);
+  before = undo_depth (image);
+  CHECK (api->selection_to_new_layer (engine, image, 0, GLIMS_FLOAT_COPY, &made, &error) == GLIMS_STATUS_OK && made != 0 &&
+         undo_depth (image) == before + 1,
+         "Layer via Copy is one undo step%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  CHECK (api->image_layers (engine, image, rows, 4, &n) == GLIMS_STATUS_OK && n == 2 && rows[0].id == made &&
+         rows[1].id == layer && strncmp (rows[0].name, "Layer via Copy", 14) == 0 && rows[0].visible &&
+         rows[0].kind == GLIMS_LAYER_PIXEL && rect_equals (rows[0].bounds, 4, 4, 8, 8),
+         "the copy is an 8x8 pixel layer named Layer via Copy directly above its source (%s)", n > 0 ? rows[0].name : "");
+  CHECK (api->image_floating_selection (engine, image, &state) == GLIMS_STATUS_OK && ! state.active &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && empty,
+         "Layer via Copy leaves no floating selection and clears the selection");
+  now = render_all (image, &w, &h);
+  CHECK (now && shot && memcmp (now, shot, (size_t) w * h * 4) == 0, "Layer via Copy keeps the composite");
+  free (now);
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && layer_count (image) == 1 &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty &&
+         rect_equals (bounds, 4, 4, 8, 8),
+         "one Undo removes the copy and restores the selection");
+
+  /* Cut: the source gets a transparent hole the new layer covers. */
+  before = undo_depth (image);
+  CHECK (api->selection_to_new_layer (engine, image, layer, GLIMS_FLOAT_MOVE, &made, &error) == GLIMS_STATUS_OK && made != 0 &&
+         undo_depth (image) == before + 1 &&
+         api->image_layers (engine, image, rows, 4, &n) == GLIMS_STATUS_OK && n == 2 && rows[0].id == made &&
+         strncmp (rows[0].name, "Layer via Cut", 13) == 0,
+         "Layer via Cut makes a layer named Layer via Cut above its source%s%s", error ? ": " : "", error ? error : "");
+  api->free_string (error);
+  error = NULL;
+  now = render_all (image, &w, &h);
+  CHECK (now && shot && memcmp (now, shot, (size_t) w * h * 4) == 0, "Layer via Cut keeps the composite");
+  free (now);
+  change.properties = GLIMS_LAYER_VISIBLE;
+  change.visible    = false;
+  api->layer_change (engine, image, made, &change, NULL);
+  now = render_all (image, &w, &h);
+  CHECK (now && pixel_at (now, w, 5, 5)[3] == 0 && pixel_at (now, w, 20, 20)[3] == 255,
+         "Layer via Cut leaves a transparent hole in the source");
+  free (now);
+  /* Undo the visibility change (if it pushed a step), then the cut. */
+  while (undo_depth (image) > before + 1)
+    api->image_undo (engine, image);
+  CHECK (api->image_undo (engine, image) == GLIMS_STATUS_OK && undo_depth (image) == before && layer_count (image) == 1,
+         "one Undo removes the cut layer");
+  now = render_all (image, &w, &h);
+  CHECK (now && shot && memcmp (now, shot, (size_t) w * h * 4) == 0, "and restores the source pixels");
+  free (now);
+
+  /* A layer mask is not a Layer via target. */
+  CHECK (api->layer_mask_add (engine, image, layer, GLIMS_MASK_WHITE, false, &mask, NULL) == GLIMS_STATUS_OK && mask != 0,
+         "the source gets a mask");
+  before = undo_depth (image);
+  made = 42;
+  CHECK (api->selection_to_new_layer (engine, image, mask, GLIMS_FLOAT_COPY, &made, &error) == GLIMS_STATUS_FAILED &&
+         error && made == 0 && undo_depth (image) == before && layer_count (image) == 1 &&
+         api->selection_bounds (engine, image, &empty, &bounds) == GLIMS_STATUS_OK && ! empty,
+         "Layer via Copy refuses a mask target and changes nothing (%s)", error ? error : "");
+  api->free_string (error);
+
+  free (shot);
+  api->image_close (engine, image);
+}
+
 /* Float Selected Pixels (selection_float): the native gimp_selection_float
  * path with its full preflight — validation refusals with no
  * floating-selection side effects, the known-RGBA move/copy oracles, the
@@ -14225,6 +19820,7 @@ main (int argc, char **argv)
    * plug-in path at start. The release marker stays preset: only a test
    * that arms a load removes it. */
   install_slow_load_plug_in (user_dir);
+  install_freeze_undo_plug_in (user_dir);
   setenv ("GLIMS_SLOWLOAD_DIR", argv[2], 1);
   slow_load_release (argv[2]);
 
@@ -14256,6 +19852,7 @@ main (int argc, char **argv)
       test_filters (image, argv[2]);
       test_filter_properties ();
       test_history_and_snapshots ();
+      test_history_while_undo_is_frozen ();
       test_save_reopen_export (image, argv[2]);
       test_save_copy (argv[2]);
       test_image_from_pixels ();
@@ -14301,6 +19898,7 @@ main (int argc, char **argv)
   test_projective_source_offsets ();
   test_transform_masked_projection (argv[3]);
   test_captured_layer_transform ();
+  test_channel_transform ();
   test_transform_preview_copy ();
   test_channels (argv[2]);
   test_drawable_filters (argv[2]);
@@ -14318,9 +19916,11 @@ main (int argc, char **argv)
   test_stroke_brush_resource ();
 
   test_pattern_fill ();
+  test_paint_options ();
 
   test_resource_gradient ();
   test_guides (argv[2]);
+  test_guides_clear ();
   test_grid (argv[2]);
   test_image_metadata (argv[2]);
   test_image_metadata_tag_info (argv[2]);
@@ -14328,12 +19928,35 @@ main (int argc, char **argv)
   test_selection_stroke ();
   test_floating_selection (argv[2]);
   test_selection_float ();
+  test_selection_to_new_layer ();
+  test_drawable_histogram ();
+  test_selection_smooth ();
+  test_selection_similar ();
+  test_everyday_adjustments ();
+  test_image_new_filled ();
+  test_image_resolution (argv[2]);
+  test_image_crop_resize ();
+  test_layer_matting ();
+  test_edit_purge ();
+  test_image_variations ();
+  test_color_range ();
+  test_clipping_groups (argv[2]);
+  test_replace_color ();
+  test_apply_image ();
+  test_calculations ();
+  test_cmyk_copy (argv[2]);
+  test_image_duplicate_merged ();
+  test_image_rotate_arbitrary ();
+  test_image_align_layers ();
+  test_layer_draw_line ();
   test_layer_multiselection ();
   test_procedures ();
   CHECK (atomic_load (&undo_events) > 0, "undo-changed events arrived (%d)", atomic_load (&undo_events));
 
   /* Quitting while a plug-in runs (a dialog left open) must not wait for
-   * it: stop closes running plug-ins first. */
+   * it: stop closes running plug-ins first. The failed run proves the
+   * plug-in was ended; the time bound only catches a stop that hangs, so
+   * it leaves room for a loaded machine (5.7 s seen at load 11). */
   {
     BackgroundRun run = { 0 };
     pthread_t     thread;
@@ -14350,7 +19973,7 @@ main (int argc, char **argv)
     api->stop (engine);
     stopped = now_ms () - start;
     pthread_join (thread, NULL);
-    CHECK (running && run.status != GLIMS_STATUS_OK && stopped < 5000,
+    CHECK (running && run.status != GLIMS_STATUS_OK && stopped < 15000,
            "stopping the engine ends a running plug-in (stopped in %.0f ms, run %d)", stopped, run.status);
   }
 

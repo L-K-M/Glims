@@ -8,8 +8,13 @@ final class ExportSavePanel: NSObject, NSOpenSavePanelDelegate {
     let panel = NSSavePanel()
     let form: ExportOptionsForm
 
-    init(baseName: String, settings: ExportSettings, context: ExportOptionsForm.Context = .ordinary) {
-        form = ExportOptionsForm(settings: settings, context: context)
+    init(baseName: String, settings: ExportSettings, context: ExportOptionsForm.Context = .ordinary,
+         supportsBitmapPSD: Bool = false, supportsBitmapThresholdPSD: Bool = false,
+         supportsBitmapDiffusionPSD: Bool = false, supportsDuotonePSD: Bool = false) {
+        form = ExportOptionsForm(settings: settings, context: context, supportsBitmapPSD: supportsBitmapPSD,
+                                 supportsBitmapThresholdPSD: supportsBitmapThresholdPSD,
+                                 supportsBitmapDiffusionPSD: supportsBitmapDiffusionPSD,
+                                 supportsDuotonePSD: supportsDuotonePSD)
         super.init()
         panel.title = "Export Image"
         panel.prompt = "Export"
@@ -49,6 +54,9 @@ extension ExportFormat {
         case .gif: return .gif
         case .bmp: return .bmp
         case .tga: return UTType("com.truevision.tga-image")!
+        case .pcx: return UTType("com.zsoft.pcx") ?? UTType(filenameExtension: "pcx")!
+        case .eps: return UTType("com.adobe.encapsulated-postscript") ?? UTType(filenameExtension: "eps")!
+        case .pdf: return .pdf
         }
     }
 }

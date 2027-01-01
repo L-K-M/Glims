@@ -12,18 +12,35 @@ Current capture covers these command families:
 
 - Rectangle, ellipse and polygon selections, with their selection options.
 - Color selection, with its point and options.
-- Selection commands, including Select Alpha and radius-based changes.
+- Selection commands, including Select Alpha and Smooth. Smooth applies its
+  recorded radius to the current selection on replay.
 - Channel ▸ To Selection, with its combination operation and the explicitly
   invoked source channel (which may differ from the active paint target).
-- Image rotation and flipping.
-- Image scaling.
+- Image rotation and flipping, including arbitrary canvas rotation with its signed angle and background fill.
+- Image scaling, including an explicitly chosen resampling method.
 - Canvas resizing, with offset and fill color.
 - Image cropping.
 - Supported layer property changes: name, visibility, opacity and blend mode.
-- Complete Pencil, Eraser and Paintbrush gestures with supported brush settings.
-- A newly applied Levels, Curves, Color Balance, Hue/Saturation or
-  Brightness/Contrast adjustment on an explicitly bound layer, with the whole
-  accepted settings.
+- Complete Pencil, Eraser, Paintbrush and Sponge gestures with supported brush settings,
+  including accepted tablet rotation and tangential pressure.
+- A newly applied Levels, Curves, Color Balance, Hue/Saturation,
+  Brightness/Contrast or Replace Color adjustment on an explicitly bound
+  layer, with the whole accepted settings.
+- A newly applied Levels, Curves or Brightness/Contrast adjustment on a bound layer mask.
+- A newly applied Gaussian Blur or Unsharp Mask on an explicitly bound layer,
+  with the whole accepted settings.
+- A Move Layer offset from a Move-tool drag or an arrow-key nudge, with the
+  active layer's whole-pixel delta.
+- Duplicate Layers and Delete Layers with exactly one selected layer.
+- Merge Visible, which combines the visible top-level layers.
+- Add Layer Mask, with its owned source tag and whether the new mask starts
+  as the edit target.
+- Select Similar, with its threshold, antialiasing and sample-merged choice.
+- Layer > Matting's Defringe, Remove Black Matte and Remove White Matte,
+  with the operation and the Defringe width, on an explicitly bound layer.
+- Layer > Group with Previous, Ungroup and Merge Group, with the owned
+  command tag, on an explicitly bound layer. Merge Group names its merged
+  layer as a produced symbol for later rows.
 
 - Physical Lab selections (Rectangle, Ellipse, Lasso, All/None/Invert), Fill,
   Levels/Curves Apply and complete Brush gestures, including
@@ -34,18 +51,42 @@ Current capture covers these command families:
   an explicitly bound ink. See [native ink recording](ink-recorder.md).
 
 Other layer changes, other effects (including edits to an existing effect)
-and file operations remain outside this capture scope. A live recording
-belongs to one open image. To use a saved recording in another image, load
-it in that image and choose its targets.
+and file operations remain outside this capture scope. The reparenting
+Move Layer command is named Reorder Layer in its failed row, so it stays
+distinguishable from the recorded offset move. Duplicate Layers and Delete
+Layers with two or more selected layers keep an explicit failed row. While
+recording, such an admitted command still reserves one explicit unsupported
+row that names the command, so a recording never looks complete while
+omitting an edit and replay refuses the log. A command refused before it is admitted, a preview
+and its Cancel, a cancelled file import, a target pick, a view change, a
+save, an export, a read and an Edit > Purge add no row, and replay's own
+commands add none. Purge is not an image edit and changes no pixels.
+Purging a document's undo history does not clear or alter its recording:
+the log and the palette stay saveable, and replay still refuses a log whose
+captured sequence is incomplete. A
+plug-in keeps its row even when cancelled, because it can change the image
+before it stops and nothing rolls that back. A live recording belongs to one
+open image. To use a saved recording in another image, load it in that
+image and choose its targets.
 
-Levels, Curves, Color Balance, Hue/Saturation and Brightness/Contrast record
-the final native settings when Apply is admitted. Preview updates, Cancel and refused Apply
-add no row. An admitted Apply retains its place if recording stops while it
-is pending. A native failure becomes a failure row. Applying any of these
-ordinary layer adjustments to a mask/channel or editing an existing effect also produces an
-explicit unsupported row after a successful commit, so the recording cannot
-silently replay an incomplete sequence. A settings capture failure preserves
-the live edit and marks the recording as failed.
+Levels, Curves, Color Balance, Hue/Saturation, Brightness/Contrast, Gaussian
+Blur, Unsharp Mask and Replace Color record the final native settings when
+Apply is admitted. Preview updates, Cancel and refused Apply add no row. An admitted
+Apply retains its place if recording stops while it is pending. A native
+failure becomes a failure row. Applying any of these commands to a channel,
+applying ones other than Levels, Curves or Brightness/Contrast to a mask, or
+editing an existing effect also produces an explicit unsupported row after a
+successful commit, so the recording cannot silently replay an incomplete
+sequence. A settings capture failure preserves the live edit and marks the
+recording as failed. Applying any other filter, or editing an existing effect
+of any kind, keeps the live edit and adds an explicit unsupported row naming
+the filter, so replay refuses the incomplete recording.
+
+Mask Levels, Curves and Brightness/Contrast record the mask owner and its
+editing role. Rebinding requires a layer with a mask, and replay checks the
+current native target before changing
+pixels. A target that changes before Apply cannot be saved as a replayable
+binding. The mask adjustment uses one Undo step.
 
 ## Stroke capture
 
@@ -65,9 +106,16 @@ pressure; other outputs, pixmap/pipe brushes and unknown configurations refuse
 capture. There is no promise of portable pixels across engine versions.
 
 The trace stores image coordinates, pressure, signed tilt and millisecond
-timestamps, with the accepted batch boundaries intact. It does not infer
-velocity or direction. For the ordinary RGB/gray stroke path, only pixel layers can be bound; painting a mask/channel or using another paint tool produces an
-explicit unsupported row. Saved strokes use recording format version 2;
+timestamps, with the accepted batch boundaries intact. Tablet traces also
+retain optional rotation and tangential pressure. It does not infer velocity
+or direction. For the ordinary RGB stroke path, only pixel layers can be
+bound; painting a mask/channel or using another paint tool produces an
+explicit unsupported row. Pencil and Paintbrush can record on opaque or
+alpha-bearing RGB layers. Eraser captures its selected background color for
+replay on opaque layers. Pencil, legacy Eraser and Paintbrush mouse strokes
+use recording format version 2; Sponge mouse strokes require version 20,
+ordinary tablet strokes require version 21, and Eraser strokes with a
+captured background require version 22. Otherwise,
 recordings without successful strokes retain version 1; Channel ▸ To Selection
 raises the file to version 3, a committed Transform-tool layer affine
 raises it to version 4, a committed Levels adjustment raises it to
@@ -77,8 +125,23 @@ to version 8, a Hue/Saturation adjustment raises it to version 9, and a
 Brightness/Contrast adjustment raises it to version 10. Native ink Fill/Clear/
 Invert and Levels use version 11; native ink Curves uses version 12.
 Physical Lab Fill/Curves use version 13, Lab Brush version 14 and Lab selections
-version 15. Mixed recordings use
-the highest required version. See
+version 15. Ink Brush uses 16, Lab Levels 17, layered Lab Brush 18, layered Lab
+Fill 19, Sponge strokes 20, and ordinary tablet strokes 21. Mixed recordings use
+the highest required version. Mask Levels, Curves and Brightness/Contrast require
+versions 23, 24 and 25 respectively; Gaussian Blur and Unsharp Mask require
+version 26, Image Size with a chosen resampling method version 27, and arbitrary
+canvas rotation with its background fill version 28. Smooth Selection uses
+version 29, one-click adjustments version 30, Image Size with a resolution
+version 31, a crop to a target size version 32, the six layer edits
+version 33: a Move Layer offset, Duplicate Layers, Delete Layers, Merge
+Visible, Add Layer Mask and Select Similar, Layer > Matting version 34:
+Defringe, Remove Black Matte and Remove White Matte, and Image > Adjust
+> Variations version 35 with its three tonal ranges, lightness and
+saturation, Select > Color Range version 36 with its mode, fuzziness,
+Invert and sampled colors, clipping groups version 37 with the owned
+command tag, and Image > Adjust > Replace Color version 38 with its
+fuzziness, samples and corrections. Strokes carrying paint mode, spacing
+or fade use version 39. See
 [the file format](recorder-file-format.md) for its closed schema and limits.
 
 Record starts a fresh log, replacing the prior recording. Stop stops accepting
@@ -122,6 +185,12 @@ The image's Save and Export commands remain separate.
 use specific layers, masks or channels, choose each target in the binding
 sheet. A matching name is a description; it does not select a target. Loading
 installs the command list. Use **Replay** separately to edit the image.
+
+Layers that a recorded command creates are bound automatically on replay. A
+recording can duplicate a layer and then edit or delete the copy, or merge
+visible layers and then edit the result, all in one installation. The binding
+sheet never offers those created layers as choices; their captured
+descriptions still travel in the file.
 
 Before replacing an unsaved recording or removing it through Close, Quit or
 Revert, Glims offers Save, Discard Changes or Cancel. Discard Changes grants

@@ -36,7 +36,7 @@ final class ExportOptionsFormTests: XCTestCase {
     }
 
     func testEveryFormatHasATitleAndAnExtensionThatParsesBack() {
-        XCTAssertEqual(ExportFormat.allCases, [.png, .jpeg, .tiff, .psd, .gif, .bmp, .tga])
+        XCTAssertEqual(ExportFormat.allCases, [.png, .jpeg, .tiff, .psd, .gif, .bmp, .tga, .pcx, .eps, .pdf])
         for format in ExportFormat.allCases {
             XCTAssertFalse(format.title.isEmpty)
             XCTAssertFalse(format.preferredExtension.isEmpty)
@@ -53,6 +53,15 @@ final class ExportOptionsFormTests: XCTestCase {
         }
         for ext in ["tif", "tiff", "TIF", "TIFF"] {
             XCTAssertEqual(ExportFormat.forFileExtension(ext), .tiff, ext)
+        }
+        for ext in ["pcx", "PCX", "pcc", "PCC", ".pcx"] {
+            XCTAssertEqual(ExportFormat.forFileExtension(ext), .pcx, ext)
+        }
+        for ext in ["eps", "EPS", ".ePs"] {
+            XCTAssertEqual(ExportFormat.forFileExtension(ext), .eps, ext)
+        }
+        for ext in ["pdf", "PDF", ".pdf"] {
+            XCTAssertEqual(ExportFormat.forFileExtension(ext), .pdf, ext)
         }
     }
 
@@ -81,6 +90,28 @@ final class ExportOptionsFormTests: XCTestCase {
         XCTAssertTrue(form.commitEditing())
     }
 
+    func testPcxEpsPdfFormatsExposeExtensionsAndExplanations() {
+        let form = ExportOptionsForm()
+        for fmt in [ExportFormat.pcx, .eps, .pdf] {
+            form.selectFormat(fmt)
+            XCTAssertEqual(form.settings.format, fmt)
+            XCTAssertTrue(form.commitEditing(), "\(fmt) should be committable with defaults")
+        }
+        XCTAssertEqual(ExportFormat.forFileExtension("pcx"), .pcx)
+        XCTAssertEqual(ExportFormat.forFileExtension("pcc"), .pcx)
+        XCTAssertEqual(ExportFormat.forFileExtension("eps"), .eps)
+        XCTAssertEqual(ExportFormat.forFileExtension("pdf"), .pdf)
+        form.selectFormat(.pcx)
+        XCTAssertFalse(form.pcxExplanation.isHidden)
+        XCTAssertTrue(form.pcxExplanation.stringValue.lowercased().contains("pcx"))
+        form.selectFormat(.eps)
+        XCTAssertFalse(form.epsExplanation.isHidden)
+        XCTAssertTrue(form.epsExplanation.stringValue.lowercased().contains("eps"))
+        form.selectFormat(.pdf)
+        XCTAssertFalse(form.pdfExplanation.isHidden)
+        XCTAssertTrue(form.pdfExplanation.stringValue.lowercased().contains("pdf"))
+    }
+
     func testPsdContentChoiceSurvivesOtherFormatEdits() {
         let form = ExportOptionsForm()
         XCTAssertTrue(form.psdLayoutPopup.isHidden)
@@ -101,6 +132,112 @@ final class ExportOptionsFormTests: XCTestCase {
         XCTAssertTrue(form.commitEditing(), "an unrelated hidden field draft cannot block PSD")
         XCTAssertEqual(form.settings.psdLayout, .merged)
         XCTAssertEqual(form.psdLayoutPopup.indexOfSelectedItem, 1)
+    }
+
+    func testDuotoneChoiceIsExplicitFlattenedAndRequiresCapability() throws {
+        let form = ExportOptionsForm(supportsDuotonePSD: true)
+        form.selectFormat(.psd)
+        let index = try XCTUnwrap(PsdOutputColor.allCases.firstIndex(of: .duotone))
+        XCTAssertTrue(try XCTUnwrap(form.psdColorPopup.item(at: index)).isEnabled)
+        form.psdColorPopup.selectItem(at: index)
+        fire(form.psdColorPopup)
+        XCTAssertEqual(form.settings.psdColor, .duotone)
+        XCTAssertEqual(form.settings.psdLayout, .merged)
+        XCTAssertFalse(form.psdLayoutPopup.isEnabled)
+        XCTAssertTrue(form.psdExplanation.stringValue.contains("preview remains grayscale"))
+        XCTAssertTrue(form.commitEditing())
+        XCTAssertThrowsError(try form.settings.nativeValue())
+        let old = ExportOptionsForm(settings: form.settings)
+        XCTAssertFalse(try XCTUnwrap(old.psdColorPopup.item(at: index)).isEnabled)
+        XCTAssertFalse(old.commitEditing())
+        XCTAssertTrue(old.lastError?.contains("not available") == true)
+    }
+
+    func testBitmapPSDChoiceIsExplicitAndKeepsOnlyMergedContent() throws {
+        let form = ExportOptionsForm(supportsBitmapPSD: true)
+        form.selectFormat(.psd)
+        let index = try XCTUnwrap(PsdOutputColor.allCases.firstIndex(of: .bitmap))
+        XCTAssertTrue(try XCTUnwrap(form.psdColorPopup.item(at: index)).isEnabled)
+        form.psdColorPopup.selectItem(at: index)
+        fire(form.psdColorPopup)
+        XCTAssertEqual(form.settings.psdColor, .bitmap)
+        XCTAssertEqual(form.settings.psdLayout, .merged)
+        XCTAssertFalse(form.psdLayoutPopup.isEnabled)
+        XCTAssertTrue(form.psdExplanation.stringValue.contains("transparency"))
+        XCTAssertTrue(form.commitEditing())
+        XCTAssertThrowsError(try form.settings.nativeValue(), "Bitmap may never fall through to indexed PSD export")
+        form.psdColorPopup.selectItem(at: try XCTUnwrap(PsdOutputColor.allCases.firstIndex(of: .document)))
+        fire(form.psdColorPopup)
+        XCTAssertTrue(form.psdLayoutPopup.isEnabled)
+    }
+
+    func testBitmapPSDIsUnavailableWithoutEngineCapability() throws {
+        var value = ExportSettings()
+        value.format = .psd
+        value.psdColor = .bitmap
+        value.psdLayout = .merged
+        let form = ExportOptionsForm(settings: value)
+        let index = try XCTUnwrap(PsdOutputColor.allCases.firstIndex(of: .bitmap))
+        XCTAssertFalse(try XCTUnwrap(form.psdColorPopup.item(at: index)).isEnabled)
+        XCTAssertFalse(form.commitEditing())
+        XCTAssertTrue(form.lastError?.contains("not available") == true)
+        value.psdLayout = .layers
+        XCTAssertFalse(value.isReadyToExport)
+    }
+
+    func testBitmapThresholdIsExplicitAndRejectsInvalidDraft() throws {
+        let form = ExportOptionsForm(supportsBitmapPSD: true, supportsBitmapThresholdPSD: true)
+        form.selectFormat(.psd)
+        form.psdColorPopup.selectItem(at: try XCTUnwrap(PsdOutputColor.allCases.firstIndex(of: .bitmap)))
+        fire(form.psdColorPopup)
+        XCTAssertEqual(form.settings.bitmapMethod, .existing)
+        form.bitmapMethodPopup.selectItem(at: try XCTUnwrap(ExportSettings.BitmapMethod.allCases.firstIndex(of: .threshold)))
+        fire(form.bitmapMethodPopup)
+        XCTAssertEqual(form.settings.bitmapMethod, .threshold)
+        XCTAssertTrue(form.psdExplanation.stringValue.contains("at or below"))
+        form.bitmapThresholdRow.field.stringValue = "128"
+        XCTAssertTrue(form.commitEditing())
+        XCTAssertEqual(form.settings.bitmapThreshold, 128)
+        form.bitmapThresholdRow.field.stringValue = "256"
+        XCTAssertFalse(form.commitEditing())
+        XCTAssertEqual(form.settings.bitmapThreshold, 128)
+        XCTAssertTrue(form.lastError?.contains("0 to 255") == true)
+        form.bitmapMethodPopup.selectItem(at: try XCTUnwrap(ExportSettings.BitmapMethod.allCases.firstIndex(of: .existing)))
+        fire(form.bitmapMethodPopup)
+        XCTAssertTrue(form.commitEditing(), "a hidden threshold draft does not block strict output")
+    }
+
+    func testBitmapThresholdCannotFallBackOnOlderAdapter() throws {
+        var settings = ExportSettings()
+        settings.format = .psd
+        settings.psdColor = .bitmap
+        settings.psdLayout = .merged
+        settings.bitmapMethod = .threshold
+        let form = ExportOptionsForm(settings: settings, supportsBitmapPSD: true)
+        let index = try XCTUnwrap(ExportSettings.BitmapMethod.allCases.firstIndex(of: .threshold))
+        XCTAssertFalse(try XCTUnwrap(form.bitmapMethodPopup.item(at: index)).isEnabled)
+        XCTAssertFalse(form.commitEditing())
+        XCTAssertTrue(form.lastError?.contains("not available") == true)
+    }
+
+    func testDiffusionChoiceIsExplicitAndRequiresItsCapability() throws {
+        let index = try XCTUnwrap(ExportSettings.BitmapMethod.allCases.firstIndex(of: .diffusion))
+        let form = ExportOptionsForm(supportsBitmapPSD: true, supportsBitmapThresholdPSD: true,
+                                     supportsBitmapDiffusionPSD: true)
+        form.selectFormat(.psd)
+        form.psdColorPopup.selectItem(at: try XCTUnwrap(PsdOutputColor.allCases.firstIndex(of: .bitmap)))
+        fire(form.psdColorPopup)
+        XCTAssertTrue(try XCTUnwrap(form.bitmapMethodPopup.item(at: index)).isEnabled)
+        form.bitmapMethodPopup.selectItem(at: index)
+        fire(form.bitmapMethodPopup)
+        XCTAssertEqual(form.settings.bitmapMethod, .diffusion)
+        XCTAssertTrue(form.psdExplanation.stringValue.contains("dithering"))
+        XCTAssertTrue(form.commitEditing())
+        let unsupported = ExportOptionsForm(settings: form.settings, supportsBitmapPSD: true,
+                                            supportsBitmapThresholdPSD: true)
+        XCTAssertFalse(try XCTUnwrap(unsupported.bitmapMethodPopup.item(at: index)).isEnabled)
+        XCTAssertFalse(unsupported.commitEditing())
+        XCTAssertTrue(unsupported.lastError?.contains("not available") == true)
     }
 
     // MARK: Validation gate

@@ -201,10 +201,32 @@ final class CanvasToolController {
             fromCenter: selectionDragFlags.contains(.option))
     }
     private var lassoPoints: [CGPoint] = []
+
+    /// The Polygon Lasso's open polygon. Unlike a drag it outlives the
+    /// press: corners accumulate across clicks until a double-click, a
+    /// click on the first corner or Return closes it, and Escape, a tool
+    /// change or another tool's press drops it without a native call.
+    private struct OpenPolygon {
+        var corners: [CGPoint]
+        /// Captured at the first click, like a drag's press modifiers.
+        let operation: EngineSession.SelectOperation
+        /// The floating selection seen at the first click; the polygon
+        /// commits through it only while it is unchanged.
+        let floating: EngineSession.FloatingState?
+    }
+    private var openPolygon: OpenPolygon?
+    /// Where the rubber-band edge from the last corner ends (image pixels).
+    private var polygonPointer: CGPoint?
+    /// The open polygon's corners, for the Tool Options hint and tests.
+    var openPolygonCorners: [CGPoint]? { openPolygon?.corners }
+
     /// The gradient gesture's captured values (identity, settings, colors),
     /// taken once at the press so later UI/tool/color changes cannot
     /// redirect the queued work; only the endpoints track the drag.
     private var gradientCapture: GradientGestureSnapshot?
+    /// The Line tool's settings and foreground color, captured at the
+    /// press like the gradient's; only the end point tracks the drag.
+    private var lineCapture: EngineSession.LineDrawSettings?
     private var handOrigin: (window: NSPoint, scroll: NSPoint)?
     /// Held temporary-tool modifiers: Space for the hand, Command for the
     /// move tool, Option for color sampling.
@@ -218,12 +240,22 @@ final class CanvasToolController {
     private var hintEventsStopped = false
     /// The crop rectangle waiting for Return (image pixels).
     private(set) var pendingCrop: CGRect?
+    /// The Crop tool's resolved Fixed Target Size, when the option is on
+    /// and its fields hold a valid size; nil drives the plain crop path.
+    /// A setting saved under a newer adapter stays inert on one without
+    /// slot 252.
+    private var cropTarget: CropTarget? {
+        guard document.session.supportsCropResize else { return nil }
+        return ToolState.shared.cropTarget.resolved(imageResolution: document.resolution)
+    }
     /// The Transform tool's pending transform, waiting for Return.
     private(set) var transformSession: LayerTransformSession?
     private var transformDrag: LayerTransformSession.Drag?
     private var transformMode: LayerTransformSession.Mode = .scaleRotate
     private(set) var transformCommitIsPending = false
     private var colorPickGeneration: UInt64 = 0
+    /// The color the current pick sets; its press decides for the whole drag.
+    private var colorPickTarget = ToolColorTarget.foreground
     private var textPickGeneration: UInt64 = 0
     /// The pointer's last image location during a Transform drag, so a
     /// modifier-only event recomputes the preview from the same point.
@@ -269,6 +301,11 @@ final class CanvasToolController {
     var onTextNeedsRestore: ((_ layer: Int32, _ stateVersion: Int) -> Void)?
     /// View-only refreshes never use onStatus, which clears error latches.
     var onHintChange: ((ToolHintPolicy.Refresh) -> Void)?
+    /// While Select > Color Range is open, a press samples for its panel
+    /// instead of running the current tool. Hand and Zoom keep their own
+    /// gestures; scrolling and keyboard zoom are untouched. Set by the
+    /// panel while it is open and cleared when it closes.
+    var canvasSampler: ((CGPoint, NSEvent.ModifierFlags) -> Void)?
 
     var hint: String {
         // An idle hint has modifier state, not a tablet device event. The
@@ -289,13 +326,25 @@ final class CanvasToolController {
             }
         }
         let phase: ToolHintPolicy.Phase
-        if acceptedTool != nil { phase = .dragging }
+        if tool == .polygonLasso, let polygon = openPolygon { phase = .polygonOpen(corners: polygon.corners.count) }
+        else if acceptedTool != nil { phase = .dragging }
         else if tool == .text, textEditor != nil { phase = .textEditing }
-        else if tool == .crop, let crop = pendingCrop { phase = .cropReady(width: Int(crop.width), height: Int(crop.height)) }
+        else if tool == .crop, let crop = pendingCrop { phase = cropPhase(crop) }
         else if tool == .transform, transformSession?.isIdentity == false { phase = .transformReady }
         else { phase = .idle }
         return ToolHintPolicy.hint(tool: tool, phase: phase, flags: flags,
-                                   mode: document.colorInfo.mode)
+                                   mode: document.colorInfo.mode, layout: document.storage.layout,
+                                   canSampleLayeredLab: document.session.supportsLayeredLabSampling)
+    }
+
+    /// The hint phase for a pending crop: the resampling message when the
+    /// Fixed Target Size resolves, else the plain crop's.
+    private func cropPhase(_ crop: CGRect) -> ToolHintPolicy.Phase {
+        if let target = cropTarget {
+            return .cropResizeReady(width: target.width, height: target.height,
+                                    resolution: target.resolution?.x)
+        }
+        return .cropReady(width: Int(crop.width), height: Int(crop.height))
     }
 
     private func hintChanged(_ reason: ToolHintPolicy.Refresh) {
@@ -369,6 +418,7 @@ final class CanvasToolController {
             if ToolState.shared.current != .text, self.textEditor != nil {
                 self.finishTextEditing()
             }
+            if ToolState.shared.current != .polygonLasso { self.cancelPolygon() }
             // A tool change cancels this window's in-progress guide drag
             // (ghost cleared, no native guide action) and any Move snap
             // or floating move (preview cleared, the release then commits
@@ -412,22 +462,34 @@ final class CanvasToolController {
         defer { hintChanged(.afterAction) }
         let point = canvas.imagePoint(for: event)
         let tool = pointerTool(for: event)
+        if let sampler = canvasSampler, tool != .hand, tool != .zoom {
+            sampler(point, event.modifierFlags)
+            return
+        }
         let optionDown = keyboard.optionIsDown(flags: event.modifierFlags)
-        guard document.toolIsAvailable(tool),
-              !(document.colorInfo.mode.usesNativeChannels && optionDown && tool.paintTool != nil) else {
-            onStatus?(document.colorInfo.mode == .lab
-                ? "Choose an available Brush, selection, Hand or Zoom tool for Lab."
-                : "Choose Brush, Pencil, Airbrush or a selection tool to edit ink channels.")
+        let canSampleLabBrush = document.storage.layout == .layeredLab && tool == .paintbrush &&
+            document.session.supportsLayeredLabSampling
+        let toolAvailable = document.toolIsAvailable(tool)
+        guard toolAvailable,
+              !(document.colorInfo.mode.usesNativeChannels && optionDown && tool.paintTool != nil && !canSampleLabBrush) else {
+            if toolAvailable && document.storage.layout == .layeredLab && tool == .paintbrush && optionDown {
+                onStatus?("Release Option to paint the selected Lab layer.")
+            } else {
+                onStatus?(document.colorInfo.mode == .lab
+                    ? "Choose an available Lab editing or navigation tool."
+                    : "Choose Brush, Pencil, Airbrush or a selection tool to edit ink channels.")
+            }
             return
         }
         let labSelectionTool = document.storage.layout == .layeredLab && document.acceptsLabSelections &&
-            [.rectangleSelect, .ellipseSelect, .lasso].contains(tool)
+            [.rectangleSelect, .ellipseSelect, .lasso, .polygonLasso].contains(tool)
         let labLayerBrushTool = document.storage.layout == .layeredLab && tool == .paintbrush &&
             document.toolIsAvailable(tool)
         guard document.acceptsEdits || labSelectionTool || labLayerBrushTool || [.hand, .zoom, .eyedropper].contains(tool) else {
             onStatus?("Finish the current operation before editing the image.")
             return
         }
+        if tool != .polygonLasso, tool != .hand, tool != .zoom { cancelPolygon() }
         dragTool = tool
         springLetters.pointerBegan(using: tool, selectionRevision: ToolState.shared.selectionRevision)
         if tool != .transform, transformSession != nil {
@@ -449,19 +511,32 @@ final class CanvasToolController {
                 } else {
                     // Option with any other paint tool temporarily samples
                     // the foreground color, as the Color Picker does.
+                    colorPickTarget = .foreground
                     pickColor(at: point)
                     dragTool = .eyedropper
                 }
                 return
             }
-            if (paintTool == .clone || paintTool == .heal), ToolState.shared.cloneSource == nil {
+            let fromPattern = paintTool == .clone && ToolState.shared.cloneFrom == .pattern
+            if fromPattern, ToolState.shared.patternStore.identity == nil {
+                onStatus?("Choose a pattern in Tool Options first.")
+                NSSound.beep()
+                dragTool = nil
+                return
+            }
+            if (paintTool == .clone || paintTool == .heal), !fromPattern, ToolState.shared.cloneSource == nil {
                 onStatus?("Option-click the image to set the \(tool.name.lowercased()) source first.")
                 NSSound.beep()
                 dragTool = nil
                 return
             }
             tabletStrokeCapture = TabletEraserProximity.shared.strokeCapture(for: event)
-            let brush = ToolState.shared.brush(for: tool)
+            var brush = ToolState.shared.brush(for: tool)
+            // A pattern source has no picked point; its alignment is the engine's.
+            let picked = (paintTool == .clone || paintTool == .heal) && !fromPattern ? brush.source : nil
+            if let picked {
+                brush.source = ToolState.shared.cloneAlignment.source(picked, strokeAtX: point.x, y: point.y)
+            }
             if let capture = tabletStrokeCapture {
                 guard let sample = canvas.tabletStrokePoint(for: event, capture: capture) else {
                     tabletStrokeCapture = nil; dragTool = nil
@@ -473,6 +548,10 @@ final class CanvasToolController {
                     dragTool = nil; onStatus?("That pointer sample is invalid."); return
                 }
                 document.beginStroke(at: point, brush: brush)
+            }
+            // A refused press must not fix the alignment.
+            if let picked, document.strokeIsActive {
+                ToolState.shared.cloneAlignment.strokeStarted(picked, atX: point.x, y: point.y)
             }
             return
         }
@@ -487,6 +566,8 @@ final class CanvasToolController {
             if document.floatingState.isActive {
                 beginFloatingShape(tool, at: point, event: event)
             }
+        case .polygonLasso:
+            placePolygonCorner(at: point, event: event)
         case .magicWand, .selectByColor:
             var options = ToolState.shared.selectOptions
             options.operation = Self.operation(for: event.modifierFlags)
@@ -497,6 +578,7 @@ final class CanvasToolController {
                 document.selectColor(at: point, options: options)
             }
         case .eyedropper:
+            colorPickTarget = event.modifierFlags.contains(.option) ? .background : .foreground
             pickColor(at: point)
         case .hand:
             if let clip = canvas.enclosingScrollView?.contentView {
@@ -551,6 +633,12 @@ final class CanvasToolController {
             if tool == .gradient {
                 gradientCapture = ToolState.shared.gradientSnapshot(from: point, to: point)
             }
+        case .line:
+            dragStart = point
+            dragCurrent = point
+            var settings = ToolState.shared.lineSettings
+            settings.color = ToolState.shared.foreground
+            lineCapture = settings
         case .bucketFill:
             let state = ToolState.shared
             document.fill(at: point, mode: state.fillMode, color: state.foreground,
@@ -597,9 +685,25 @@ final class CanvasToolController {
             return
         }
         switch tool {
-        case .rectangleSelect, .ellipseSelect, .gradient, .crop:
+        case .rectangleSelect, .ellipseSelect:
             dragCurrent = point
             selectionDragFlags = event.modifierFlags
+            canvas.needsDisplay = true
+        case .crop:
+            if let target = cropTarget, let start = dragStart {
+                dragCurrent = target.constrainedEnd(point, from: start)
+            } else {
+                dragCurrent = point
+            }
+            selectionDragFlags = event.modifierFlags
+            canvas.needsDisplay = true
+        case .gradient:
+            guard let start = dragStart else { return }
+            dragCurrent = Self.gradientEnd(point, from: start, flags: event.modifierFlags)
+            canvas.needsDisplay = true
+        case .line:
+            guard let start = dragStart else { return }
+            dragCurrent = event.modifierFlags.contains(.shift) ? PolygonLassoGeometry.constrained(point, from: start) : point
             canvas.needsDisplay = true
         case .move:
             dragCurrent = point
@@ -613,6 +717,8 @@ final class CanvasToolController {
             if Self.recordLassoPoint(point, in: &lassoPoints) {
                 canvas.needsDisplay = true
             }
+        case .polygonLasso:
+            trackPolygonPointer(point, flags: event.modifierFlags)
         case .transform:
             guard var drag = transformDrag else { return }
             transformDragCurrent = point
@@ -647,6 +753,7 @@ final class CanvasToolController {
             lassoPoints = []
             handOrigin = nil
             gradientCapture = nil
+            lineCapture = nil
             transformDragCurrent = nil
             moveSnap = nil
             moveSnapWasRequested = false
@@ -745,22 +852,30 @@ final class CanvasToolController {
             guard !moveSnapWasRequested else { return }
             document.moveActiveLayer(by: CGSize(width: (end.x - start.x).rounded(), height: (end.y - start.y).rounded()))
         case .gradient:
-            guard let start = dragStart, hypot(end.x - start.x, end.y - start.y) >= 1,
-                  let capture = gradientCapture else { return }
+            guard let start = dragStart, let capture = gradientCapture else { return }
+            let finish = Self.gradientEnd(end, from: start, flags: event.modifierFlags)
+            guard hypot(finish.x - start.x, finish.y - start.y) >= 1 else { return }
             // The gesture commits through the counted resource queue with
             // the values captured at the press; only the endpoints move
             // with the drag. The identity resolves on the engine worker
             // inside the queued job — never on main.
-            let snapshot = capture.withEndpoints(from: start, to: end)
+            let snapshot = capture.withEndpoints(from: start, to: finish)
             document.gradientResource(snapshot.identity, from: snapshot.from, to: snapshot.to,
                                       settings: snapshot.settings)
+        case .line:
+            guard let start = dragStart, let settings = lineCapture else { return }
+            let finish = event.modifierFlags.contains(.shift) ? PolygonLassoGeometry.constrained(end, from: start) : end
+            // A click without a drag draws nothing, as in Photoshop.
+            guard finish.x.isFinite, finish.y.isFinite, hypot(finish.x - start.x, finish.y - start.y) >= 1 else { return }
+            document.drawLine(from: start, to: finish, settings: settings)
         case .crop:
             guard let start = dragStart else { return }
-            let rect = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
-                              width: abs(end.x - start.x), height: abs(end.y - start.y)).integral
+            let finish = cropTarget?.constrainedEnd(end, from: start) ?? end
+            let rect = CGRect(x: min(start.x, finish.x), y: min(start.y, finish.y),
+                              width: abs(finish.x - start.x), height: abs(finish.y - start.y)).integral
             pendingCrop = rect.width >= 1 && rect.height >= 1 ? rect : nil
-            onStatus?(pendingCrop == nil ? "Drag the area to keep."
-                                         : "Return crops to \(Int(rect.width)) × \(Int(rect.height)) px; Escape cancels.")
+            onStatus?(pendingCrop.map { ToolHintPolicy.hint(tool: .crop, phase: cropPhase($0), flags: []) }
+                      ?? "Drag the area to keep.")
         case .rectangleSelect, .ellipseSelect:
             dragCurrent = end
             selectionDragFlags = event.modifierFlags
@@ -1201,6 +1316,109 @@ final class CanvasToolController {
         return true
     }
 
+    // MARK: Polygon Lasso
+
+    /// A Polygon Lasso press: the first click opens a polygon with the
+    /// press modifiers' operation; later clicks add corners (Shift keeps
+    /// the edge at a multiple of 45 degrees). A double-click or a click on
+    /// the first corner closes it, as in Photoshop.
+    private func placePolygonCorner(at point: CGPoint, event: NSEvent) {
+        guard point.x.isFinite, point.y.isFinite else {
+            onStatus?("That pointer sample is invalid.")
+            return
+        }
+        guard var polygon = openPolygon, let last = polygon.corners.last else {
+            // A double-click's second press after the first closed the
+            // polygon (on the first corner) must not open another one.
+            guard event.clickCount < 2 else { return }
+            openPolygon = OpenPolygon(corners: [point], operation: Self.operation(for: event.modifierFlags),
+                                      floating: document.floatingState.isActive ? document.floatingState : nil)
+            polygonPointer = point
+            canvas.needsDisplay = true
+            return
+        }
+        // The pair's first click already placed the corner under it.
+        if event.clickCount >= 2 { return closePolygon() }
+        let corner = event.modifierFlags.contains(.shift) ? PolygonLassoGeometry.constrained(point, from: last) : point
+        if PolygonLassoGeometry.closes(polygon.corners, at: corner, scale: canvas.scale) { return closePolygon() }
+        guard corner != last else { return }
+        polygon.corners.append(corner)
+        openPolygon = polygon
+        polygonPointer = corner
+        canvas.needsDisplay = true
+    }
+
+    /// Moves the rubber-band edge's free end; the canvas forwards hover
+    /// as well as drags while a polygon is open.
+    func trackPolygonPointer(_ point: CGPoint, flags: NSEvent.ModifierFlags) {
+        guard let last = openPolygon?.corners.last, point.x.isFinite, point.y.isFinite else { return }
+        polygonPointer = flags.contains(.shift) ? PolygonLassoGeometry.constrained(point, from: last) : point
+        canvas.needsDisplay = true
+    }
+
+    /// Commits the open polygon as one selection command. Fewer than three
+    /// corners, or a floating selection that appeared, went away or
+    /// changed since the first click, commits nothing.
+    private func closePolygon() {
+        guard let polygon = openPolygon else { return }
+        cancelPolygon()
+        guard polygon.corners.count >= 3 else {
+            onStatus?("A polygon needs at least three corners.")
+            return
+        }
+        var options = ToolState.shared.selectOptions
+        options.operation = polygon.operation
+        if let expected = polygon.floating {
+            guard document.floatingState == expected else {
+                onStatus?("The floating selection changed, so the polygon was not applied.")
+                return
+            }
+            document.selectFloatingShape(.polygon(polygon.corners), options: options, expected: expected)
+            return
+        }
+        guard !document.floatingState.isActive else {
+            onStatus?("The floating selection changed, so the polygon was not applied.")
+            return
+        }
+        document.select(.polygon(polygon.corners), options: options)
+    }
+
+    private func removeLastPolygonCorner() {
+        guard var polygon = openPolygon else { return }
+        guard polygon.corners.count > 1 else {
+            cancelPolygon()
+            onStatus?("Selection cancelled.")
+            return
+        }
+        polygon.corners.removeLast()
+        openPolygon = polygon
+        canvas.needsDisplay = true
+    }
+
+    /// Drops the open polygon without a native call.
+    func cancelPolygon() {
+        guard openPolygon != nil else { return }
+        openPolygon = nil
+        polygonPointer = nil
+        canvas.needsDisplay = true
+        hintChanged(.context)
+    }
+
+    /// The placed edges, the rubber-band edge to the pointer, and a square
+    /// on the first corner once a click there would close the polygon.
+    private func drawOpenPolygon(_ polygon: OpenPolygon, scale: Double) {
+        guard let first = polygon.corners.first else { return }
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: first.x * scale, y: first.y * scale))
+        for corner in polygon.corners.dropFirst() { path.line(to: NSPoint(x: corner.x * scale, y: corner.y * scale)) }
+        if let pointer = polygonPointer { path.line(to: NSPoint(x: pointer.x * scale, y: pointer.y * scale)) }
+        EngineCanvasView.strokeMarchingAnts(path, phase: 0)
+        guard polygon.corners.count >= 3 else { return }
+        let reach = PolygonLassoGeometry.closeReach
+        EngineCanvasView.strokeMarchingAnts(NSBezierPath(rect: NSRect(x: first.x * scale - reach / 2, y: first.y * scale - reach / 2,
+                                                                    width: reach, height: reach)), phase: 0)
+    }
+
     /// A rect usable as the captured move geometry.
     private static func isUsableRect(_ rect: CGRect) -> Bool {
         rect.origin.x.isFinite && rect.origin.y.isFinite
@@ -1227,6 +1445,12 @@ final class CanvasToolController {
         onStatus?("Source set at \(Int(point.x)), \(Int(point.y)).")
     }
 
+    /// Shift holds a gradient to multiples of 45 degrees, as it does a line.
+    private static func gradientEnd(_ point: CGPoint, from start: CGPoint,
+                                    flags: NSEvent.ModifierFlags) -> CGPoint {
+        flags.contains(.shift) ? PolygonLassoGeometry.constrained(point, from: start) : point
+    }
+
     private func pickColor(at point: CGPoint) {
         colorPickGeneration &+= 1
         guard point.x >= 0, point.y >= 0, point.x < Double(document.info.width),
@@ -1234,24 +1458,31 @@ final class CanvasToolController {
         if EngineActivity.shared.isRenderingTransformPreview {
             let generation = colorPickGeneration
             let revision = ToolState.shared.selectionRevision
-            let foreground = ToolState.shared.foreground
+            let target = colorPickTarget.keyPath
+            let previous = ToolState.shared[keyPath: target]
             EngineActivity.shared.whenReadyForSynchronousRead { [weak self] in
                 guard let self, !self.document.isClosing,
                       self.colorPickGeneration == generation,
                       ToolState.shared.selectionRevision == revision,
-                      ToolState.shared.foreground == foreground else { return }
+                      ToolState.shared[keyPath: target] == previous else { return }
                 self.pickColor(at: point)
             }
             return
         }
         do {
-            let sample = try document.session.sampleColor(document.image,
-                x: Int(floor(point.x)), y: Int(floor(point.y)))
+            let x = Int(floor(point.x)), y = Int(floor(point.y))
+            let sample: EngineSession.SampledColor
+            if document.storage.layout == .layeredLab {
+                sample = try document.session.sampleLayeredLabColor(document.image, x: x, y: y)
+            } else {
+                sample = try document.session.sampleColor(document.image, x: x, y: y)
+            }
             // Editing colors use bounded sRGB and opaque alpha. Keep the
             // native fraction; clipping is separate from display quantization.
             let components = sample.alpha > 0 ? [sample.red, sample.green, sample.blue] : [0, 0, 0]
             let bounded = components.map { min(1, max(0, $0)) }
-            ToolState.shared.foreground = NSColor(srgbRed: bounded[0], green: bounded[1], blue: bounded[2], alpha: 1)
+            ToolState.shared[keyPath: colorPickTarget.keyPath] =
+                NSColor(srgbRed: bounded[0], green: bounded[1], blue: bounded[2], alpha: 1)
             ToolState.shared.notifyChange()
             if components != bounded {
                 onStatus?("The sampled color is outside sRGB; the tool color is clipped to 0–1.")
@@ -1265,6 +1496,8 @@ final class CanvasToolController {
 
     private static let returnKeys: Set<Int> = [36, 76]      // Return, keypad Enter
     private static let escapeKey = 53
+    private static let deleteKey = 51
+    private static let forwardDeleteKey = 117
     private static let tabKey = 48
     /// Temporary-tool modifiers, tool shortcuts, Space for the hand, digits,
     /// brackets and arrows. Returns false for keys it does not handle.
@@ -1279,6 +1512,23 @@ final class CanvasToolController {
         // Field editors and the on-canvas text overlay own ordinary typing,
         // including Space, digits and the color/Quick Mask letters.
         if textEditor != nil || canvas.window?.firstResponder is NSTextView { return false }
+
+        if openPolygon != nil, event.modifierFlags.intersection([.command, .control]).isEmpty {
+            switch keyCode {
+            case Self.escapeKey:
+                cancelPolygon()
+                onStatus?("Selection cancelled.")
+                return true
+            case _ where Self.returnKeys.contains(keyCode):
+                closePolygon()
+                return true
+            case Self.deleteKey, Self.forwardDeleteKey:
+                removeLastPolygonCorner()
+                return true
+            default:
+                break
+            }
+        }
 
         if keyCode == Self.escapeKey,
            floatingShape != nil || dragTool == .rectangleSelect || dragTool == .ellipseSelect || dragTool == .lasso {
@@ -1335,7 +1585,11 @@ final class CanvasToolController {
             return true
         }
         if let rect = pendingCrop, Self.returnKeys.contains(keyCode) {
-            document.crop(to: rect)
+            if let target = cropTarget {
+                document.crop(to: rect, target: target)
+            } else {
+                document.crop(to: rect)
+            }
             pendingCrop = nil
             canvas.needsDisplay = true
             finishSpringInteractionIfReady()
@@ -1496,7 +1750,7 @@ final class CanvasToolController {
             if dragTool?.paintTool != nil, document.strokeIsActive { document.endStroke() }
             tabletStrokeCapture = nil
             dragTool = nil; dragStart = nil; dragCurrent = nil
-            lassoPoints = []; handOrigin = nil; gradientCapture = nil
+            lassoPoints = []; handOrigin = nil; gradientCapture = nil; lineCapture = nil
             selectionDragFlags = []; pendingCrop = nil
             cancelTransform(message: nil)
             canvas.needsDisplay = true
@@ -1530,6 +1784,10 @@ final class CanvasToolController {
     /// The rubber band or lasso path of a selection being drawn, in view
     /// coordinates (the canvas is flipped).
     func drawOverlay(scale: Double) {
+        if let polygon = openPolygon {
+            drawOpenPolygon(polygon, scale: scale)
+            return
+        }
         if dragTool != nil, let preview = floatingShape?.preview {
             let bounds = preview.rect
             let outline = NSBezierPath(rect: NSRect(x: bounds.minX * scale, y: bounds.minY * scale,
@@ -1558,7 +1816,7 @@ final class CanvasToolController {
             guard let start = dragStart, let end = dragCurrent else { return }
             path = NSBezierPath(rect: NSRect(x: min(start.x, end.x) * scale, y: min(start.y, end.y) * scale,
                                              width: abs(end.x - start.x) * scale, height: abs(end.y - start.y) * scale))
-        case .gradient?:
+        case .gradient?, .line?:
             guard let start = dragStart, let end = dragCurrent else { return }
             path = NSBezierPath()
             path.move(to: NSPoint(x: start.x * scale, y: start.y * scale))
@@ -1772,27 +2030,32 @@ final class CanvasToolController {
             dragTool = nil
             return
         }
-        if document.isChannelTargetActive {
+        if document.isChannelTargetActive, !document.canTransformChannels {
             onStatus?("Return to Layers before transforming; the current channel cannot be transformed.")
             dragTool = nil
             return
         }
         guard document.activeDrawable != nil else {
-            onStatus?("Select a layer to transform after the target change finishes.")
+            let channelMessage = document.hasMultipleSelectedChannels
+                ? "Select only one channel to transform." : "Select a channel to transform."
+            onStatus?(document.isChannelTargetActive
+                      ? channelMessage : "Select a layer to transform after the target change finishes.")
             dragTool = nil
             return
         }
-        guard let layer = document.layers.first(where: { $0.id == document.activeLayer }),
-              layer.bounds.width > 0, layer.bounds.height > 0 else {
-            onStatus?("Select a layer to transform.")
+        guard let target = transformTarget() else {
+            onStatus?(document.isChannelTargetActive
+                      ? "The channel covers nothing to transform. Make a selection first."
+                      : "Select a layer to transform.")
             dragTool = nil
             return
         }
-        // A session for another layer, or for bounds an undo has since
-        // changed, no longer describes the layer.
-        if transformSession?.layer != layer.id || transformSession?.original != layer.bounds {
+        // A session for another target, or for a box an undo has since
+        // changed, no longer describes it.
+        if transformSession?.layer != target.id || transformSession?.original != target.bounds
+            || transformSession?.targetsChannel != target.channel {
             transformGeneration &+= 1
-            transformSession = LayerTransformSession(layer: layer.id, bounds: layer.bounds)
+            transformSession = LayerTransformSession(layer: target.id, bounds: target.bounds, channel: target.channel)
             transformSession?.setMode(transformMode)
         }
         guard let session = transformSession else { return }
@@ -1809,17 +2072,31 @@ final class CanvasToolController {
         transformSessionDidChange()
     }
 
-    /// Whether `session` still describes its layer as the document has it.
-    private func isCurrent(_ session: LayerTransformSession) -> Bool {
-        document.activeDrawable == session.layer
-            && document.layers.first { $0.id == session.layer }?.bounds == session.original
-    }
-
-    private func currentLayerSession() -> LayerTransformSession? {
+    /// What the Transform tool works on now: the selected layer's box, or,
+    /// while one channel is the target (the Quick Mask's or a saved
+    /// selection), the box that channel's coverage fills.
+    private func transformTarget() -> (id: Int32, bounds: CGRect, channel: Bool)? {
+        if document.isChannelTargetActive {
+            guard document.canTransformChannels, let channel = document.activeDrawable,
+                  let box = document.channelBoxes[channel], box.width > 0, box.height > 0 else { return nil }
+            return (channel, box, true)
+        }
         guard document.activeDrawable == document.activeLayer,
               let layer = document.layers.first(where: { $0.id == document.activeLayer }),
               layer.bounds.width > 0, layer.bounds.height > 0 else { return nil }
-        var session = LayerTransformSession(layer: layer.id, bounds: layer.bounds)
+        return (layer.id, layer.bounds, false)
+    }
+
+    /// Whether `session` still describes its target as the document has it.
+    private func isCurrent(_ session: LayerTransformSession) -> Bool {
+        guard let target = transformTarget() else { return false }
+        return target.id == session.layer && target.bounds == session.original
+            && target.channel == session.targetsChannel
+    }
+
+    private func currentLayerSession() -> LayerTransformSession? {
+        guard let target = transformTarget() else { return nil }
+        var session = LayerTransformSession(layer: target.id, bounds: target.bounds, channel: target.channel)
         session.setMode(transformMode)
         return session
     }
@@ -1848,7 +2125,7 @@ final class CanvasToolController {
         guard document.acceptsEdits, !transformCommitIsPending,
               !document.filterPreviewIsOpen, EngineActivity.shared.label == nil,
               !document.strokeIsActive, !document.hasMultipleSelectedLayers, !document.targetCommandIsPending,
-              !document.isMaskTargetActive, !document.isChannelTargetActive,
+              !document.isMaskTargetActive, !document.isChannelTargetActive || document.canTransformChannels,
               !document.floatingState.isActive,
               let layer = transformPreview?.layer else { return false }
         let locks = document.layerLocks[layer]?.effective ?? []
@@ -1925,7 +2202,9 @@ final class CanvasToolController {
         guard !transformCommitIsPending, let session = transformSession,
               !session.isIdentity else { return }
         guard isCurrent(session) else {
-            cancelTransform(message: "The layer changed, so the transform was not applied.")
+            cancelTransform(message: session.targetsChannel
+                            ? "The channel changed, so the transform was not applied."
+                            : "The layer changed, so the transform was not applied.")
             return
         }
         guard transformNumericEditsAllowed else { return }
@@ -1935,9 +2214,11 @@ final class CanvasToolController {
         let generation = transformGeneration
         onStatus?("Applying the transform…")
         transformSessionDidChange()
-        document.transformLayer(session.layer, matrix: session.projectiveMatrix,
-                                expectedBounds: session.original,
-                                interpolation: ToolState.shared.transformInterpolation) { [weak self] result in
+        let commit = session.targetsChannel
+            ? document.transformChannel(_:matrix:expectedBounds:interpolation:completion:)
+            : document.transformLayer(_:matrix:expectedBounds:interpolation:completion:)
+        commit(session.layer, session.projectiveMatrix, session.original,
+               ToolState.shared.transformInterpolation) { [weak self] result in
             guard let self else { return }
             self.transformCommitIsPending = false
             // Tool changes and close may have discarded the preview while

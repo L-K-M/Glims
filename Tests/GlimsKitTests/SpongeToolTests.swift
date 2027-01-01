@@ -19,13 +19,16 @@ final class SpongeToolTests: XCTestCase {
         XCTAssertEqual(captured.tool, .spongeDesaturate)
         XCTAssertEqual(captured.size, 31)
         XCTAssertEqual(captured.opacity, 0.25)
-        XCTAssertNil(RecorderStrokeCommand.Settings(captured), "unsupported Recorder tools must remain explicit")
+        let recorded = RecorderStrokeCommand.Settings(captured)
+        XCTAssertEqual(recorded?.tool, .spongeDesaturate)
+        XCTAssertEqual(recorded?.size, 31)
+        XCTAssertEqual(recorded?.opacity, 0.25)
         XCTAssertEqual(ToolMenuCatalog.tool(forTag: 27), .spongeDesaturate)
         XCTAssertEqual(ToolMenuCatalog.tool(forTag: 28), .spongeSaturate)
     }
 
     func testSpongePresetRoundTripKeepsDirectionBrushAndStrength() throws {
-        let suite = "ch.lkmc.Glims.Tests.Sponge." + UUID().uuidString
+        let suite = ScratchDefaults.suiteName("Tests-Sponge")
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let state = ToolState(brushStore: BrushSelectionStore(defaults: defaults))

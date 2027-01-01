@@ -5,7 +5,7 @@ import AppKit
 /// one cell, a single-letter shortcut per group (Shift-letter cycles).
 enum ToolID: String, CaseIterable {
     case move, transform, crop
-    case rectangleSelect, ellipseSelect, lasso
+    case rectangleSelect, ellipseSelect, lasso, polygonLasso
     case magicWand, selectByColor
     case eyedropper, text, path
     case paintbrush, pencil, airbrush
@@ -14,17 +14,18 @@ enum ToolID: String, CaseIterable {
     case smudge, blur, sharpen
     case dodge, burn, spongeDesaturate, spongeSaturate
     case gradient, bucketFill
+    case line
     case hand, zoom
 
     /// Match the native component routes; unavailable tools are excluded
     /// from shortcuts and disabled in the palette before an interaction starts.
     func isAvailable(in mode: EngineSession.ColorMode?) -> Bool {
         if mode == .lab {
-            return [.paintbrush, .rectangleSelect, .ellipseSelect, .lasso, .hand, .zoom].contains(self)
+            return [.paintbrush, .rectangleSelect, .ellipseSelect, .lasso, .polygonLasso, .hand, .zoom].contains(self)
         }
         guard mode?.usesInkChannels == true else { return true }
         switch self {
-        case .paintbrush, .pencil, .airbrush, .rectangleSelect, .ellipseSelect, .lasso, .hand, .zoom:
+        case .paintbrush, .pencil, .airbrush, .rectangleSelect, .ellipseSelect, .lasso, .polygonLasso, .hand, .zoom:
             return true
         default: return false
         }
@@ -37,9 +38,11 @@ enum ToolID: String, CaseIterable {
         case .crop: return "Crop"
         case .gradient: return "Gradient"
         case .bucketFill: return "Paint Bucket"
+        case .line: return "Line"
         case .rectangleSelect: return "Rectangle Select"
         case .ellipseSelect: return "Ellipse Select"
         case .lasso: return "Lasso"
+        case .polygonLasso: return "Polygon Lasso"
         case .magicWand: return "Magic Wand"
         case .selectByColor: return "Select by Color"
         case .eyedropper: return "Eyedropper"
@@ -69,8 +72,9 @@ enum ToolID: String, CaseIterable {
         case .move, .transform: return "V"
         case .crop: return "C"
         case .gradient, .bucketFill: return "G"
+        case .line: return "N"
         case .rectangleSelect, .ellipseSelect: return "M"
-        case .lasso: return "L"
+        case .lasso, .polygonLasso: return "L"
         case .magicWand, .selectByColor: return "W"
         case .eyedropper: return "I"
         case .text: return "T"
@@ -93,9 +97,11 @@ enum ToolID: String, CaseIterable {
         case .crop: return ["crop"]
         case .gradient: return ["square.lefthalf.filled", "circle.lefthalf.filled"]
         case .bucketFill: return ["drop.fill", "paintbrush.fill"]
+        case .line: return ["line.diagonal", "line.diagonal.arrow"]
         case .rectangleSelect: return ["rectangle.dashed"]
         case .ellipseSelect: return ["circle.dashed"]
         case .lasso: return ["lasso"]
+        case .polygonLasso: return ["pentagon", "skew", "lasso"]
         case .magicWand: return ["wand.and.stars"]
         case .selectByColor: return ["paintpalette", "drop.triangle"]
         case .eyedropper: return ["eyedropper"]
@@ -162,19 +168,20 @@ enum ToolID: String, CaseIterable {
     }
 
     var isSelectionTool: Bool {
-        [.rectangleSelect, .ellipseSelect, .lasso, .magicWand, .selectByColor].contains(self)
+        [.rectangleSelect, .ellipseSelect, .lasso, .polygonLasso, .magicWand, .selectByColor].contains(self)
     }
 
     /// The palette's cells, row by row; a cell with several tools is a group.
     static let paletteSlots: [[ToolID]] = [
         [.rectangleSelect, .ellipseSelect], [.move, .transform],
-        [.lasso], [.crop],
+        [.lasso, .polygonLasso], [.crop],
         [.magicWand, .selectByColor], [.eyedropper],
         [.paintbrush, .pencil, .airbrush], [.eraser],
         [.clone, .heal], [.smudge, .blur, .sharpen],
         [.dodge, .burn, .spongeDesaturate, .spongeSaturate], [.gradient, .bucketFill],
         [.text], [.path],
-        [.hand], [.zoom],
+        [.line], [.hand],
+        [.zoom],
     ]
 
     /// The group a shortcut letter picks.
@@ -206,6 +213,15 @@ final class ToolState {
     var brushStore: BrushSelectionStore
     /// Where the gradient tool's preferences persist; tests inject a suite.
     var gradientStore: GradientToolStore
+    /// The current pattern, shared by Edit ▸ Fill and Clone's Pattern
+    /// source; tests inject a suite.
+    let patternStore: PatternFillStore
+    /// Where the crop tool's target settings persist; tests inject a suite.
+    var cropStore: CropTargetStore {
+        didSet { cropTargetCache = nil }
+    }
+    /// The decoded settings, so a crop drag does not decode JSON per event.
+    private var cropTargetCache: CropTargetSettings?
 
     private(set) var current: ToolID = .paintbrush
     /// Explicit selection identity, including choosing the same tool again.
@@ -225,9 +241,12 @@ final class ToolState {
     /// Brush settings per painting tool; `brush(for:)` fills in the tool.
     private var brushes: [ToolID: EngineSession.Brush] = [:]
 
-    init(brushStore: BrushSelectionStore = .shared, gradientStore: GradientToolStore = .shared) {
+    init(brushStore: BrushSelectionStore = .shared, gradientStore: GradientToolStore = .shared,
+         patternStore: PatternFillStore = .shared, cropStore: CropTargetStore = .shared) {
         self.brushStore = brushStore
         self.gradientStore = gradientStore
+        self.patternStore = patternStore
+        self.cropStore = cropStore
     }
     var selectOptions = EngineSession.SelectOptions()
     var foreground = NSColor.black
@@ -257,6 +276,22 @@ final class ToolState {
     }
     var transformInterpolation = EngineSession.Interpolation.cubic {
         didSet { if oldValue != transformInterpolation { notify() } }
+    }
+    /// The Crop tool's Fixed Target Size settings, read through the store
+    /// once and cached; replacing the store (tests) drops the cache.
+    var cropTarget: CropTargetSettings {
+        get {
+            if let cached = cropTargetCache { return cached }
+            let stored = cropStore.preferences
+            cropTargetCache = stored
+            return stored
+        }
+        set {
+            guard newValue != cropTarget else { return }
+            cropStore.set(newValue)
+            cropTargetCache = newValue
+            notify()
+        }
     }
     /// How Stroke Path draws; its color is the foreground color.
     var pathLineWidth: Double = 2
@@ -296,8 +331,27 @@ final class ToolState {
     var fillMode = EngineSession.FillMode.similarColors
     var fillThreshold: Double = 15.0 / 255.0
     var fillSampleMerged = false
+    /// The Line tool's options; the color is the foreground at the press.
+    var lineSettings = EngineSession.LineDrawSettings()
     /// Where clone and heal copy from; set with Option-click on the canvas.
-    var cloneSource: EngineSession.Brush.Source?
+    var cloneSource: EngineSession.Brush.Source? {
+        didSet { cloneAlignment.reset() }
+    }
+    /// Whether later Clone and Heal strokes keep their distance to the source.
+    /// For a pattern source, whether the pattern stays anchored to the
+    /// image (aligned) or starts again at each stroke.
+    var cloneAlignment = SourceAlignment()
+
+    /// What Clone paints from. Heal always copies from the image.
+    enum CloneFrom: Equatable {
+        /// The point Option-click set.
+        case image
+        /// The current pattern, the one Edit ▸ Fill uses.
+        case pattern
+    }
+    var cloneFrom = CloneFrom.image {
+        didSet { if cloneFrom != oldValue { notify() } }
+    }
 
     private var observers: [UUID: () -> Void] = [:]
 
@@ -342,7 +396,31 @@ final class ToolState {
         brush.red = Double(color.redComponent)
         brush.green = Double(color.greenComponent)
         brush.blue = Double(color.blueComponent)
-        brush.source = cloneSource
+        if tool.paintTool == .eraser {
+            let background = background.usingColorSpace(.sRGB) ?? .white
+            brush.eraserBackground = .init(red: Double(background.redComponent),
+                                          green: Double(background.greenComponent),
+                                          blue: Double(background.blueComponent))
+        } else {
+            brush.eraserBackground = nil
+        }
+        if brush.fade?.target == .background {
+            let background = background.usingColorSpace(.sRGB) ?? .white
+            brush.fadeBackground = .init(red: Double(background.redComponent),
+                                        green: Double(background.greenComponent),
+                                        blue: Double(background.blueComponent))
+        } else {
+            brush.fadeBackground = nil
+        }
+        if tool.paintTool == .clone, cloneFrom == .pattern {
+            brush.source = nil
+            brush.clonePattern = patternStore.identity.map {
+                .init(resource: $0, aligned: cloneAlignment.isAligned)
+            }
+        } else {
+            brush.source = cloneSource
+            brush.clonePattern = nil
+        }
         return brush
     }
 

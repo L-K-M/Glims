@@ -62,6 +62,30 @@ struct RecorderLog<Command> {
         case noncontiguousOrdinals
     }
 
+    enum RowEditError: Error, Equatable {
+        case recording
+        case replaying
+        case pendingReservations
+        case invalidIndex
+    }
+
+    /// Remove one settled row; the owning document updates its sidecars in
+    /// the same transaction before publishing the edited log.
+    mutating func removeSettledRecord(at index: Int) throws {
+        guard !isRecording else { throw RowEditError.recording }
+        guard !isReplaying else { throw RowEditError.replaying }
+        guard unresolved.isEmpty, buffered.isEmpty else { throw RowEditError.pendingReservations }
+        guard records.indices.contains(index) else { throw RowEditError.invalidIndex }
+        records.remove(at: index)
+        records = records.enumerated().map { Record(ordinal: $0.offset, resolution: $0.element.resolution) }
+        nextOrdinal = records.count
+        epoch = UUID()
+        replayGeneration = UUID()
+        replayCommands.removeAll()
+        inFlight = nil
+        replayStatus = .idle
+    }
+
     private(set) var isRecording = false
     /// Only the settled acceptance-order prefix is published. Later outcomes
     /// wait for earlier reservations, including failures and cancellations.
@@ -144,6 +168,18 @@ struct RecorderLog<Command> {
         while let next = buffered.removeValue(forKey: records.count) {
             records.append(Record(ordinal: records.count, resolution: next))
         }
+    }
+
+    /// Takes back the newest unresolved reservation, for a command that ended
+    /// without changing anything. An earlier reservation keeps its ordinal and
+    /// must still resolve, so this answers false for it.
+    mutating func withdraw(_ reservation: Reservation) throws -> Bool {
+        guard reservation.epoch == epoch else { throw Refusal.staleReservation }
+        guard unresolved.contains(reservation.ordinal) else { throw Refusal.alreadyResolved }
+        guard reservation.ordinal == nextOrdinal - 1 else { return false }
+        unresolved.remove(reservation.ordinal)
+        nextOrdinal -= 1
+        return true
     }
 
     var replayRefusal: Refusal? {

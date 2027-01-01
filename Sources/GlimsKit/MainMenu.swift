@@ -26,6 +26,7 @@ enum MainMenu {
         add(menu, "File", [
             item("New…", #selector(AppController.newDocument(_:)), "n"),
             item("Open…", #selector(AppController.openDocument(_:)), "o"),
+            item("Open Photoshop Composite…", #selector(AppController.openPhotoshopComposite(_:))),
             item("Open CMYK PSD…", #selector(AppController.openNativeCMYKPSD(_:))),
             RecentDocumentsMenu.shared.makeItem(),
             item("Open as Layers…", #selector(DocumentWindowController.openLayersFromFile(_:))),
@@ -58,6 +59,14 @@ enum MainMenu {
             item("Paste Into", #selector(DocumentWindowController.pasteInto(_:))),
             item("Paste as New Image", #selector(AppController.pasteAsNewImage(_:))),
             clearItem(),
+            // No shortcuts: a purge is confirmed and irreversible, so the
+            // items stay plain menu entries.
+            submenu("Purge", [
+                item("Undo", #selector(DocumentWindowController.purgeUndo(_:))),
+                item("Clipboard", #selector(AppController.purgeClipboard(_:))),
+                item("Histories", #selector(AppController.purgeHistories(_:))),
+                item("All", #selector(AppController.purgeAll(_:))),
+            ]),
             .separator(),
             item("Fill…", #selector(DocumentWindowController.fill(_:))),
             item("Stroke Selection…", #selector(DocumentWindowController.strokeSelection(_:))),
@@ -99,10 +108,28 @@ enum MainMenu {
                 item("Assign…", #selector(DocumentWindowController.assignColorProfile(_:))),
                 item("Convert…", #selector(DocumentWindowController.convertColorProfile(_:))),
             ]),
-            // Filled by the native catalog (Threshold, Invert…) and by the
-            // plug-in merge (the engine's Colors commands); both merge into
-            // this one submenu instead of adding their own.
-            submenu(adjustTitle, []),
+            // Auto Levels, Desaturate and Equalize are dedicated
+            // commands, not catalog rows: their adjustment tags (1...5)
+            // are outside the native catalog's and the plug-in merge's
+            // generated tag values, so both merges leave them in place
+            // and never duplicate them. The catalog fills the rest.
+            submenu(adjustTitle, [
+                adjustmentItem("Auto Levels", selector: #selector(DocumentWindowController.autoLevels(_:)),
+                               key: "l", adjustment: .autoLevels),
+                adjustmentItem("Desaturate", selector: #selector(DocumentWindowController.desaturate(_:)),
+                               key: "u", adjustment: .desaturate),
+                adjustmentItem("Equalize", selector: #selector(DocumentWindowController.equalize(_:)),
+                               key: "", adjustment: .equalize),
+                // Variations is a dialog command of its own, not a catalog
+                // row; like the one-click commands above it stays ahead of
+                // the generated adjustment entries.
+                item("Variations…", #selector(DocumentWindowController.variations(_:))),
+            ]),
+            // The two destructive blends sit beside the adjustment
+            // commands rather than inside Adjust: they read another open
+            // image or write a channel, selection or new document.
+            item("Blend With Image…", #selector(DocumentWindowController.blendWithImage(_:))),
+            item("Blend Channels…", #selector(DocumentWindowController.blendChannels(_:))),
             .separator(),
             item("Image Size…", #selector(DocumentWindowController.imageSize(_:))),
             item("Canvas Size…", #selector(DocumentWindowController.canvasSize(_:))),
@@ -110,6 +137,7 @@ enum MainMenu {
                 item("90° Clockwise", #selector(DocumentWindowController.rotateImage90(_:))),
                 item("90° Counter-Clockwise", #selector(DocumentWindowController.rotateImage270(_:))),
                 item("180°", #selector(DocumentWindowController.rotateImage180(_:))),
+                item("Arbitrary…", #selector(DocumentWindowController.rotateImageArbitrary(_:))),
                 .separator(),
                 item("Flip Horizontal", #selector(DocumentWindowController.flipImageHorizontally(_:))),
                 item("Flip Vertical", #selector(DocumentWindowController.flipImageVertically(_:))),
@@ -117,8 +145,11 @@ enum MainMenu {
             .separator(),
             item("Crop to Selection", #selector(DocumentWindowController.cropToSelection(_:))),
             item("Flatten Image", #selector(DocumentWindowController.flattenImage(_:))),
+            item("Duplicate…", #selector(DocumentWindowController.duplicateImage(_:))),
             item("New Snapshot", #selector(DocumentWindowController.newSnapshot(_:))),
             item("Create Lab Copy…", #selector(DocumentWindowController.createConvertedLabCopy(_:))),
+            item("Create CMYK Copy…", #selector(DocumentWindowController.createConvertedCmykCopy(_:))),
+            item("Trap…", #selector(DocumentWindowController.trap(_:))),
             .separator(),
             submenu("Channels", [
                 item("Channel Attributes…", #selector(DocumentWindowController.channelAttributesMenu(_:))),
@@ -130,6 +161,7 @@ enum MainMenu {
             item("Configure Grid…", #selector(DocumentWindowController.configureGrid(_:))),
             item("Metadata…", #selector(DocumentWindowController.showMetadata(_:))),
             item("Image Information…", #selector(DocumentWindowController.imageInformation(_:))),
+            item("Histogram…", #selector(DocumentWindowController.showHistogram(_:))),
         ])
         let newLayer = item("New Layer", #selector(DocumentWindowController.newLayer(_:)), "n")
         newLayer.keyEquivalentModifierMask = [.command, .shift]
@@ -143,6 +175,13 @@ enum MainMenu {
          item("Bring Forward", #selector(DocumentWindowController.bringLayerForward(_:)), "]"),
          item("Send Backward", #selector(DocumentWindowController.sendLayerBackward(_:)), "["),
          toBack].forEach { arrange.submenu?.addItem($0) }
+        func alignment(_ title: String, distribute: Bool) -> NSMenuItem {
+            submenu(title, EngineSession.LayerAlignment.allCases.filter { $0.isDistribute == distribute }.map {
+                let entry = item($0.title, #selector(DocumentWindowController.alignLayersFromMenu(_:)))
+                entry.tag = Int($0.rawValue)
+                return entry
+            })
+        }
         let lock = NSMenuItem(title: "Lock", action: nil, keyEquivalent: "")
         lock.submenu = NSMenu(title: "Lock")
         for (bit, title) in EngineSession.LayerLocks.menuOrder {
@@ -173,11 +212,21 @@ enum MainMenu {
             .separator(),
             maskToSelection,
         ])
+        // Command-G and Shift-Command-G are free in this menu; they name
+        // the classic clipping pair.
+        let groupWithPrevious = item("Group with Previous",
+                                      #selector(DocumentWindowController.groupWithPrevious(_:)), "g")
+        let ungroup = item("Ungroup", #selector(DocumentWindowController.ungroup(_:)), "g")
+        ungroup.keyEquivalentModifierMask = [.command, .shift]
         add(menu, "Layer", [
             newLayer,
             item("New Layer Group", #selector(DocumentWindowController.newLayerGroup(_:))),
             item("New Adjustment Layer…", #selector(DocumentWindowController.newAdjustmentLayer(_:))),
             item("Duplicate Layer", #selector(DocumentWindowController.duplicateLayer(_:)), "j"),
+            // Photoshop's Layer via Copy is Cmd-J, which Duplicate Layer
+            // already has here; Layer via Cut keeps Photoshop's Shift-Cmd-J.
+            item("Layer via Copy", #selector(DocumentWindowController.layerViaCopy(_:))),
+            item("Layer via Cut", #selector(DocumentWindowController.layerViaCut(_:)), "J"),
             item("Delete Layer", #selector(DocumentWindowController.deleteLayer(_:))),
             .separator(),
             mask,
@@ -186,6 +235,8 @@ enum MainMenu {
             item("Rasterize Layer…", #selector(DocumentWindowController.rasterizeLayer(_:))),
             item("Restore Layer Source…", #selector(DocumentWindowController.restoreLayerSource(_:))),
             arrange,
+            alignment("Align", distribute: false),
+            alignment("Distribute", distribute: true),
             lock,
             submenu("Transform", LayerTransformSession.Mode.allCases.map { mode in
                 let entry = item(mode.title, #selector(DocumentWindowController.setTransformModeFromMenu(_:)))
@@ -202,8 +253,21 @@ enum MainMenu {
             ]),
             item("Layer to Image Size", #selector(DocumentWindowController.layerToImageSize(_:))),
             item("Trim Layer to Content", #selector(DocumentWindowController.trimLayerToContent(_:))),
+            submenu("Matting", [
+                item("Defringe…", #selector(DocumentWindowController.defringe(_:))),
+                item("Remove Black Matte", #selector(DocumentWindowController.removeBlackMatte(_:))),
+                item("Remove White Matte", #selector(DocumentWindowController.removeWhiteMatte(_:))),
+            ]),
+            adjustmentItem("Add Transparency", selector: #selector(DocumentWindowController.addTransparency(_:)),
+                           key: "", adjustment: .addAlpha),
+            adjustmentItem("Remove Transparency", selector: #selector(DocumentWindowController.removeTransparency(_:)),
+                           key: "", adjustment: .removeAlpha),
             .separator(),
+            groupWithPrevious,
+            ungroup,
+            item("Merge Group", #selector(DocumentWindowController.mergeGroup(_:))),
             item("Merge Down", #selector(DocumentWindowController.mergeDown(_:))),
+            item("Merge Visible", #selector(DocumentWindowController.mergeVisible(_:))),
         ])
         let inverse = item("Inverse", #selector(DocumentWindowController.selectInverse(_:)), "i")
         inverse.keyEquivalentModifierMask = [.command, .shift]
@@ -234,11 +298,15 @@ enum MainMenu {
             item("Deselect", #selector(DocumentWindowController.selectNone(_:)), "d"),
             inverse,
             .separator(),
+            item("Color Range…", #selector(DocumentWindowController.colorRange(_:))),
+            .separator(),
             item("Feather…", #selector(DocumentWindowController.featherSelection(_:))),
             item("Grow…", #selector(DocumentWindowController.growSelection(_:))),
             item("Shrink…", #selector(DocumentWindowController.shrinkSelection(_:))),
             item("Border…", #selector(DocumentWindowController.borderSelection(_:))),
+            item("Smooth…", #selector(DocumentWindowController.smoothSelection(_:))),
             item("Remove Antialiasing", #selector(DocumentWindowController.sharpenSelection(_:))),
+            item("Similar", #selector(DocumentWindowController.selectSimilar(_:))),
             .separator(),
             item("From Layer Transparency", #selector(DocumentWindowController.selectFromAlpha(_:))),
             item("From Path", #selector(DocumentWindowController.selectFromPath(_:))),
@@ -252,6 +320,9 @@ enum MainMenu {
             item("Save Selection as Channel…", #selector(DocumentWindowController.saveSelectionAsChannel(_:))),
             item("Quick Mask", #selector(DocumentWindowController.toggleQuickMask(_:))),
         ])
+        // Photoshop's Lock Guides key, Option-Command-semicolon.
+        let lockGuides = item("Lock Guides", #selector(DocumentWindowController.toggleLockGuides(_:)), ";")
+        lockGuides.keyEquivalentModifierMask = [.command, .option]
         add(menu, "View", [
             submenu("Tools", ToolMenuCatalog.slotGroups.map { group in
                 if group.isMultiChoice {
@@ -324,7 +395,14 @@ enum MainMenu {
                 return entry
             }),
             item("Show Rulers", #selector(DocumentWindowController.toggleShowRulers(_:))),
+            submenu("Ruler Units", RulerUnit.allCases.map { unit in
+                let entry = item(unit.title, #selector(DocumentWindowController.chooseRulerUnit(_:)))
+                entry.tag = unit.tag
+                return entry
+            }),
             item("Show Guides", #selector(DocumentWindowController.toggleShowGuides(_:))),
+            lockGuides,
+            item("Clear Guides", #selector(DocumentWindowController.clearGuides(_:))),
             item("Show Grid", #selector(DocumentWindowController.toggleShowGrid(_:))),
             item("Show Layer Boundary", #selector(DocumentWindowController.toggleLayerBoundary(_:))),
             item("Show Selection Edges", #selector(DocumentWindowController.toggleSelectionEdges(_:))),
@@ -342,17 +420,28 @@ enum MainMenu {
         ])
         let lastFilterSettings = item("Last Filter Settings…", #selector(DocumentWindowController.reshowLastFilter(_:)), "f")
         lastFilterSettings.keyEquivalentModifierMask = [.command, .option]
+        // Photoshop's Fade, Shift-Command-F, right after the filter.
+        let fade = item("Fade…", #selector(DocumentWindowController.fadeLastFilter(_:)), "f")
+        fade.keyEquivalentModifierMask = [.command, .shift]
         let recent = NSMenuItem(title: recentlyUsedTitle, action: nil, keyEquivalent: "")
         recent.submenu = NSMenu(title: recentlyUsedTitle)
         let blur = NSMenuItem(title: "Blur", action: nil, keyEquivalent: "")
         blur.submenu = NSMenu(title: "Blur")
         blur.submenu?.addItem(item("Gaussian Blur…", #selector(DocumentWindowController.gaussianBlur(_:))))
+        // Photoshop's Other category; the engine catalog merges its own
+        // "Other" operations below these dedicated rank filters.
+        let other = submenu("Other", [
+            item("Maximum…", #selector(DocumentWindowController.maximumFilter(_:))),
+            item("Minimum…", #selector(DocumentWindowController.minimumFilter(_:))),
+        ])
         add(menu, "Filter", [
             item("Last Filter", #selector(DocumentWindowController.repeatLastFilter(_:)), "f"),
             lastFilterSettings,
+            fade,
             recent,
             .separator(),
             blur,
+            other,
         ])
         let windowMenu = add(menu, "Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
@@ -363,6 +452,10 @@ enum MainMenu {
             item("Channels", #selector(AppController.showChannels(_:))),
             item("Paths", #selector(AppController.showPaths(_:))),
             item("History", #selector(AppController.showHistory(_:))),
+            item("Info", #selector(AppController.showInfo(_:))),
+            item("Navigator", #selector(AppController.showNavigator(_:))),
+            item("Color", #selector(AppController.showColor(_:))),
+            item("Swatches", #selector(AppController.showSwatches(_:))),
             item("Recorder", #selector(AppController.showRecorder(_:))),
             item("Hide Palettes", #selector(AppController.togglePaletteVisibility(_:))),
             item("Reset Palettes", #selector(AppController.resetPaletteLayout(_:))),
@@ -400,6 +493,17 @@ enum MainMenu {
         // workspaces, the recent-documents list) is never marked and stays
         // out of the shortcut catalog.
         newItem.identifier = MenuShortcutBridge.builtinIdentifier
+        return newItem
+    }
+
+    /// A one-click adjustment item. Its tag carries the adjustment, so
+    /// validation reads the cached refusal without a selector table; a
+    /// nonempty key is a Shift-Command shortcut.
+    private static func adjustmentItem(_ title: String, selector: Selector, key: String,
+                                       adjustment: EngineSession.Adjustment) -> NSMenuItem {
+        let newItem = item(title, selector, key)
+        newItem.tag = Int(adjustment.rawValue)
+        if !key.isEmpty { newItem.keyEquivalentModifierMask = [.command, .shift] }
         return newItem
     }
 

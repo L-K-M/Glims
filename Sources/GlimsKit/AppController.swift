@@ -29,6 +29,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
     private var pendingOpenURLs: [URL] = []
     private var openingURLs: Set<URL> = []
     private var openingNativeCMYKURLs: Set<URL> = []
+    private var openingPhotoshopCompositeURLs: Set<URL> = []
     private var pendingFileOperations = 0
     private var terminationRequested = false
     private let fileWrites = FileWriteCoordinator()
@@ -88,6 +89,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         target: { [weak self] in self?.frontDocument },
         makeContent: { HistoryPaletteController() })
 
+    private lazy var infoPalette: Palette = PaletteCenter.shared.palette(
+        for: InfoPaletteController.definition,
+        target: { [weak self] in self?.frontDocument },
+        makeContent: { InfoPaletteController() })
+
+    private lazy var navigatorPalette: Palette = PaletteCenter.shared.palette(
+        for: NavigatorPaletteController.definition,
+        target: { [weak self] in self?.frontDocument },
+        makeContent: { [weak self] in
+            NavigatorPaletteController(viewport: { [weak self] document in
+                self?.documents.first { $0.imageDocument === document }
+            })
+        })
+
+    private lazy var swatchesPalette: Palette = PaletteCenter.shared.palette(
+        for: SwatchesPaletteController.definition,
+        target: { [weak self] in self?.frontDocument },
+        makeContent: { SwatchesPaletteController() })
+
+    private lazy var colorPalette: Palette = PaletteCenter.shared.palette(
+        for: ColorPaletteController.definition,
+        target: { [weak self] in self?.frontDocument },
+        makeContent: { ColorPaletteController() })
+
     private lazy var recorderPalette: Palette = PaletteCenter.shared.palette(
         for: RecorderPaletteController.definition,
         target: { [weak self] in self?.frontDocument },
@@ -124,9 +149,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     /// The first-launch layout (docs/design.md, section 2): Tools at the
     /// top left with Tool Options docked under it as one column, Layers at
-    /// the top right. History and Recorder share Layers' and Paths' group rather than
-    /// adding a column. Rigi keeps whatever the person arranges since, and
-    /// a frame saved by an earlier build still places its palette once.
+    /// the top right with Color docked under it. The right column is two
+    /// groups because nine tabs in one left two letters of each title. Both
+    /// are 330 pt wide, the Recorder's and the Navigator's width, since
+    /// docked groups align on their left edges. Rigi keeps whatever the
+    /// person arranges since, and a frame saved by an earlier build still
+    /// places its palette once.
     static let defaultPaletteLayout = [
         PaletteGroupDefault([ToolsPaletteController.definition.kind], placement: .topLeading),
         PaletteGroupDefault([ToolOptionsPaletteController.definition.kind],
@@ -135,6 +163,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                              PathsPaletteController.definition.kind,
                              HistoryPaletteController.definition.kind, RecorderPaletteController.definition.kind],
                             placement: .topTrailing),
+        PaletteGroupDefault([ColorPaletteController.definition.kind, SwatchesPaletteController.definition.kind,
+                             NavigatorPaletteController.definition.kind, InfoPaletteController.definition.kind],
+                            placement: .docked(below: LayersPaletteController.definition.kind)),
     ]
 
     /// Tab hides every palette and Shift-Tab every palette but Tools; either
@@ -370,7 +401,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
             workspace?.close()
             workspace = nil
             if pendingOpenURLs.isEmpty {
-                createDocument(width: Self.defaultImageSize.width, height: Self.defaultImageSize.height)
+                createDocument(width: Self.defaultImageSize.width, height: Self.defaultImageSize.height,
+                               resolution: .init(x: ImageSizeModel.defaultResolution,
+                                                y: ImageSizeModel.defaultResolution))
             } else {
                 let urls = pendingOpenURLs
                 pendingOpenURLs.removeAll()
@@ -416,8 +449,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     func open(_ document: ImageDocument) {
         document.snapshotHandler = { [weak self] document in self?.snapshot(document) }
+        document.duplicateHandler = { [weak self] document, name, merged in
+            self?.snapshot(document, as: name, mergedLayersOnly: merged)
+        }
         document.labCopyHandler = { [weak self] document, destination in
             self?.convertedLabCopy(document, destination: destination)
+        }
+        document.blendChannelsHandler = { [weak self] document, image in
+            guard let self, !self.terminationRequested, !document.isClosing else {
+                try? document.session.closeImage(image)
+                return
+            }
+            do {
+                self.open(try ImageDocument(session: document.session, image: image,
+                                            name: "Untitled"))
+            } catch {
+                try? document.session.closeImage(image)
+                NSAlert(error: error).runModal()
+            }
+        }
+        document.cmykCopyHandler = { [weak self] document, destination, component, profile in
+            self?.convertedCmykCopy(document, destination: destination, component: component, profile: profile)
         }
         let controller = DocumentWindowController(document: document)
         controller.reserveWrite = { [weak self, weak controller] url in
@@ -427,7 +479,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                 return (item.fileAccessID, url)
             }
             let token = try self.fileWrites.reserve(url, owner: controller.fileAccessID,
-                                                    openFiles: openFiles, opening: Array(self.openingURLs))
+                openFiles: openFiles,
+                opening: Array(self.openingURLs.union(self.openingNativeCMYKURLs).union(self.openingPhotoshopCompositeURLs)))
             return { [weak self] in self?.fileWrites.release(token) }
         }
         controller.revertHandler = { [weak self, weak controller] source, done in
@@ -462,9 +515,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         // new document's frame. Fitting before this point used the old
         // viewport and could leave the canvas underneath palette columns.
         PaletteCenter.shared.setDefaultLayout(Self.defaultPaletteLayout)
-        // Paths, History and Recorder before Layers, so Layers is the tab their
-        // shared group shows.
-        for palette in [toolsPalette, toolOptionsPalette, channelsPalette, pathsPalette, historyPalette, recorderPalette, layersPalette]
+        // A group shows the palette presented last: Color and Layers come
+        // after the tabs they share a group with.
+        for palette in [toolsPalette, toolOptionsPalette, channelsPalette, pathsPalette, historyPalette, recorderPalette, infoPalette, navigatorPalette, swatchesPalette, colorPalette, layersPalette]
         where !palette.isPresented {
             palette.showPanel()
         }
@@ -505,11 +558,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         guard let session, !terminationRequested else { return }
         if let newImagePanel { newImagePanel.showWindow(nil); return }
         let panel = NewImagePanel(supportsLab: session.supportsLabCreation
-                                  && session.supportsLabAxes && session.supportsLabFill)
+                                  && session.supportsLabAxes && session.supportsLabFill,
+                                  supportsContents: session.supportsImageNewFilled,
+                                  supportsResolution: session.supportsImageResolution)
         panel.onCreate = { [weak self] settings in
+            // The background color at Create, like Photoshop; later changes do not apply.
+            let contents: EngineSession.NewImageContents
+            do { contents = try settings.engineContents(background: ToolState.shared.background) } catch {
+                NSAlert(error: error).runModal()
+                return
+            }
             self?.createDocument(width: settings.width, height: settings.height,
                                  kind: settings.kind, component: settings.component,
-                                 channelCount: settings.channelCount, profileICC: settings.profileICC)
+                                 channelCount: settings.channelCount, profileICC: settings.profileICC,
+                                 contents: contents,
+                                 resolution: .init(x: settings.resolutionX, y: settings.resolutionY))
         }
         panel.onClose = { [weak self] in self?.newImagePanel = nil }
         newImagePanel = panel
@@ -518,25 +581,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     private func createDocument(width: Int, height: Int, kind: NewImageSettings.Kind = .rgb,
                                 component: EngineSession.ColorComponent = .u8, channelCount: Int = 4,
-                                profileICC: Data? = nil) {
+                                profileICC: Data? = nil, contents: EngineSession.NewImageContents = .white,
+                                resolution: EngineSession.ImageResolution? = nil) {
         guard let session, !terminationRequested else { return }
         pendingFileOperations += 1
         EngineActivity.shared.performWhenReady(label: "Creating an image", work: {
             let result = Result<Int32, Error> {
+                let image: Int32
                 switch kind {
-                case .rgb: return try session.newImage(width: width, height: height)
+                case .rgb: image = try session.newImage(width: width, height: height, contents: contents)
                 case .multichannel:
-                    return try session.newMultichannelImage(width: width, height: height,
+                    image = try session.newMultichannelImage(width: width, height: height,
                                                             component: component, channelCount: channelCount)
                 case .cmyk:
                     guard let profileICC else {
                         throw EngineSession.EngineError(status: 1, message: "Choose a CMYK source profile before creating the image.")
                     }
-                    return try session.newCmykImage(width: width, height: height,
+                    image = try session.newCmykImage(width: width, height: height,
                                                    component: component, profileICC: profileICC)
                 case .lab:
-                    return try session.newLabImage(width: width, height: height, component: component)
+                    image = try session.newLabImage(width: width, height: height, component: component)
                 }
+                // The resolution is part of a new image's initial state, so
+                // it is set cleanly: no undo step, like the pixels.
+                if let resolution, session.supportsImageResolution {
+                    do {
+                        try session.setResolution(image, x: resolution.x, y: resolution.y, edit: .clean)
+                    } catch {
+                        try? session.closeImage(image)
+                        throw error
+                    }
+                }
+                return image
             }
             DispatchQueue.main.async {
                 self.pendingFileOperations -= 1
@@ -550,6 +626,115 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                 }
             }
         })
+    }
+
+    // MARK: Purge
+
+    /// Edit > Purge > Clipboard: clears the engine's clipboard state and,
+    /// only while the general pasteboard still holds Glims's own copy, the
+    /// system pasteboard too. Another application's copy is left alone.
+    @objc func purgeClipboard(_ sender: Any?) {
+        confirmPurge("Clipboard") { [weak self] in self?.purgeClipboardConfirmed() }
+    }
+
+    /// The confirmed work for Edit > Purge > Clipboard, without the alert.
+    func purgeClipboardConfirmed() {
+        guard let session else { return }
+        runEnginePurge(session, targets: [.clipboard], image: nil) { [weak self] result in
+            self?.finishClipboardPurge(targets: [.clipboard], result: result)
+        }
+    }
+
+    /// Edit > Purge > Histories: clears the undo and redo history of every
+    /// open document.
+    @objc func purgeHistories(_ sender: Any?) {
+        confirmPurge("Histories") { [weak self] in self?.purgeHistoriesConfirmed() }
+    }
+
+    /// The confirmed work for Edit > Purge > Histories, without the alert.
+    func purgeHistoriesConfirmed() {
+        guard let session else { return }
+        runEnginePurge(session, targets: [.histories], image: nil) { [weak self] result in
+            if case .failure(let error) = result { self?.showPurgeNote(error.localizedDescription) }
+        }
+    }
+
+    /// Edit > Purge > All: every open document's history and the
+    /// clipboard. Histories already covers the key document, so All names
+    /// no image and cannot fail on a document that closed while the
+    /// confirmation was open.
+    @objc func purgeAll(_ sender: Any?) {
+        let targets: EngineSession.PurgeTargets = [.clipboard, .histories]
+        confirmPurge("All") { [weak self] in
+            guard let self, let session else { return }
+            self.purgeAllConfirmed(targets, image: nil, session: session)
+        }
+    }
+
+    func purgeAllConfirmed(_ targets: EngineSession.PurgeTargets, image: Int32?, session: EngineSession) {
+        runEnginePurge(session, targets: targets, image: image) { [weak self] result in
+            self?.finishClipboardPurge(targets: targets, result: result)
+        }
+    }
+
+    /// Finishes a purge that included Clipboard: clears the system
+    /// pasteboard only while it still holds Glims's own copy, and says so
+    /// when another application's data was left untouched. The engine's own
+    /// clipboard state is always cleared.
+    private func finishClipboardPurge(targets: EngineSession.PurgeTargets, result: Result<Void, Error>) {
+        guard targets.contains(.clipboard) else {
+            if case .failure(let error) = result { showPurgeNote(error.localizedDescription) }
+            return
+        }
+        switch result {
+        case .failure(let error):
+            showPurgeNote(error.localizedDescription)
+        case .success:
+            if ClipboardImage.clipboardIsOwned(current: NSPasteboard.general.changeCount,
+                                               owned: ClipboardImage.ownedChangeCount) {
+                NSPasteboard.general.clearContents()
+                ClipboardImage.ownedChangeCount = nil
+            } else {
+                showPurgeNote("The clipboard holds another application's data, so it was left unchanged.")
+            }
+        }
+    }
+
+    /// Edit > Purge's confirmation. The sheet attaches to the key document
+    /// window when there is one, so the command reads as document-modal;
+    /// otherwise it is application-modal. Cancel changes nothing.
+    private func confirmPurge(_ item: String, work: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Purge \(item)?"
+        alert.informativeText = "This cannot be undone."
+        alert.addButton(withTitle: "Purge")
+        alert.addButton(withTitle: "Cancel")
+        let finished: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .alertFirstButtonReturn { work() }
+        }
+        let keyDocument = NSApp.mainWindow?.windowController as? DocumentWindowController
+        let documentWindow = keyDocument?.window
+            ?? NSApp.windows.compactMap({ $0.windowController as? DocumentWindowController }).first?.window
+        if let window = documentWindow {
+            alert.beginSheetModal(for: window, completionHandler: finished)
+        } else {
+            finished(alert.runModal())
+        }
+    }
+
+    /// An informational purge result: the key document's status bar when
+    /// there is one, otherwise an application-modal alert. No new window.
+    private func showPurgeNote(_ message: String) {
+        let key = NSApp.mainWindow?.windowController as? DocumentWindowController
+        let controller = key ?? NSApp.windows.compactMap({ $0.windowController as? DocumentWindowController }).first
+        if let controller {
+            controller.statusBar.message = message
+        } else {
+            let alert = NSAlert()
+            alert.messageText = message
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
     }
 
     @objc func pasteAsNewImage(_ sender: Any?) {
@@ -607,6 +792,86 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         }
     }
 
+    @objc func openPhotoshopComposite(_ sender: Any?) {
+        guard session?.supportsPhotoshopCompositeImport == true,
+              !terminationRequested, !PlugInCommands.isRunning else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Open Photoshop Composite"
+        panel.message = "Open the merged appearance stored in a PSD or PSB. Individual layers and their editing settings will not be available, and the stored appearance may be out of date. The original file is not changed."
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        importPhotoshopComposite(from: url) { [weak self] result in
+            guard self?.terminationRequested == false, case .failure(let error) = result else { return }
+            if let engineError = error as? EngineSession.EngineError,
+               engineError.status == Int32(GLIMS_STATUS_CANCELLED.rawValue) { return }
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    func importPhotoshopComposite(from requested: URL,
+                                  completion: @escaping @MainActor (Result<DocumentWindowController, Error>) -> Void) {
+        guard let session, !terminationRequested else {
+            return completion(.failure(ImageDocument.DocumentError.closed))
+        }
+        guard session.supportsPhotoshopCompositeImport else {
+            return completion(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_UNSUPPORTED.rawValue),
+                message: "This image engine cannot open a Photoshop composite.")))
+        }
+        guard requested.isFileURL else {
+            return completion(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
+                message: "Choose a local Photoshop PSD or PSB file.")))
+        }
+        let url = requested.standardizedFileURL
+        guard !PlugInCommands.isRunning, fileWrites.owner(writing: url) == nil,
+              !openingPhotoshopCompositeURLs.contains(where: { FileWriteCoordinator.sameFile($0, url) }) else {
+            return completion(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_BUSY.rawValue),
+                message: "Wait for the current file operation to finish, then open the Photoshop composite again.")))
+        }
+        if let existing = documents.first(where: {
+            guard !$0.closeStarted, !$0.imageDocument.isClosing,
+                  $0.imageDocument.fileState.importStrategy == .photoshopComposite,
+                  let source = $0.imageDocument.fileState.importedSourceURL else { return false }
+            return FileWriteCoordinator.sameFile(source, url)
+        }) {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return completion(.success(existing))
+        }
+        openingPhotoshopCompositeURLs.insert(url)
+        pendingFileOperations += 1
+        EngineActivity.shared.performWhenReady(label: "Opening composite \(url.lastPathComponent)", work: {
+            let result = Result { try session.openPhotoshopComposite(path: url.path) }
+            DispatchQueue.main.async {
+                let finish = { (outcome: Result<DocumentWindowController, Error>) in
+                    self.openingPhotoshopCompositeURLs.remove(url)
+                    self.pendingFileOperations -= 1
+                    completion(outcome)
+                    self.advanceDocumentClosing()
+                }
+                let discard = { (image: Int32, error: Error) in
+                    EngineActivity.shared.closeImage(image, session: session) { cleanup in
+                        if case .failure(let cleanupError) = cleanup { finish(.failure(cleanupError)) }
+                        else { finish(.failure(error)) }
+                    }
+                }
+                switch result {
+                case .failure(let error): finish(.failure(error))
+                case .success(let image):
+                    guard !self.terminationRequested else { return discard(image, ImageDocument.DocumentError.closed) }
+                    do {
+                        let document = try ImageDocument(session: session, image: image,
+                            name: url.lastPathComponent, openedFrom: url, importStrategy: .photoshopComposite)
+                        self.open(document)
+                        guard let controller = self.documents.first(where: { $0.imageDocument === document }) else {
+                            return finish(.failure(ImageDocument.DocumentError.closed))
+                        }
+                        finish(.success(controller))
+                    } catch { discard(image, error) }
+                }
+            }
+        })
+    }
+
     /// Explicit ink-preserving import owns its result until adoption or complete
     /// cleanup. An appearance import of the same path is a distinct document.
     func importNativeCMYKPSD(from requested: URL,
@@ -629,7 +894,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                 message: "Wait for the current file operation to finish, then open the CMYK PSD again.")))
         }
         if let existing = documents.first(where: {
-            guard $0.imageDocument.fileState.importStrategy == .nativeCMYKPSD,
+            guard !$0.closeStarted, !$0.imageDocument.isClosing,
+                  $0.imageDocument.fileState.importStrategy == .nativeCMYKPSD,
                   let source = $0.imageDocument.fileState.importedSourceURL else { return false }
             return FileWriteCoordinator.sameFile(source, url)
         }) {
@@ -710,6 +976,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                 continue
             }
             if let existing = documents.first(where: {
+                guard !$0.closeStarted, !$0.imageDocument.isClosing,
+                      $0.imageDocument.fileState.importStrategy != .photoshopComposite else { return false }
                 guard let source = $0.imageDocument.fileState.nativeURL ?? $0.imageDocument.fileState.importedSourceURL else { return false }
                 return FileWriteCoordinator.sameFile(source, url)
             }) {
@@ -775,6 +1043,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     @objc func showHistory(_ sender: Any?) {
         historyPalette.focusPanel()
+    }
+
+    @objc func showInfo(_ sender: Any?) {
+        infoPalette.focusPanel()
+    }
+
+    @objc func showNavigator(_ sender: Any?) {
+        navigatorPalette.focusPanel()
+    }
+
+    @objc func showColor(_ sender: Any?) {
+        colorPalette.focusPanel()
+    }
+
+    @objc func showSwatches(_ sender: Any?) {
+        swatchesPalette.focusPanel()
     }
 
     @objc func showRecorder(_ sender: Any?) {
@@ -1014,7 +1298,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
     /// so Quit waits; a copy nobody can adopt — a failed ImageDocument or
     /// a Quit that already started — is closed again. The callback stays
     /// bound to the source document, whoever is front document then.
-    func snapshot(_ document: ImageDocument) {
+    /// New Snapshot, and Image ▸ Duplicate with its name and Merged
+    /// Layers Only choice: a copy opened as a new unsaved document.
+    func snapshot(_ document: ImageDocument, as name: String? = nil, mergedLayersOnly: Bool = false) {
         guard !terminationRequested else { return }
         guard document.acceptsEdits else {
             document.onError?(document.isClosing
@@ -1024,7 +1310,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         }
         let session = document.session
         pendingFileOperations += 1
-        document.snapshot { [weak self] result in
+        document.snapshot(mergedLayerName: mergedLayersOnly ? ImageDocument.mergedLayerName : nil) { [weak self] result in
             guard let self else {
                 if case .success(let image) = result { try? session.closeImage(image) }
                 return
@@ -1039,7 +1325,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                 }
                 do {
                     self.open(try ImageDocument(session: session, image: image,
-                                                name: "\(document.name) snapshot"))
+                                                name: name ?? "\(document.name) snapshot"))
                 } catch {
                     try? session.closeImage(image)
                     NSAlert(error: error).runModal()
@@ -1102,6 +1388,59 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         }
     }
 
+    /// Same converted-copy transaction as convertedLabCopy: a file operation
+    /// that counts toward Quit and must not leave an unowned native result.
+    func convertedCmykCopy(_ document: ImageDocument, destination: EngineSession.CmykCopyDestination,
+                           component: EngineSession.ColorComponent, profile: Data?) {
+        guard !terminationRequested else { return }
+        if let reason = document.cmykCopyRefusal(destination) { document.onError?(reason); return }
+        let session = document.session
+        let name = "\(document.name) \(destination == .cmyk ? "CMYK" : "RGB") copy"
+        pendingFileOperations += 1
+        document.convertedCmykCopy(destination, component: component, profile: profile) { [weak self] result in
+            guard let self else {
+                if case .success(let image) = result {
+                    EngineActivity.shared.closeImage(image, session: session) { _ in }
+                }
+                return
+            }
+            let finish = {
+                self.pendingFileOperations -= 1
+                self.advanceDocumentClosing()
+            }
+            let discard = { (image: Int32) in
+                // A native link reload in another document may return BUSY.
+                // Retain both result ownership and the Quit hold until cleanup
+                // completes, using the same retry path as document destruction.
+                EngineActivity.shared.closeImage(image, session: session) { cleanup in
+                    if case .failure(let error) = cleanup, !document.isClosing {
+                        document.onError?(String(describing: error))
+                    }
+                    finish()
+                }
+            }
+            switch result {
+            case .success(let image):
+                guard !self.terminationRequested, !document.isClosing else {
+                    discard(image)
+                    return
+                }
+                do {
+                    let copy = try ImageDocument(session: session, image: image, name: name)
+                    copy.noteUnsavedConvertedCopy()
+                    self.open(copy)
+                    finish()
+                } catch {
+                    document.onError?(String(describing: error))
+                    discard(image)
+                }
+            case .failure(let error):
+                if !document.isClosing { document.onError?(String(describing: error)) }
+                finish()
+            }
+        }
+    }
+
     /// File ▸ Revert's load for a confirmed discard. The reload is a
     /// file operation — it waits behind other engine work, gates new
     /// edits on every document and counts toward Quit — and the
@@ -1114,15 +1453,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         // The reload runs in the document's own engine session.
         let session = controller.imageDocument.session
         let strategy = controller.imageDocument.fileState.importStrategy ?? .appearance
+        let reservedURL = source.standardizedFileURL
+        switch strategy {
+        case .photoshopComposite:
+            guard !openingPhotoshopCompositeURLs.contains(where: { FileWriteCoordinator.sameFile($0, reservedURL) }) else {
+                return completion(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_BUSY.rawValue),
+                    message: "Wait for the current Photoshop composite operation to finish.")))
+            }
+            openingPhotoshopCompositeURLs.insert(reservedURL)
+        case .nativeCMYKPSD:
+            guard !openingNativeCMYKURLs.contains(where: { FileWriteCoordinator.sameFile($0, reservedURL) }) else {
+                return completion(.failure(EngineSession.EngineError(status: Int32(GLIMS_STATUS_BUSY.rawValue),
+                    message: "Wait for the current CMYK PSD operation to finish.")))
+            }
+            openingNativeCMYKURLs.insert(reservedURL)
+        case .appearance:
+            break
+        }
         pendingFileOperations += 1
         EngineActivity.shared.performWhenReady(label: "Reverting \(source.lastPathComponent)", work: {
             let result = Result {
-                try strategy == .nativeCMYKPSD
-                    ? session.importNativeCMYKPSD(path: source.path)
-                    : session.openImage(path: source.path)
+                switch strategy {
+                case .appearance: return try session.openImage(path: source.path)
+                case .nativeCMYKPSD: return try session.importNativeCMYKPSD(path: source.path)
+                case .photoshopComposite: return try session.openPhotoshopComposite(path: source.path)
+                }
             }
             DispatchQueue.main.async {
                 self.adoptRevertedImage(result, from: source, strategy: strategy, into: controller) { outcome in
+                    switch strategy {
+                    case .photoshopComposite: self.openingPhotoshopCompositeURLs.remove(reservedURL)
+                    case .nativeCMYKPSD: self.openingNativeCMYKURLs.remove(reservedURL)
+                    case .appearance: break
+                    }
                     self.pendingFileOperations -= 1
                     completion(outcome)
                     self.advanceDocumentClosing()
@@ -1246,6 +1609,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(openPhotoshopComposite(_:)):
+            return session?.supportsPhotoshopCompositeImport == true && !terminationRequested && !PlugInCommands.isRunning
         case #selector(openNativeCMYKPSD(_:)):
             return session?.supportsNativeCMYKPSDImport == true && !terminationRequested && !PlugInCommands.isRunning
         case #selector(closeAllDocuments(_:)):
@@ -1253,6 +1618,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         case #selector(pasteAsNewImage(_:)):
             return session != nil && !PlugInCommands.isRunning && !terminationRequested
                 && NSPasteboard.general.availableType(from: [.png, .tiff]) != nil
+        case #selector(purgeClipboard(_:)):
+            // Only Glims's own copy may be cleared; another application's
+            // data leaves the item disabled.
+            let owned = ClipboardImage.clipboardIsOwned(current: NSPasteboard.general.changeCount,
+                                                        owned: ClipboardImage.ownedChangeCount)
+            guard session?.supportsPurge == true else {
+                menuItem.toolTip = "This image engine cannot purge memory."
+                return false
+            }
+            menuItem.toolTip = owned ? nil : "The clipboard does not hold a copy from Glims."
+            // A plug-in dialog is modal for the engine (glims_engine.h).
+            return !terminationRequested && !PlugInCommands.isRunning && owned
+        case #selector(purgeHistories(_:)):
+            let anyHistory = documents.contains {
+                $0.imageDocument.undoInfo.undoCount > 0 || $0.imageDocument.undoInfo.redoCount > 0
+            }
+            guard session?.supportsPurge == true else {
+                menuItem.toolTip = "This image engine cannot purge memory."
+                return false
+            }
+            if documents.contains(where: { $0.imageDocument.recorder.isReplaying }) {
+                menuItem.toolTip = "Wait for the recording to finish replaying."
+                return false
+            }
+            menuItem.toolTip = anyHistory ? nil : "No open image has an undo history to purge."
+            return !terminationRequested && !PlugInCommands.isRunning && anyHistory
+        case #selector(purgeAll(_:)):
+            let anyHistory = documents.contains {
+                $0.imageDocument.undoInfo.undoCount > 0 || $0.imageDocument.undoInfo.redoCount > 0
+            }
+            let clipboard = ClipboardImage.clipboardIsOwned(current: NSPasteboard.general.changeCount,
+                                                            owned: ClipboardImage.ownedChangeCount)
+            guard session?.supportsPurge == true else {
+                menuItem.toolTip = "This image engine cannot purge memory."
+                return false
+            }
+            if documents.contains(where: { $0.imageDocument.recorder.isReplaying }) {
+                menuItem.toolTip = "Wait for the recording to finish replaying."
+                return false
+            }
+            let enabled = !terminationRequested && (anyHistory || clipboard)
+            menuItem.toolTip = enabled ? nil : "There is nothing to purge."
+            return enabled && !PlugInCommands.isRunning
         case #selector(newDocument(_:)), #selector(openDocument(_:)), #selector(openRecentDocument(_:)):
             // A plug-in dialog is modal for the engine (glims_engine.h).
             return session != nil && !PlugInCommands.isRunning && !terminationRequested
@@ -1269,7 +1677,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
                 return false
             }
             return RecorderPalettePresentation(document: document).canPerform(action)
-        case #selector(showLayers(_:)), #selector(showChannels(_:)), #selector(showPaths(_:)), #selector(showHistory(_:)), #selector(showRecorder(_:)),
+        case #selector(showLayers(_:)), #selector(showChannels(_:)), #selector(showPaths(_:)), #selector(showHistory(_:)), #selector(showRecorder(_:)), #selector(showInfo(_:)), #selector(showNavigator(_:)), #selector(showColor(_:)), #selector(showSwatches(_:)),
              #selector(showTools(_:)), #selector(showToolOptions(_:)):
             return session != nil
         case #selector(togglePaletteVisibility(_:)):

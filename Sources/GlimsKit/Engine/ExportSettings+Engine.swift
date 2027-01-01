@@ -3,7 +3,7 @@ import Foundation
 
 extension ExportSettings {
     func nativeValue() throws -> GlimsExportSettings {
-        guard Self.validate(self) else {
+        guard Self.validate(self), !(format == .psd && (psdColor == .bitmap || psdColor == .duotone)) else {
             throw EngineSession.EngineError(status: Int32(GLIMS_STATUS_INVALID_ARGUMENT.rawValue),
                                             message: "The export settings contain an invalid value.")
         }
@@ -17,6 +17,9 @@ extension ExportSettings {
         case .gif: value.format = GLIMS_EXPORT_GIF.rawValue
         case .bmp: value.format = GLIMS_EXPORT_BMP.rawValue
         case .tga: value.format = GLIMS_EXPORT_TGA.rawValue
+        case .pcx: value.format = GLIMS_EXPORT_PCX.rawValue
+        case .eps: value.format = GLIMS_EXPORT_EPS.rawValue
+        case .pdf: value.format = GLIMS_EXPORT_PDF.rawValue
         }
         value.jpeg_quality = jpegQuality
         value.jpeg_progressive = jpegProgressive ? 1 : 0
