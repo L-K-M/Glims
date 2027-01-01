@@ -6138,6 +6138,44 @@ ordinary application-launch measurements. Full editor compatibility, hosted
 review, CI and integration remain open, and the five-second target is not
 established for first-time overrides or incompatible seeds.
 
+### Exact locale override seeds (candidate)
+
+The bundle can also prepare six exact `LANGUAGE` and `LC_ALL` pairs for the
+packager's complete macOS preferred-language list, both alone and with the
+`LANG` and `LC_CTYPE` defaults observed from LaunchServices. The complete
+locale environment and language identity must match before an override seed
+is used; other configurations still perform native discovery. Cache keys include
+the matching override seed contents so replacing a seed refreshes warm caches.
+The startup regression checks all twelve seeded catalogs against fresh native
+discovery with a newly added plug-in. It also checks changed seed contents,
+unmatched locale categories and invalid identities on the reference override;
+bundle qualification runs this regression. A matching engine probe took about 3.8 seconds under load; this
+is not an ordinary app-launch measurement or a five-second guarantee. The final
+bundle, four-engine editor checks and review remain open.
+
+### Exact multi-language startup seeds (candidate)
+
+The packaged clean-environment registries now include the complete macOS
+preference lists `en-US,en` and `de-CH,de,en`, in addition to the existing
+single-language seeds. The entire ordered list must match; other lists and
+unmatched locale overrides still use native discovery. The baseline bundle
+reproduces a missing seed for `en-US,en`. The expanded regression compares
+seeded command labels with fresh discovery, exercises a newly installed
+plug-in and checks that a different fallback order does not reuse a seed.
+In fresh-profile direct launches of the same built app, with a clean locale
+environment and an explicit preferred-language list, three `en-US,en` runs
+reached a document in 1.78–1.86 seconds with the seed; two runs with
+access denied took 11.62–12.18 seconds. For `de-CH,de,en`, three seeded runs
+took 1.80–2.37 seconds and two denied runs took 11.78–12.13 seconds. Each run
+verified the complete native language identity and whether the seed was used.
+These measurements are not a guarantee for every Mac.
+The standalone pinned bundle passes 2,268 engine and 3,355 editor checks,
+the override and preferred-language catalog comparisons, and the added
+plug-in and fallback-order checks. Eleven packaging tests pass, including
+failure propagation and protection against Python optimization. Hosted
+review and CI remain in progress. Other language lists and unmatched
+overrides do not have a five-second guarantee.
+
 ### Layered Lab Fill validation and color sampling (candidates)
 
 The Fill sheet keeps the chosen color and invalid opacity text visible when
