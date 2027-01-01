@@ -5963,6 +5963,14 @@ not improve the cached 24 MP viewport: nine-read means were 16.18 ms versus
 prototype was not adopted; pursue a faster color-correct path and measure it
 with interactive panning and alpha/profile regressions before claiming a fix.
 
+The legacy sampling test also checks an unchanged viewport rendered into
+rows with different strides. After a one-pixel edit, a read at another
+scale consumes the pending damage before the repeated and panned views
+check the new color. The prototype that cached the last converted viewport
+stays out of the renderer. It reuses overlapping rectangles, while the
+canvas already caches separate 256-pixel tiles and normally renders into
+the window profile.
+
 ### Measuring startup through the first edit
 
 Run `scripts/measure-first-edit.swift dist/Glims.app` in a macOS GUI session
