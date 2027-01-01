@@ -6637,6 +6637,13 @@ enum EngineSmokeTest {
         let table = descendant(of: palette.view, as: NSTableView.self)
         let bar = descendant(of: palette.view, as: ClassicPaletteButtonBar.self)
         check(table?.numberOfRows == 3, "the History palette lists the states")
+        let errorsBeforeDeselect = messages.count
+        table?.deselectAll(nil)
+        settle()
+        check(table?.selectedRow == -1 && messages.count == errorsBeforeDeselect
+                && document.history?.revision == filled.revision && document.history?.currentPosition == 2,
+              "clearing the History selection leaves the active state intact without reporting an error")
+        palette.reload()
         check(bar?.isEnabled(item: "snapshot") == false,
               "the Snapshot button waits for something to adopt the copy")
         /// A registered palette reloads on every document state change;
