@@ -81,8 +81,15 @@ enum LayerSelectionPolicy {
         let currentSet = Set(rowIDs)
         let added = rowIDs.filter { !previousSet.contains($0) }
         let primary: Int32
-        if let lastAdded = added.last {
-            primary = lastAdded
+        if let firstAdded = added.first, let lastAdded = added.last {
+            // The outline reports rows top to bottom even when extending
+            // a range upwards. The far endpoint then comes first.
+            if let anchor = previous.first, let anchorIndex = rowIDs.firstIndex(of: anchor),
+               let lastIndex = rowIDs.firstIndex(of: lastAdded), lastIndex < anchorIndex {
+                primary = firstAdded
+            } else {
+                primary = lastAdded
+            }
         } else if let first = previous.first, currentSet.contains(first) {
             primary = first
         } else {

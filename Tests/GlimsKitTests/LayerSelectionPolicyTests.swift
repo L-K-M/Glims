@@ -76,6 +76,19 @@ final class LayerSelectionPolicyTests: XCTestCase {
         XCTAssertEqual(LayerSelectionPolicy.resolveSelection(previous: [], rowIDs: [4, 2, 3]), [3, 4, 2])
     }
 
+    func testRangeExtensionMakesTheFarEndpointPrimary() {
+        let rows: [Int32] = [17, 4, 20, 8]
+        XCTAssertEqual(LayerSelectionPolicy.resolveSelection(previous: [8], rowIDs: rows),
+                       [17, 4, 20, 8])
+        XCTAssertEqual(LayerSelectionPolicy.resolveSelection(previous: [20, 8], rowIDs: rows),
+                       [17, 4, 20, 8])
+        XCTAssertEqual(LayerSelectionPolicy.resolveSelection(previous: [17], rowIDs: rows),
+                       [8, 17, 4, 20])
+        // No single direction when a selection expands on both sides.
+        XCTAssertEqual(LayerSelectionPolicy.resolveSelection(previous: [4], rowIDs: rows),
+                       [8, 17, 4, 20])
+    }
+
     func testRemovalKeepsPrimaryUnlessItWasRemoved() {
         // Command-click removes a non-primary row: primary stays first.
         XCTAssertEqual(LayerSelectionPolicy.resolveSelection(previous: [3, 5, 2], rowIDs: [3, 2]), [3, 2])
