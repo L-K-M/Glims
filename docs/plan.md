@@ -3239,6 +3239,11 @@ Initial Fit Image follows placement and layout. All four engines pass 15
 real window/adoption checks, all 816 units pass, and the integrated pinned
 app passes 2,121 checks. See `document-placement.md` for scope and limits.
 
+If AppKit reserves space for scroll bars after Fit Image, the window
+checks the final viewport and refits a clipped image. Choosing a zoom
+or resizing the window cancels this correction. The document placement
+smoke test forces the scroll bar transition on a real document window.
+
 ### Per-window view rotation (2026-11-09)
 
 View ▸ Rotate View rotates the existing AppKit canvas through a bounding host.

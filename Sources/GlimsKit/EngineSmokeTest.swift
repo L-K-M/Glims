@@ -10525,7 +10525,11 @@ enum EngineSmokeTest {
 
         // Busy-independent toggle: hold the engine and flip anyway; on/off
         // changes the viewport because the rulers occupy the native slots.
+        // Measure the ruler delta with the same scroll bars throughout.
+        // AppKit can otherwise switch from overlay to reserved space mid-test.
+        scrollA.scrollerStyle = .legacy
         a.window?.contentView?.layoutSubtreeIfNeeded()
+        scrollA.tile()
         let viewportWithRulers = scrollA.contentView.bounds
         let gate = DispatchSemaphore(value: 0)
         let held = EngineActivity.shared.perform(label: "Holding the engine", work: { gate.wait() },
@@ -10548,7 +10552,8 @@ enum EngineSmokeTest {
         wait { !EngineActivity.shared.isBusy }
         a.window?.contentView?.layoutSubtreeIfNeeded()
         spin(0.05)
-        check(abs(scrollA.contentView.bounds.height - viewportWithRulers.height) < 1,
+        check(abs(scrollA.contentView.bounds.height - viewportWithRulers.height) < 1
+                && abs(scrollA.contentView.bounds.width - viewportWithRulers.width) < 1,
               "showing the rulers takes the thickness back from the viewport")
 
         // Two windows keep independent state and checkmarks.
