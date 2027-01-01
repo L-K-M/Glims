@@ -69,10 +69,12 @@ archive checks require both files.
 
 ## PR review (`zai-code-review.yml`)
 
-The workflow uses `pull_request` with a same-repository guard. Drafts and
-forks are skipped. Only trusted contributors should have permission to push
-branches here, since the PR can itself change the workflow. The pinned action
-reads diffs through GitHub’s API without checking out or running PR code.
+The repository Actions policy allows `pull_request_target` for this
+workflow. GitHub reads it from the base branch, so a workflow change takes
+effect on subsequent pull request events after it lands. Drafts and forks
+are skipped. The pinned action reads diffs through GitHub’s API. Keep this
+job free of PR checkouts and never execute code from the proposed change
+with the gateway key or write-capable token.
 
 Set the Actions secret `GOODPROMPT_API_KEY` for the GoodPrompt gateway at
 `prompt.pyramid-deliveries.ch`. A missing key produces a warning and skips
