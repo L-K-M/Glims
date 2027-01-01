@@ -7224,8 +7224,10 @@ cold with a fresh home, so GIMP queries every plug-in first. On the same
 engine set the Duotone preservation runner took from 12 seconds to more
 than 180 while other builds ran, and the limit failed qualification runs
 on GIMP 3.2.0 and master. A timed run on master spent 53 seconds starting
-and 3 on its 17 checks. The four runners now get 600 seconds, like the
-two alternate Duotone runners. No engine or app change.
+and 3 on its 17 checks. The four runners now get 600 seconds.
+The alternate Duotone metadata and export tests also allow 600 seconds
+for execution. Their outer limit is 1,100 seconds to cover compilation,
+linking and cleanup.
 
 ### Everyday one-click adjustments (2026-11-22)
 

@@ -252,15 +252,17 @@ if [[ "$MODE" == test ]]; then
   cat "$OUT/tiff-import-test.log"
   (( status == 0 )) || die "the TIFF import preparation tests failed (status $status)"
   status=0
-  run_with_timeout 600 "$OUT/duotone-alternate-metadata-test.log" \
+  # Each runner bounds compilation and linking at 180 seconds apiece.
+  # Leave time for both, a 600-second cold launch and process cleanup.
+  run_with_timeout 1100 "$OUT/duotone-alternate-metadata-test.log" \
     python3 "$ROOT/scripts/test-duotone-alternate-metadata.py" \
-      --ref "$REF" --adapter-root "$ADAPTER_ROOT" --timeout 180 || status=$?
+      --ref "$REF" --adapter-root "$ADAPTER_ROOT" --timeout 600 || status=$?
   cat "$OUT/duotone-alternate-metadata-test.log"
   (( status == 0 )) || die "the Duotone alternate metadata tests failed (status $status)"
   status=0
-  run_with_timeout 600 "$OUT/duotone-alternate-export-test.log" \
+  run_with_timeout 1100 "$OUT/duotone-alternate-export-test.log" \
     python3 "$ROOT/scripts/test-duotone-alternate-export.py" \
-      --ref "$REF" --adapter-root "$ADAPTER_ROOT" --timeout 180 || status=$?
+      --ref "$REF" --adapter-root "$ADAPTER_ROOT" --timeout 600 || status=$?
   cat "$OUT/duotone-alternate-export-test.log"
   (( status == 0 )) || die "the Duotone alternate export tests failed (status $status)"
   status=0
