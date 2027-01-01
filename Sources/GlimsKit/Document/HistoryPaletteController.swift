@@ -9,6 +9,7 @@ struct HistoryListSnapshot {
     /// newer revision.
     enum Pick: Equatable {
         case move(position: Int32, revision: UInt64)
+        case deselected
         case stale
     }
 
@@ -28,6 +29,8 @@ struct HistoryListSnapshot {
     /// not belong to `currentDocument`, when the document's history has
     /// already moved past this revision, or when the row is out of range.
     func pick(row: Int, for currentDocument: AnyObject?, currentRevision: UInt64?) -> Pick {
+        // AppKit also reports selection changes when the last row is deselected.
+        if row == -1 { return .deselected }
         guard let document, let currentDocument, document === currentDocument,
               let currentRevision, currentRevision == revision,
               rows.indices.contains(row) else { return .stale }
@@ -187,6 +190,8 @@ final class HistoryPaletteController: NSViewController, PaletteContent, NSTableV
                               currentRevision: document.history?.revision) {
         case .move(let position, let revision):
             document.moveToHistoryState(position, revision: revision)
+        case .deselected:
+            return
         case .stale:
             // A row that is not this document's or whose revision the
             // engine already left behind: say why and reload, never retry.
