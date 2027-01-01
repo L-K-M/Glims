@@ -1,4 +1,5 @@
 #include "engine-private.h"
+#include "display-sample.h"
 #include <cairo.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,45 @@ static GlimsStatus probe(GlimsEngine *engine, gpointer unused) {
         "legacy reentry refuses without disturbing the active read");
   open->display_sample_active=FALSE;
  }
+
+ /* A repeated viewport can have a different destination stride. Use
+  * different fill bytes so two incomplete writes cannot compare equal. */
+ const GlimsRect view={0,0,2,2};
+ guint8 tight[16],repeat[26];
+ memset(tight,0x5a,sizeof tight);
+ memset(repeat,0xa5,sizeof repeat);
+ CHECK(glims_image_render(engine,id,.5,view,tight,8)==GLIMS_STATUS_OK &&
+       glims_image_render(engine,id,.5,view,repeat,13)==GLIMS_STATUS_OK &&
+       !memcmp(tight,repeat,8) && !memcmp(tight+8,repeat+13,8) &&
+       abs((int)tight[12]-64)<=1 && tight[13]==0 && tight[14]==0 && abs((int)tight[15]-64)<=1,
+       "repeated half-scale viewport preserves the red corner across strides");
+ gboolean padding_intact=TRUE;
+ for(int y=0;y<2;y++)
+  for(int x=8;x<13;x++) padding_intact &= repeat[y*13+x]==0xa5;
+ CHECK(padding_intact,"repeated viewport leaves every padding byte intact");
+
+ /* Change the red corner to green. A separate sampler read drains
+  * damage before the same viewport and its overlapping neighbor render. */
+ const guint8 green_corner[4]={0,255,0,255};
+ gegl_buffer_set(gimp_drawable_get_buffer(GIMP_DRAWABLE(layer)),GEGL_RECTANGLE(3,3,1,1),0,
+                 babl_format("R'G'B'A u8"),green_corner,GEGL_AUTO_ROWSTRIDE);
+ gimp_drawable_update(GIMP_DRAWABLE(layer),3,3,1,1);
+ GeglBuffer *prepared=NULL;
+ const GlimsRect other={0,0,1,1};
+ float sample[4]={0};
+ CHECK(open && glims_projection_prepare_read(open,.75,other,&prepared)==GLIMS_STATUS_OK &&
+       glims_display_sample_read(open->display_sample,.75,other,sample,sizeof sample)==GLIMS_STATUS_OK,
+       "an intervening sample at another scale consumes pending source damage");
+ for(int x=0;x<=1;x++) {
+  memset(tight,0xa5,sizeof tight);
+  status=glims_image_render(engine,id,.5,(GlimsRect){x,0,2,2},tight,8);
+  const guint8 *edited=tight+8+4*(1-x);
+  CHECK(status==GLIMS_STATUS_OK && edited[0]==0 && abs((int)edited[1]-64)<=1 &&
+        edited[2]==0 && abs((int)edited[3]-64)<=1,
+        x==0 ? "repeated viewport shows the edited green corner"
+             : "panned viewport shows the edited green corner");
+ }
+
  /* The same cached source must reflect a later drawable write. */
  source[4*(3*4+3)]=0; source[4*(3*4+3)+2]=255;
  gegl_buffer_set(gimp_drawable_get_buffer(GIMP_DRAWABLE(layer)),GEGL_RECTANGLE(0,0,4,4),0,
